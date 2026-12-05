@@ -41,6 +41,7 @@ __shared__ unsigned char s_neuron_a[GPU_NEURON_COUNT];
 __shared__ unsigned char s_neuron_b[GPU_NEURON_COUNT];
 __shared__ unsigned int s_shift;
 __shared__ unsigned int s_total_ticks;
+__shared__ unsigned int s_limit;
 __shared__ unsigned int s_rollback;
 __shared__ unsigned int s_snapshot;
 
@@ -189,12 +190,10 @@ __device__ unsigned int score_frame(const unsigned char* targets, unsigned int c
 // Reference `Engine::advance_shift`.
 __device__ Rating advance_shift(unsigned int advance_threshold, unsigned int shift_limit,
                                 const unsigned char* targets, unsigned int control,
-                                unsigned int output) {
+                                unsigned int output, unsigned int max_failures) {
     for (;;) {
-        // Keep exact ratings for every frame: golden parity and parent-beats
-        // checks need the true error, not a bounded sentinel.
         const unsigned int failure =
-            score_frame(targets, control, output, GPU_INVALID_ERROR - 1u);
+            score_frame(targets, control, output, max_failures);
         if (failure > advance_threshold) {
             return Rating{failure, s_shift};
         }
@@ -215,7 +214,8 @@ __device__ Rating compute_from_current(unsigned int shift_limit, unsigned int l,
                                        const unsigned char* targets, unsigned int control,
                                        unsigned int output) {
     const unsigned tid = threadIdx.x;
-    Rating cur = advance_shift(advance_threshold, shift_limit, targets, control, output);
+    Rating cur = advance_shift(advance_threshold, shift_limit, targets, control, output,
+                               GPU_INVALID_ERROR - 1u);
     Rating best = cur;
     copy_state(&s_best, &s_cur);
     __syncthreads();
@@ -233,8 +233,21 @@ __device__ Rating compute_from_current(unsigned int shift_limit, unsigned int l,
         }
         __syncthreads();
 
+        if (tid == 0) {
+            // Branch and bound: in exploit steps a frame that already has more
+            // failures than `cur` (and than the advance threshold) cannot be
+            // better. Explore steps stay exact so the search can cross valleys.
+            s_limit = if step < k {
+                GPU_INVALID_ERROR - 1u
+            } else {
+                const unsigned int bar = cur.error > advance_threshold ? cur.error
+                                                                        : advance_threshold;
+                bar
+            };
+        }
+        __syncthreads();
         const Rating r =
-            advance_shift(advance_threshold, shift_limit, targets, control, output);
+            advance_shift(advance_threshold, shift_limit, targets, control, output, s_limit);
         if (tid == 0) {
             s_rollback = 0;
             s_snapshot = 0;
