@@ -24,6 +24,7 @@ pub struct Options {
     pub once: bool,
     /// Use the SHA-256 demo scorer. Without it a lease must carry task data.
     pub demo: bool,
+    pub websocket: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -57,7 +58,7 @@ pub async fn run(options: Options) -> Result<()> {
         .gateway
         .or_else(|| stored.as_ref().map(|cfg| cfg.gateway.clone()))
         .unwrap_or_else(|| DEFAULT_GATEWAY.to_string());
-    let api = Api::new(gateway)?;
+    let api = Api::new_with_transport(gateway, options.websocket)?;
 
     let env_token = std::env::var("GLYPH_POOL_TOKEN")
         .ok()

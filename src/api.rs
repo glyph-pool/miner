@@ -2,7 +2,10 @@ use anyhow::{Context, Result, anyhow, bail};
 use reqwest::{Client, RequestBuilder, Response, StatusCode};
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
+use tokio::sync::Mutex;
 use tracing::warn;
+
+use crate::ws::WsClient;
 
 pub const DEFAULT_GATEWAY: &str = "https://pool.glyphq.org/api";
 const RETRY_ATTEMPTS: u32 = 3;
@@ -155,10 +158,16 @@ pub enum SubmitOutcome {
 pub struct Api {
     client: Client,
     gateway: String,
+    websocket: bool,
+    ws: Mutex<Option<WsClient>>,
 }
 
 impl Api {
     pub fn new(gateway: impl Into<String>) -> Result<Self> {
+        Self::new_with_transport(gateway, false)
+    }
+
+    pub fn new_with_transport(gateway: impl Into<String>, websocket: bool) -> Result<Self> {
         let gateway = gateway.into();
         let gateway = gateway.trim_end_matches('/').to_string();
         if gateway.is_empty() {
@@ -169,7 +178,12 @@ impl Api {
             .timeout(Duration::from_secs(30))
             .build()
             .context("failed to build HTTP client")?;
-        Ok(Self { client, gateway })
+        Ok(Self {
+            client,
+            gateway,
+            websocket,
+            ws: Mutex::new(None),
+        })
     }
 
     pub fn gateway(&self) -> &str {
@@ -178,6 +192,34 @@ impl Api {
 
     fn url(&self, path: &str) -> String {
         format!("{}{path}", self.gateway)
+    }
+
+    async fn ws_submit(&self, token: &str, candidate: &CandidateRequest) -> Result<SubmitOutcome> {
+        let mut guard = self.ws.lock().await;
+        if guard.is_none() {
+            *guard = Some(WsClient::connect(&self.gateway, token).await?);
+        }
+        let value = match guard
+            .as_mut()
+            .expect("ws connected")
+            .submit(serde_json::to_value(candidate)?)
+            .await
+        {
+            Ok(value) => value,
+            Err(error) => {
+                *guard = None;
+                return Err(error);
+            }
+        };
+        let response: CandidateResponse =
+            serde_json::from_value(value).context("invalid verdict frame")?;
+        if response.is_accepted() {
+            Ok(SubmitOutcome::Accepted)
+        } else {
+            Ok(SubmitOutcome::Rejected(
+                response.reason.unwrap_or_else(|| "rejected".to_owned()),
+            ))
+        }
     }
 
     /// Send a request, retrying 5xx/429 responses and transport errors with
@@ -242,6 +284,9 @@ impl Api {
         worker_id: &str,
         max_leases: usize,
     ) -> Result<PullResult> {
+        if self.websocket {
+            return self.ws_pull(token, max_leases).await;
+        }
         let url = self.url("/v1/leases:pull");
         let body = LeasePullRequest {
             worker_id,
@@ -264,11 +309,43 @@ impl Api {
         }
     }
 
+    async fn ws_pull(&self, token: &str, max_leases: usize) -> Result<PullResult> {
+        let mut guard = self.ws.lock().await;
+        if guard.is_none() {
+            *guard = Some(WsClient::connect(&self.gateway, token).await?);
+        }
+        let value = match guard.as_mut().expect("ws connected").pull(max_leases).await {
+            Ok(value) => value,
+            Err(error) => {
+                *guard = None;
+                return Err(error);
+            }
+        };
+        match value.get("type").and_then(serde_json::Value::as_str) {
+            Some("lease") => {
+                let lease: Lease = serde_json::from_value(
+                    value
+                        .get("lease")
+                        .cloned()
+                        .unwrap_or(serde_json::Value::Null),
+                )
+                .context("invalid lease frame")?;
+                Ok(PullResult::Lease(lease))
+            }
+            Some("no_lease") => Ok(PullResult::NoLease),
+            Some("error") => Ok(PullResult::Unauthorized),
+            _ => bail!("unexpected websocket lease frame"),
+        }
+    }
+
     pub async fn submit_candidate(
         &self,
         token: &str,
         candidate: &CandidateRequest,
     ) -> Result<SubmitOutcome> {
+        if self.websocket {
+            return self.ws_submit(token, candidate).await;
+        }
         let url = self.url("/v1/candidates");
         let response = self
             .send_with_retry(|| self.client.post(&url).bearer_auth(token).json(candidate))

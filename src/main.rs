@@ -33,6 +33,9 @@ struct Cli {
     /// Accepted for HiveOS compatibility; the current client is headless.
     #[arg(long, hide = true)]
     no_tui: bool,
+    /// Use the authenticated WebSocket transport instead of HTTP polling.
+    #[arg(long, env = "GLYPH_POOL_WEBSOCKET")]
+    websocket: bool,
 }
 
 #[derive(Debug, Subcommand)]
@@ -175,6 +178,7 @@ async fn main() -> anyhow::Result<()> {
                 threads: usize::from(cli.threads),
                 once: cli.once,
                 demo: cli.demo,
+                websocket: cli.websocket,
             })
             .await
         }

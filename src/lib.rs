@@ -6,3 +6,5 @@ pub mod score;
 pub mod scoring;
 pub mod selfcheck;
 pub mod vectors;
+
+pub mod ws;
