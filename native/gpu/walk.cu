@@ -32,10 +32,9 @@ static_assert(sizeof(State) == GPU_LINKS * sizeof(unsigned short) +
                                    GPU_NEURON_COUNT * sizeof(unsigned long long),
               "state layout");
 
-// Static shared total: 3 states (46080) + 2 neuron buffers (2048) + scalars.
-// 48152 bytes stays under the 48 KiB static shared limit of sm_86.
+// Static shared total: 2 states (30720) + 2 neuron buffers (2048) + scalars.
+// Dropping the rollback copy leaves room for more resident blocks per SM.
 __shared__ State s_cur;
-__shared__ State s_prev;
 __shared__ State s_best;
 __shared__ unsigned char s_neuron_a[GPU_NEURON_COUNT];
 __shared__ unsigned char s_neuron_b[GPU_NEURON_COUNT];
@@ -44,6 +43,13 @@ __shared__ unsigned int s_total_ticks;
 __shared__ unsigned int s_limit;
 __shared__ unsigned int s_rollback;
 __shared__ unsigned int s_snapshot;
+__shared__ unsigned int s_delta_count;
+struct Delta {
+    unsigned int type;
+    unsigned int index;
+    unsigned int old;
+};
+__shared__ Delta s_delta[GPU_MAX_CHANGES_PER_STEP];
 
 struct Rating {
     unsigned int error;
@@ -87,10 +93,17 @@ __device__ __forceinline__ void copy_state(State* dst, const State* src) {
 
 // Reference `Engine::mutate`. Only thread 0 applies mutations; the caller
 // brackets the call with block barriers.
+// Reference `Engine::mutate`. Only thread 0 applies mutations; each change is
+// recorded so a rejected step can be undone without copying a whole network.
 __device__ void mutate(unsigned int mode, unsigned long long seed_value) {
+    const unsigned slot = s_delta_count++;
+    Delta* d = &s_delta[slot];
+    d->type = mode;
     if (mode == GPU_MODE_START) {
         const unsigned long long delta = seed_value & 1ULL;
         const unsigned n = static_cast<unsigned>((seed_value >> 1) % GPU_NEURON_COUNT);
+        d->index = n;
+        d->old = s_cur.initial[n];
         s_cur.initial[n] =
             static_cast<unsigned char>((static_cast<unsigned long long>(s_cur.initial[n]) + 1 +
                                         delta) %
@@ -103,25 +116,37 @@ __device__ void mutate(unsigned int mode, unsigned long long seed_value) {
         while (target == previous) {
             target = (target + 1) % GPU_POPULATION;
         }
+        d->index = flat;
+        d->old = previous;
         s_cur.wiring[flat] = static_cast<unsigned short>(target);
     } else if (mode == GPU_MODE_LUT) {
         const unsigned long long delta = seed_value & 1ULL;
         const unsigned flat = static_cast<unsigned>((seed_value >> 1) % GPU_LUT_CELLS);
         const unsigned n = flat / GPU_LUT_SIZE;
-        const unsigned slot = flat % GPU_LUT_SIZE;
+        const unsigned cell = flat % GPU_LUT_SIZE;
+        d->index = flat;
+        d->old = lut_at(s_cur.lut, n, cell);
         const unsigned char value = static_cast<unsigned char>(
-            (static_cast<unsigned long long>(lut_at(s_cur.lut, n, slot)) + 1 + delta) % 3);
-        lut_put(s_cur.lut, n, slot, value);
+            (static_cast<unsigned long long>(d->old) + 1 + delta) % 3);
+        lut_put(s_cur.lut, n, cell, value);
     }
 }
 
-// Reference `score_frame_scalar`: one frame starting at the current shift.
-//
-// Every thread walks the same output/control stream locally, so the frame needs
-// one block barrier per tick instead of two shared-counter round trips. The
-// caller can bound the failure count for a shift-0 frame: once it is above the
-// epoch threshold the walk can never be admissible, and the full 8760-tick
-// frame is pure waste.
+__device__ void undo_mutations(unsigned int count) {
+    for (unsigned i = count; i > 0; --i) {
+        const Delta d = s_delta[i - 1];
+        if (d.type == GPU_MODE_START) {
+            s_cur.initial[d.index] = static_cast<unsigned char>(d.old);
+        } else if (d.type == GPU_MODE_WIRING) {
+            s_cur.wiring[d.index] = static_cast<unsigned short>(d.old);
+        } else if (d.type == GPU_MODE_LUT) {
+            const unsigned n = d.index / GPU_LUT_SIZE;
+            const unsigned cell = d.index % GPU_LUT_SIZE;
+            lut_put(s_cur.lut, n, cell, static_cast<unsigned char>(d.old));
+        }
+    }
+}
+
 __device__ unsigned int score_frame(const unsigned char* targets, unsigned int control,
                                     unsigned int output, unsigned int max_failures) {
     const unsigned tid = threadIdx.x;
@@ -224,10 +249,9 @@ __device__ Rating compute_from_current(unsigned int shift_limit, unsigned int l,
     __syncthreads();
 
     for (unsigned step = 0; step < GPU_MUTATIONS; ++step) {
-        copy_state(&s_prev, &s_cur);
-        __syncthreads();
         const unsigned int prev_shift = s_shift;
         if (tid == 0) {
+            s_delta_count = 0;
             for (unsigned i = 0; i < l; ++i) {
                 const unsigned index =
                     (step * GPU_MAX_CHANGES_PER_STEP + i) % GPU_MUTATION_SEEDS;
@@ -270,8 +294,8 @@ __device__ Rating compute_from_current(unsigned int shift_limit, unsigned int l,
         }
         __syncthreads();
         if (s_rollback != 0) {
-            copy_state(&s_cur, &s_prev);
             if (tid == 0) {
+                undo_mutations(s_delta_count);
                 s_shift = prev_shift;
             }
         }
