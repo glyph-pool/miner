@@ -45,6 +45,7 @@ struct Miner {
     worker_id: String,
     token: String,
     demo: bool,
+    not_configured: bool,
     engine: Option<([u8; 32], EngineConfig, Engine)>,
 }
 
@@ -80,6 +81,7 @@ pub async fn run(options: Options) -> Result<()> {
         worker_id,
         token,
         demo: options.demo,
+        not_configured: false,
         engine: None,
     };
 
@@ -199,6 +201,9 @@ impl Miner {
         }
 
         info!("worker stopped");
+        if once && self.not_configured {
+            bail!("not_configured: live lease has no task data; refusing to fabricate a score");
+        }
         Ok(())
     }
 
@@ -234,6 +239,7 @@ impl Miner {
                         .await
                 }
                 None => {
+                    self.not_configured = true;
                     report_not_configured(
                         &lease.lease_id,
                         "lease carries no task data (mining_seed, public_key, nonce, targets)",
