@@ -669,7 +669,7 @@ impl Miner {
         // Scalar replay is expensive. Search has already produced every
         // candidate; only the strongest few can improve the tree, and a lease
         // must finish while its anchor is fresh.
-        admissible.truncate(3);
+        admissible.truncate(1);
 
         if admissible.is_empty() {
             let best = scan.candidates.iter().max_by(|a, b| {
