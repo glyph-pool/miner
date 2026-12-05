@@ -497,8 +497,15 @@ fn decode_targets(raw: &str) -> Result<Vec<u8>> {
     if raw.is_empty() {
         bail!("empty targets");
     }
-    // Provider task-data is a 0/1 bitstring; scheduler leases use hex bytes.
-    if raw.len() >= 1000 && raw.bytes().all(|b| b == b'0' || b == b'1') {
+    // Provider task-data is a 0/1 bitstring (one character per target).
+    // Scheduler leases carry hex bytes, and a target sequence made only of
+    // 0/1 bytes has a hex representation that is also only 0/1 characters.
+    // Length disambiguates: a full bpp9000 sequence is ~8.8k characters as
+    // bits but ~17.7k as hex bytes.
+    if raw.len() <= 2 * scoring::WINDOW_WIDTH
+        && raw.len() >= scoring::WINDOW_WIDTH
+        && raw.bytes().all(|b| b == b'0' || b == b'1')
+    {
         return Ok(raw.bytes().map(|b| b - b'0').collect());
     }
     hex::decode(raw).context("targets are neither a bitstring nor hex")
@@ -526,6 +533,7 @@ async fn sleep_or_shutdown(shutdown: &mut watch::Receiver<bool>, duration: Durat
 #[cfg(test)]
 mod tests {
     use super::decode_targets;
+    use crate::scoring;
 
     #[test]
     fn child_ann_hash_is_reference_little_endian() {
@@ -539,14 +547,26 @@ mod tests {
 
     #[test]
     fn targets_accept_provider_bitstring_and_scheduler_hex() {
-        let bits = "0101".repeat(250); // 1000 chars: long enough for bitstring path
+        let bits: String = (0..(scoring::WINDOW_WIDTH + 64))
+            .map(|i| if i % 2 == 0 { '0' } else { '1' })
+            .collect();
         let decoded = decode_targets(&bits).unwrap();
-        assert_eq!(decoded.len(), 1000);
+        assert_eq!(decoded.len(), scoring::WINDOW_WIDTH + 64);
         assert_eq!(decoded[0], 0);
         assert_eq!(decoded[1], 1);
 
         let hex = "00ff10";
         let decoded = decode_targets(hex).unwrap();
         assert_eq!(decoded, vec![0x00, 0xff, 0x10]);
+
+        // Scheduler hex of a long 0/1 target sequence must not be mistaken
+        // for a bitstring, even though every character is 0 or 1.
+        let bits: String = (0..(scoring::WINDOW_WIDTH + 69))
+            .map(|i| if i % 3 == 0 { '1' } else { '0' })
+            .collect();
+        let target_bytes: Vec<u8> = bits.bytes().map(|b| b - b'0').collect();
+        let scheduler_hex = hex::encode(&target_bytes);
+        let decoded = decode_targets(&scheduler_hex).unwrap();
+        assert_eq!(decoded, target_bytes);
     }
 }
