@@ -492,7 +492,7 @@ fn decode_targets(raw: &str) -> Result<Vec<u8>> {
         bail!("empty targets");
     }
     // Provider task-data is a 0/1 bitstring; scheduler leases use hex bytes.
-    if raw.len() > 1000 && raw.bytes().all(|b| b == b'0' || b == b'1') {
+    if raw.len() >= 1000 && raw.bytes().all(|b| b == b'0' || b == b'1') {
         return Ok(raw.bytes().map(|b| b - b'0').collect());
     }
     hex::decode(raw).context("targets are neither a bitstring nor hex")
