@@ -51,10 +51,10 @@ pub async fn run(options: Options) -> Result<()> {
         .unwrap_or_else(|| DEFAULT_GATEWAY.to_string());
     let api = Api::new(gateway)?;
 
-    let env_token = std::env::var("ABYSSPOOL_TOKEN")
+    let env_token = std::env::var("GLYPH_POOL_TOKEN")
         .ok()
         .filter(|token| !token.is_empty());
-    let env_worker = std::env::var("ABYSSPOOL_WORKER_ID")
+    let env_worker = std::env::var("GLYPH_POOL_WORKER_ID")
         .ok()
         .filter(|id| !id.is_empty());
 
@@ -196,7 +196,7 @@ impl Miner {
     async fn pull(&mut self) -> Result<PullResult> {
         if self.worker_id.is_empty() {
             bail!(
-                "no worker id available; register once or set ABYSSPOOL_WORKER_ID alongside ABYSSPOOL_TOKEN"
+                "no worker id available; register once or set GLYPH_POOL_WORKER_ID alongside GLYPH_POOL_TOKEN"
             );
         }
         let worker_id = self.worker_id.clone();

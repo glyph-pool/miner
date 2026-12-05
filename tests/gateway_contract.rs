@@ -3,8 +3,8 @@
 //! This pins the JSON shapes documented in README.md: registration, lease pull
 //! (including 204), and candidate submission.
 
-use abysspool_miner::api::{Api, CandidateRequest, PullResult, SubmitOutcome};
-use abysspool_miner::score::demo_payload_hash;
+use glyph_pool_miner::api::{Api, CandidateRequest, PullResult, SubmitOutcome};
+use glyph_pool_miner::score::demo_payload_hash;
 use serde_json::Value;
 use std::collections::HashMap;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -165,7 +165,7 @@ async fn registers_pulls_and_submits_against_documented_contract() {
         lease_id: lease.lease_id.clone(),
         worker_id: "w_1".to_string(),
         nonce: lease.nonce_start,
-        score: abysspool_miner::score::demo_score(
+        score: glyph_pool_miner::score::demo_score(
             &lease.lease_id,
             lease.nonce_start,
             &lease.task_hash,

@@ -1,13 +1,13 @@
-use abysspool_miner::runner::{self, Options};
 use clap::Parser;
+use glyph_pool_miner::runner::{self, Options};
 use tracing_subscriber::EnvFilter;
 
-/// AbyssPool worker client (demo scaffold; not the bpp9000 scorer).
+/// Glyph Pool worker client (demo scaffold; not the bpp9000 scorer).
 #[derive(Debug, Parser)]
-#[command(name = "abysspool-miner", version, about)]
+#[command(name = "glyph-pool-miner", version, about)]
 struct Cli {
-    /// Gateway base URL. [env: ABYSSPOOL_GATEWAY]
-    #[arg(long, env = "ABYSSPOOL_GATEWAY", value_name = "URL")]
+    /// Gateway base URL. [env: GLYPH_POOL_GATEWAY]
+    #[arg(long, env = "GLYPH_POOL_GATEWAY", value_name = "URL")]
     gateway: Option<String>,
     /// Worker name shown at registration. Defaults to $HOSTNAME.
     #[arg(long, value_name = "NAME")]
@@ -45,5 +45,5 @@ fn default_name() -> String {
     std::env::var("HOSTNAME")
         .ok()
         .filter(|name| !name.is_empty())
-        .unwrap_or_else(|| "abysspool-miner".to_string())
+        .unwrap_or_else(|| "glyph-pool-miner".to_string())
 }

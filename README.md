@@ -1,6 +1,6 @@
-# abysspool-miner
+# glyph-pool-miner
 
-Worker client scaffold for the AbyssPool Qubic mining pool. It registers with a
+Worker client scaffold for the Glyph Pool Qubic mining pool. It registers with a
 pool gateway, pulls leases, derives a placeholder score for each nonce in the
 leased range, and submits candidates.
 
@@ -15,7 +15,7 @@ leased range, and submits candidates.
 
 ```sh
 cargo build --release
-# binary: target/release/abysspool-miner
+# binary: target/release/glyph-pool-miner
 ```
 
 Requires Rust 1.85+ (edition 2024). TLS is rustls; no OpenSSL needed.
@@ -25,7 +25,7 @@ Requires Rust 1.85+ (edition 2024). TLS is rustls; no OpenSSL needed.
 Against a local platform gateway:
 
 ```sh
-./target/release/abysspool-miner \
+./target/release/glyph-pool-miner \
   --gateway http://127.0.0.1:8080 \
   --name demo-rig \
   --threads 2 \
@@ -38,17 +38,17 @@ polls again immediately (100 ms pacing).
 
 | Flag | Env | Default | Meaning |
 |---|---|---|---|
-| `--gateway URL` | `ABYSSPOOL_GATEWAY` | `https://pool.glyphq.org/api` | Gateway base URL |
+| `--gateway URL` | `GLYPH_POOL_GATEWAY` | `https://pool.glyphq.org/api` | Gateway base URL |
 | `--name NAME` | — | `$HOSTNAME` | Worker name sent at registration |
 | `--threads N` | — | `1` | Local worker parallelism hint; the demo currently submits nonces sequentially |
 | `--once` | — | off | One lease cycle, then exit |
 
 | Env | Meaning |
 |---|---|
-| `ABYSSPOOL_GATEWAY` | Gateway base URL (same as `--gateway`) |
-| `ABYSSPOOL_TOKEN` | Bearer token; overrides the stored token and is not written to disk. Requires `ABYSSPOOL_WORKER_ID` when no state file exists |
-| `ABYSSPOOL_WORKER_ID` | Worker id override; used in lease/candidate requests and persisted with a new token |
-| `ABYSSPOOL_STATE_DIR` | State directory override (default `$XDG_CONFIG_HOME/abysspool`, else `~/.config/abysspool`) |
+| `GLYPH_POOL_GATEWAY` | Gateway base URL (same as `--gateway`) |
+| `GLYPH_POOL_TOKEN` | Bearer token; overrides the stored token and is not written to disk. Requires `GLYPH_POOL_WORKER_ID` when no state file exists |
+| `GLYPH_POOL_WORKER_ID` | Worker id override; used in lease/candidate requests and persisted with a new token |
+| `GLYPH_POOL_STATE_DIR` | State directory override (default `$XDG_CONFIG_HOME/glyph-pool`, else `~/.config/glyph-pool`) |
 | `RUST_LOG` | Tracing filter (default `info`); logs go to stderr |
 
 ### Credentials
@@ -57,9 +57,9 @@ On first start, with no token, the client calls
 `POST /v1/workers/register` and stores `{worker_id, token, gateway}` at:
 
 ```
-$ABYSSPOOL_STATE_DIR/miner.json
-$XDG_CONFIG_HOME/abysspool/miner.json
-$HOME/.config/abysspool/miner.json
+$GLYPH_POOL_STATE_DIR/miner.json
+$XDG_CONFIG_HOME/glyph-pool/miner.json
+$HOME/.config/glyph-pool/miner.json
 ```
 
 (whichever applies first). The parent directory is created `0700` and
@@ -136,22 +136,22 @@ server is started.
 
 ## systemd
 
-`/etc/systemd/system/abysspool-miner.service`:
+`/etc/systemd/system/glyph-pool-miner.service`:
 
 ```ini
 [Unit]
-Description=AbyssPool worker (demo scorer)
+Description=Glyph Pool worker (demo scorer)
 After=network-online.target
 Wants=network-online.target
 
 [Service]
-User=abysspool
-Group=abysspool
-StateDirectory=abysspool
-Environment=ABYSSPOOL_STATE_DIR=/var/lib/abysspool
-Environment=ABYSSPOOL_GATEWAY=https://pool.example.org/api
+User=glyph-pool
+Group=glyph-pool
+StateDirectory=glyph-pool
+Environment=GLYPH_POOL_STATE_DIR=/var/lib/glyph-pool
+Environment=GLYPH_POOL_GATEWAY=https://pool.example.org/api
 Environment=RUST_LOG=info
-ExecStart=/usr/local/bin/abysspool-miner --name %H --threads 4
+ExecStart=/usr/local/bin/glyph-pool-miner --name %H --threads 4
 Restart=on-failure
 RestartSec=5
 NoNewPrivileges=true
@@ -164,7 +164,7 @@ WantedBy=multi-user.target
 ```
 
 Provision the token with `systemctl edit` or a credentials file rather than
-putting it on the command line. `StateDirectory=` creates `/var/lib/abysspool`
+putting it on the command line. `StateDirectory=` creates `/var/lib/glyph-pool`
 with the service user as owner.
 
 ## Security
@@ -172,7 +172,7 @@ with the service user as owner.
 - The bearer token grants access to the worker's lease and submit endpoints.
   Treat it like a password. It is stored `0600` and never logged; do not commit
   it, paste it in tickets, or put it in `ExecStart`.
-- Prefer `ABYSSPOOL_TOKEN` from the environment/credential store for ephemeral
+- Prefer `GLYPH_POOL_TOKEN` from the environment/credential store for ephemeral
   deployments; env tokens are not persisted.
 - If a token leaks, revoke it at the gateway. Deleting `miner.json` forces a
   fresh registration on the next start.

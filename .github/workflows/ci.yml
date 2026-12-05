@@ -36,6 +36,6 @@ jobs:
       - name: Upload binary
         uses: actions/upload-artifact@v4
         with:
-          name: abysspool-miner-linux-x86_64
-          path: target/release/abysspool-miner
+          name: glyph-pool-miner-linux-x86_64
+          path: target/release/glyph-pool-miner
           if-no-files-found: error

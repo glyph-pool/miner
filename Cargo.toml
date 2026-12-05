@@ -1,17 +1,17 @@
 [package]
-name = "abysspool-miner"
+name = "glyph-pool-miner"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.85"
-description = "AbyssPool worker client (demo scorer scaffold)"
+description = "Glyph Pool worker client (demo scorer scaffold)"
 publish = false
 
 [lib]
-name = "abysspool_miner"
+name = "glyph_pool_miner"
 path = "src/lib.rs"
 
 [[bin]]
-name = "abysspool-miner"
+name = "glyph-pool-miner"
 path = "src/main.rs"
 
 [dependencies]

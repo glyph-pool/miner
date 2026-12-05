@@ -31,18 +31,18 @@ fn env_nonempty(name: &str) -> Option<String> {
 
 /// Resolve the directory holding `miner.json`.
 ///
-/// Precedence: `ABYSSPOOL_STATE_DIR`, `$XDG_CONFIG_HOME/abysspool`,
-/// `$HOME/.config/abysspool`.
+/// Precedence: `GLYPH_POOL_STATE_DIR`, `$XDG_CONFIG_HOME/glyph-pool`,
+/// `$HOME/.config/glyph-pool`.
 pub fn state_dir() -> Result<PathBuf> {
-    if let Some(dir) = env_nonempty("ABYSSPOOL_STATE_DIR") {
+    if let Some(dir) = env_nonempty("GLYPH_POOL_STATE_DIR") {
         return Ok(PathBuf::from(dir));
     }
     if let Some(dir) = env_nonempty("XDG_CONFIG_HOME") {
-        return Ok(PathBuf::from(dir).join("abysspool"));
+        return Ok(PathBuf::from(dir).join("glyph-pool"));
     }
     let home = env_nonempty("HOME")
-        .context("HOME is unset and neither XDG_CONFIG_HOME nor ABYSSPOOL_STATE_DIR is set")?;
-    Ok(PathBuf::from(home).join(".config").join("abysspool"))
+        .context("HOME is unset and neither XDG_CONFIG_HOME nor GLYPH_POOL_STATE_DIR is set")?;
+    Ok(PathBuf::from(home).join(".config").join("glyph-pool"))
 }
 
 pub fn default_config_path() -> Result<PathBuf> {
@@ -124,7 +124,7 @@ mod tests {
     #[test]
     fn round_trips_config() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("abysspool").join("miner.json");
+        let path = dir.path().join("glyph-pool").join("miner.json");
         save(&path, &sample()).unwrap();
         let loaded = load(&path).unwrap().unwrap();
         assert_eq!(loaded, sample());
@@ -142,7 +142,7 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
 
         let dir = tempfile::tempdir().unwrap();
-        let state_dir = dir.path().join("abysspool");
+        let state_dir = dir.path().join("glyph-pool");
         let path = state_dir.join("miner.json");
         save(&path, &sample()).unwrap();
 

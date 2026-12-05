@@ -122,7 +122,7 @@ impl Api {
             bail!("gateway URL is empty");
         }
         let client = Client::builder()
-            .user_agent(concat!("abysspool-miner/", env!("CARGO_PKG_VERSION")))
+            .user_agent(concat!("glyph-pool-miner/", env!("CARGO_PKG_VERSION")))
             .timeout(Duration::from_secs(30))
             .build()
             .context("failed to build HTTP client")?;
