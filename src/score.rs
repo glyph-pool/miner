@@ -26,9 +26,21 @@ pub fn demo_score(lease_id: &str, nonce: u64, task_hash: &str) -> f64 {
     value as f64 / (1u64 << 53) as f64
 }
 
+/// Demo payload hash submitted alongside a candidate.
+///
+/// `hex(sha256("lease_id|nonce"))`. This is placeholder data for the demo
+/// protocol, not a bpp9000 payload hash.
+pub fn demo_payload_hash(lease_id: &str, nonce: u64) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(lease_id.as_bytes());
+    hasher.update(b"|");
+    hasher.update(nonce.to_string().as_bytes());
+    hex::encode(hasher.finalize())
+}
+
 #[cfg(test)]
 mod tests {
-    use super::demo_score;
+    use super::{demo_payload_hash, demo_score};
 
     #[test]
     fn deterministic_for_same_inputs() {
@@ -52,5 +64,18 @@ mod tests {
         assert_ne!(base, demo_score("lease-1", 2, "deadbeef"));
         assert_ne!(base, demo_score("lease-2", 1, "deadbeef"));
         assert_ne!(base, demo_score("lease-1", 1, "cafebabe"));
+    }
+
+    #[test]
+    fn payload_hash_is_deterministic_lowercase_hex() {
+        let hash = demo_payload_hash("lease-1", 7);
+        assert_eq!(hash, demo_payload_hash("lease-1", 7));
+        assert_eq!(hash.len(), 64);
+        assert!(
+            hash.chars()
+                .all(|ch| ch.is_ascii_hexdigit() && !ch.is_ascii_uppercase())
+        );
+        assert_ne!(hash, demo_payload_hash("lease-1", 8));
+        assert_ne!(hash, demo_payload_hash("lease-2", 7));
     }
 }

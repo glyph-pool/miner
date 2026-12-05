@@ -11,8 +11,6 @@ const RETRY_ATTEMPTS: u32 = 3;
 pub struct RegisterRequest<'a> {
     pub name: &'a str,
     pub version: &'a str,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub worker_id: Option<&'a str>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -25,23 +23,27 @@ pub struct RegisterResponse {
 
 #[derive(Debug, Clone, Serialize)]
 struct LeasePullRequest<'a> {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    worker_id: Option<&'a str>,
-    threads: usize,
-    want: usize,
+    worker_id: &'a str,
+    max_leases: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct Lease {
     pub lease_id: String,
     #[serde(default)]
-    pub task_hash: String,
-    #[serde(default = "default_nonce_count")]
-    pub nonce_count: u64,
+    pub identity: String,
     #[serde(default)]
     pub epoch: u64,
     #[serde(default)]
-    pub tick: u64,
+    pub anchor_tick: u64,
+    #[serde(default)]
+    pub nonce_start: u64,
+    #[serde(default = "default_nonce_count")]
+    pub nonce_count: u64,
+    #[serde(default)]
+    pub task_hash: String,
+    #[serde(default)]
+    pub expires_at_tick: u64,
 }
 
 fn default_nonce_count() -> u64 {
@@ -51,14 +53,16 @@ fn default_nonce_count() -> u64 {
 #[derive(Debug, Clone, Serialize)]
 pub struct CandidateRequest {
     pub lease_id: String,
+    pub worker_id: String,
     pub nonce: u64,
     pub score: f64,
-    #[serde(skip_serializing_if = "String::is_empty")]
-    pub task_hash: String,
+    pub payload_hash: String,
 }
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct CandidateResponse {
+    #[serde(default)]
+    pub candidate_id: Option<String>,
     #[serde(default)]
     pub accepted: Option<bool>,
     #[serde(default)]
@@ -76,7 +80,7 @@ impl CandidateResponse {
             Some(StatusField::Flag(flag)) => *flag,
             Some(StatusField::Word(word)) => matches!(
                 word.to_ascii_lowercase().as_str(),
-                "accepted" | "ok" | "committed" | "scored"
+                "accepted" | "ok" | "committed" | "scored" | "queued" | "pending"
             ),
             None => true,
         }
@@ -93,7 +97,7 @@ pub enum StatusField {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PullResult {
     NoLease,
-    Leases(Vec<Lease>),
+    Lease(Lease),
     Unauthorized,
 }
 
@@ -165,12 +169,11 @@ impl Api {
         unreachable!("retry loop returns on every path")
     }
 
-    pub async fn register(&self, name: &str, worker_id: Option<&str>) -> Result<RegisterResponse> {
+    pub async fn register(&self, name: &str) -> Result<RegisterResponse> {
         let url = self.url("/v1/workers/register");
         let body = RegisterRequest {
             name,
             version: env!("CARGO_PKG_VERSION"),
-            worker_id,
         };
         let response = self
             .send_with_retry(|| self.client.post(&url).json(&body))
@@ -193,14 +196,13 @@ impl Api {
     pub async fn pull(
         &self,
         token: &str,
-        worker_id: Option<&str>,
-        threads: usize,
+        worker_id: &str,
+        max_leases: usize,
     ) -> Result<PullResult> {
         let url = self.url("/v1/leases:pull");
         let body = LeasePullRequest {
             worker_id,
-            threads,
-            want: threads,
+            max_leases,
         };
         let response = self
             .send_with_retry(|| self.client.post(&url).bearer_auth(token).json(&body))
@@ -209,11 +211,11 @@ impl Api {
             StatusCode::NO_CONTENT => Ok(PullResult::NoLease),
             StatusCode::UNAUTHORIZED => Ok(PullResult::Unauthorized),
             status if status.is_success() => {
-                let body = response.text().await.context("failed to read leases")?;
+                let body = response.text().await.context("failed to read lease")?;
                 if body.trim().is_empty() {
                     return Ok(PullResult::NoLease);
                 }
-                Ok(PullResult::Leases(parse_leases(&body)?))
+                Ok(PullResult::Lease(parse_lease(&body)?))
             }
             status => Err(anyhow!("lease pull failed: HTTP {status}")),
         }
@@ -258,23 +260,15 @@ impl Api {
     }
 }
 
-/// Parse the accepted lease response shapes:
-/// `{"leases": [...]}`, `{"lease": {...}}`, or a bare lease object.
-pub fn parse_leases(body: &str) -> Result<Vec<Lease>> {
+/// Parse the canonical lease response: `{"lease": {...}}`.
+pub fn parse_lease(body: &str) -> Result<Lease> {
     #[derive(Deserialize)]
-    #[serde(untagged)]
-    enum Body {
-        Envelope { leases: Vec<Lease> },
-        Wrapped { lease: Lease },
-        Single(Lease),
+    struct Envelope {
+        lease: Lease,
     }
 
-    let parsed: Body = serde_json::from_str(body).context("invalid lease response body")?;
-    Ok(match parsed {
-        Body::Envelope { leases } => leases,
-        Body::Wrapped { lease } => vec![lease],
-        Body::Single(lease) => vec![lease],
-    })
+    let envelope: Envelope = serde_json::from_str(body).context("invalid lease response body")?;
+    Ok(envelope.lease)
 }
 
 fn truncate(value: &str) -> String {
@@ -291,59 +285,61 @@ fn truncate(value: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{CandidateResponse, PullResult, StatusField, parse_leases};
+    use super::{CandidateResponse, PullResult, StatusField, parse_lease};
 
     #[test]
-    fn parses_lease_envelope_with_defaults() {
-        let body = r#"{"leases":[{"lease_id":"l_1","task_hash":"ab","nonce_count":4,"epoch":9,"tick":12}]}"#;
-        let leases = parse_leases(body).unwrap();
-        assert_eq!(leases.len(), 1);
-        assert_eq!(leases[0].lease_id, "l_1");
-        assert_eq!(leases[0].task_hash, "ab");
-        assert_eq!(leases[0].nonce_count, 4);
-        assert_eq!(leases[0].epoch, 9);
-        assert_eq!(leases[0].tick, 12);
+    fn parses_canonical_lease_with_defaults() {
+        let body = r#"{"lease":{"lease_id":"l_1","identity":"ID","epoch":9,"anchor_tick":12,"nonce_start":7,"nonce_count":4,"task_hash":"ab","expires_at_tick":20}}"#;
+        let lease = parse_lease(body).unwrap();
+        assert_eq!(lease.lease_id, "l_1");
+        assert_eq!(lease.identity, "ID");
+        assert_eq!(lease.epoch, 9);
+        assert_eq!(lease.anchor_tick, 12);
+        assert_eq!(lease.nonce_start, 7);
+        assert_eq!(lease.nonce_count, 4);
+        assert_eq!(lease.task_hash, "ab");
+        assert_eq!(lease.expires_at_tick, 20);
     }
 
     #[test]
-    fn parses_single_lease_and_defaults_nonce_count() {
-        let leases = parse_leases(r#"{"lease_id":"l_2","task_hash":"cd"}"#).unwrap();
-        assert_eq!(leases.len(), 1);
-        assert_eq!(leases[0].nonce_count, 1);
+    fn defaults_optional_lease_fields() {
+        let lease = parse_lease(r#"{"lease":{"lease_id":"l_2"}}"#).unwrap();
+        assert_eq!(lease.nonce_start, 0);
+        assert_eq!(lease.nonce_count, 1);
+        assert!(lease.task_hash.is_empty());
+        assert_eq!(lease.anchor_tick, 0);
     }
 
     #[test]
-    fn parses_wrapped_lease() {
-        let leases = parse_leases(r#"{"lease":{"lease_id":"l_3","nonce_count":2}}"#).unwrap();
-        assert_eq!(leases.len(), 1);
-        assert_eq!(leases[0].lease_id, "l_3");
-        assert!(leases[0].task_hash.is_empty());
-    }
-
-    #[test]
-    fn parses_empty_lease_list() {
-        assert!(parse_leases(r#"{"leases":[]}"#).unwrap().is_empty());
+    fn rejects_non_canonical_lease_shapes() {
+        assert!(parse_lease(r#"{"leases":[{"lease_id":"l_1"}]}"#).is_err());
+        assert!(parse_lease(r#"{"lease_id":"l_1"}"#).is_err());
     }
 
     #[test]
     fn candidate_acceptance_shapes() {
-        let accepted: CandidateResponse = serde_json::from_str(r#"{"accepted":true}"#).unwrap();
+        let accepted: CandidateResponse =
+            serde_json::from_str(r#"{"candidate_id":"c_1","status":"accepted"}"#).unwrap();
         assert!(accepted.is_accepted());
+        assert_eq!(accepted.candidate_id.as_deref(), Some("c_1"));
+        assert!(matches!(accepted.status, Some(StatusField::Word(_))));
 
-        let rejected: CandidateResponse =
-            serde_json::from_str(r#"{"accepted":false,"reason":"bar_not_met"}"#).unwrap();
+        let pending: CandidateResponse =
+            serde_json::from_str(r#"{"candidate_id":"c_2","status":"pending"}"#).unwrap();
+        assert!(pending.is_accepted());
+
+        let rejected: CandidateResponse = serde_json::from_str(
+            r#"{"candidate_id":"c_3","status":"rejected","reason":"bar_not_met"}"#,
+        )
+        .unwrap();
         assert!(!rejected.is_accepted());
         assert_eq!(rejected.reason.as_deref(), Some("bar_not_met"));
-
-        let word: CandidateResponse = serde_json::from_str(r#"{"status":"accepted"}"#).unwrap();
-        assert!(word.is_accepted());
-        assert!(matches!(word.status, Some(StatusField::Word(_))));
 
         let flag: CandidateResponse = serde_json::from_str(r#"{"status":false}"#).unwrap();
         assert!(!flag.is_accepted());
 
-        let empty: CandidateResponse = serde_json::from_str("{}").unwrap();
-        assert!(empty.is_accepted());
+        let legacy: CandidateResponse = serde_json::from_str(r#"{"accepted":true}"#).unwrap();
+        assert!(legacy.is_accepted());
     }
 
     #[test]

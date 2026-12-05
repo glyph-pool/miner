@@ -39,14 +39,14 @@ polls again immediately (100 ms pacing).
 |---|---|---|---|
 | `--gateway URL` | `ABYSSPOOL_GATEWAY` | `https://pool.glyphq.org/api` | Gateway base URL |
 | `--name NAME` | — | `$HOSTNAME` | Worker name sent at registration |
-| `--threads N` | — | `1` | Requested thread count sent in `want`/`threads`; demo submissions are sequential |
+| `--threads N` | — | `1` | Local worker parallelism hint; the demo currently submits nonces sequentially |
 | `--once` | — | off | One lease cycle, then exit |
 
 | Env | Meaning |
 |---|---|
 | `ABYSSPOOL_GATEWAY` | Gateway base URL (same as `--gateway`) |
-| `ABYSSPOOL_TOKEN` | Bearer token; overrides the stored token and is not written to disk |
-| `ABYSSPOOL_WORKER_ID` | Worker id override; requested at registration when no token exists |
+| `ABYSSPOOL_TOKEN` | Bearer token; overrides the stored token and is not written to disk. Requires `ABYSSPOOL_WORKER_ID` when no state file exists |
+| `ABYSSPOOL_WORKER_ID` | Worker id override; used in lease/candidate requests and persisted with a new token |
 | `ABYSSPOOL_STATE_DIR` | State directory override (default `$XDG_CONFIG_HOME/abysspool`, else `~/.config/abysspool`) |
 | `RUST_LOG` | Tracing filter (default `info`); logs go to stderr |
 
@@ -80,23 +80,20 @@ curl -sS -X POST http://127.0.0.1:8080/v1/workers/register \
 # => 200 {"worker_id":"w_1","token":"wt_secret"}
 ```
 
-An optional `worker_id` field is sent when `ABYSSPOOL_WORKER_ID` (or a stored
-id) is present.
-
 ### Pull leases
 
 ```sh
 curl -sS -X POST http://127.0.0.1:8080/v1/leases:pull \
   -H 'authorization: Bearer wt_secret' \
   -H 'content-type: application/json' \
-  -d '{"threads":1,"want":1}'
+  -d '{"worker_id":"w_1","max_leases":1}'
 # => 204 (no work)
-# => 200 {"leases":[{"lease_id":"l_1","task_hash":"<hex>","nonce_count":8,"epoch":228,"tick":1000}]}
+# => 200 {"lease":{"lease_id":"l_1","identity":"<60-char id>","epoch":228,"anchor_tick":1000,"nonce_start":0,"nonce_count":8,"task_hash":"<hex>","expires_at_tick":1010}}
 ```
 
-A single lease object or `{"lease": {...}}` is also accepted, but the canonical
-shape is `{"leases":[...]}`. `nonce_count` defaults to `1`; the client caps it at
-1024 per lease. `epoch`/`tick` are echoed into metrics.
+The client requests one lease per cycle. `nonce_count` defaults to `1` and is
+capped at 1024. Candidate nonces are `nonce_start + i` for
+`i in 0..nonce_count`. `epoch` and `anchor_tick` are echoed into metrics.
 
 ### Submit candidate
 
@@ -104,13 +101,14 @@ shape is `{"leases":[...]}`. `nonce_count` defaults to `1`; the client caps it a
 curl -sS -X POST http://127.0.0.1:8080/v1/candidates \
   -H 'authorization: Bearer wt_secret' \
   -H 'content-type: application/json' \
-  -d '{"lease_id":"l_1","nonce":0,"score":0.42,"task_hash":"<hex>"}'
-# => 200 {"accepted":true}
-# => 200 {"accepted":false,"reason":"bar_not_met"}
+  -d '{"lease_id":"l_1","worker_id":"w_1","nonce":0,"score":0.42,"payload_hash":"<64 hex>"}'
+# => 200 {"candidate_id":"c_1","status":"accepted","reason":null}
+# => 200 {"candidate_id":"c_2","status":"rejected","reason":"bar_not_met"}
 ```
 
-`{"status":"accepted"}` / `{"status":false}` are also understood. An empty `2xx`
-body counts as accepted.
+Accepted status words are `accepted`, `ok`, `committed`, `scored`, `queued`,
+and `pending`; an empty `2xx` body also counts as accepted. The demo sends
+`payload_hash = hex(sha256("lease_id|nonce"))`.
 
 ### Score
 
@@ -120,7 +118,8 @@ demo_score(lease_id, nonce, task_hash) =
     / 2^53
 ```
 
-Deterministic, finite, and in `[0, 1)`. Again: this is **not** bpp9000.
+Deterministic, finite, and in `[0, 1)`. The payload hash is likewise a
+placeholder. Again: this is **not** bpp9000.
 
 ## Metrics
 

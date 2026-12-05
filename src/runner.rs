@@ -1,6 +1,6 @@
 use crate::api::{Api, CandidateRequest, DEFAULT_GATEWAY, Lease, PullResult, SubmitOutcome};
 use crate::config::{self, StoredConfig};
-use crate::score::demo_score;
+use crate::score::{demo_payload_hash, demo_score};
 use anyhow::{Context, Result, bail};
 use serde::Serialize;
 use std::path::PathBuf;
@@ -79,6 +79,12 @@ pub async fn run(options: Options) -> Result<()> {
     } else {
         info!(gateway = %miner.api.gateway(), worker_id = %miner.worker_id, "reusing stored token");
     }
+    info!(
+        gateway = %miner.api.gateway(),
+        worker_id = %miner.worker_id,
+        threads = miner.threads,
+        "worker started"
+    );
 
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     tokio::spawn(async move {
@@ -92,12 +98,7 @@ pub async fn run(options: Options) -> Result<()> {
 
 impl Miner {
     async fn register(&mut self) -> Result<()> {
-        let requested_id = if self.worker_id.is_empty() {
-            None
-        } else {
-            Some(self.worker_id.as_str())
-        };
-        let response = self.api.register(&self.name, requested_id).await?;
+        let response = self.api.register(&self.name).await?;
         self.token = response.token;
         if !response.worker_id.is_empty() {
             self.worker_id = response.worker_id;
@@ -144,14 +145,11 @@ impl Miner {
                 Ok(PullResult::NoLease) => {
                     debug!("no leases available");
                 }
-                Ok(PullResult::Leases(leases)) => {
-                    worked = !leases.is_empty();
-                    for lease in leases {
-                        if *shutdown.borrow() {
-                            break;
-                        }
+                Ok(PullResult::Lease(lease)) => {
+                    worked = true;
+                    if !*shutdown.borrow() {
                         epoch = lease.epoch;
-                        tick = lease.tick;
+                        tick = lease.anchor_tick;
                         metrics.epoch = epoch;
                         metrics.tick = tick;
                         metrics.leases += 1;
@@ -196,22 +194,17 @@ impl Miner {
     }
 
     async fn pull(&mut self) -> Result<PullResult> {
-        let worker_id = if self.worker_id.is_empty() {
-            None
-        } else {
-            Some(self.worker_id.clone())
-        };
+        if self.worker_id.is_empty() {
+            bail!(
+                "no worker id available; register once or set ABYSSPOOL_WORKER_ID alongside ABYSSPOOL_TOKEN"
+            );
+        }
+        let worker_id = self.worker_id.clone();
         let token = self.token.clone();
-        let mut result = self
-            .api
-            .pull(&token, worker_id.as_deref(), self.threads)
-            .await?;
+        let mut result = self.api.pull(&token, &worker_id, 1).await?;
         if result == PullResult::Unauthorized {
             self.register().await?;
-            result = self
-                .api
-                .pull(&self.token, worker_id.as_deref(), self.threads)
-                .await?;
+            result = self.api.pull(&self.token, &worker_id, 1).await?;
             if result == PullResult::Unauthorized {
                 bail!("gateway rejected credentials after re-registration");
             }
@@ -241,13 +234,16 @@ impl Miner {
             );
         }
 
-        for nonce in 0..count {
+        for offset in 0..count {
+            let nonce = lease.nonce_start.saturating_add(offset);
             let score = demo_score(&lease.lease_id, nonce, &lease.task_hash);
+            let payload_hash = demo_payload_hash(&lease.lease_id, nonce);
             let candidate = CandidateRequest {
                 lease_id: lease.lease_id.clone(),
+                worker_id: self.worker_id.clone(),
                 nonce,
                 score,
-                task_hash: lease.task_hash.clone(),
+                payload_hash,
             };
             metrics.submitted += 1;
             match self.submit(candidate, reauth_used).await? {

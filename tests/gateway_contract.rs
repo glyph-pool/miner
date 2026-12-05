@@ -4,6 +4,7 @@
 //! (including 204), and candidate submission.
 
 use abysspool_miner::api::{Api, CandidateRequest, PullResult, SubmitOutcome};
+use abysspool_miner::score::demo_payload_hash;
 use serde_json::Value;
 use std::collections::HashMap;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -95,12 +96,15 @@ async fn registers_pulls_and_submits_against_documented_contract() {
             Some("Bearer test-token")
         );
         let json: Value = serde_json::from_slice(&body).unwrap();
-        assert_eq!(json["threads"], 2);
+        assert_eq!(json["worker_id"], "w_1");
+        assert_eq!(json["max_leases"], 1);
+        assert!(json.get("threads").is_none());
+        assert!(json.get("want").is_none());
         respond(
             &mut stream,
             "200 OK",
             Some(
-                r#"{"leases":[{"lease_id":"lease-1","task_hash":"abc123","nonce_count":2,"epoch":228,"tick":1000}]}"#,
+                r#"{"lease":{"lease_id":"lease-1","identity":"ID-1","epoch":228,"anchor_tick":1000,"nonce_start":5,"nonce_count":2,"task_hash":"abc123","expires_at_tick":1010}}"#,
             ),
         )
         .await;
@@ -115,10 +119,17 @@ async fn registers_pulls_and_submits_against_documented_contract() {
         );
         let json: Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(json["lease_id"], "lease-1");
-        assert_eq!(json["nonce"], 0);
-        assert_eq!(json["task_hash"], "abc123");
+        assert_eq!(json["worker_id"], "w_1");
+        assert_eq!(json["nonce"], 5);
         assert!(json["score"].as_f64().unwrap() >= 0.0);
-        respond(&mut stream, "200 OK", Some(r#"{"accepted":true}"#)).await;
+        assert_eq!(json["payload_hash"], demo_payload_hash("lease-1", 5));
+        assert!(json.get("task_hash").is_none());
+        respond(
+            &mut stream,
+            "200 OK",
+            Some(r#"{"candidate_id":"c_1","status":"accepted"}"#),
+        )
+        .await;
 
         // 4. Empty pull returns 204 No Content.
         let (mut stream, _) = listener.accept().await.unwrap();
@@ -129,27 +140,32 @@ async fn registers_pulls_and_submits_against_documented_contract() {
 
     let api = Api::new(format!("http://{address}")).unwrap();
 
-    let registration = api.register("rig-1", None).await.unwrap();
+    let registration = api.register("rig-1").await.unwrap();
     assert_eq!(registration.worker_id, "w_1");
     assert_eq!(registration.token, "test-token");
 
-    let pulled = api.pull("test-token", Some("w_1"), 2).await.unwrap();
+    let pulled = api.pull("test-token", "w_1", 1).await.unwrap();
     let lease = match pulled {
-        PullResult::Leases(leases) => {
-            assert_eq!(leases.len(), 1);
-            leases[0].clone()
-        }
-        other => panic!("expected leases, got {other:?}"),
+        PullResult::Lease(lease) => lease,
+        other => panic!("expected a lease, got {other:?}"),
     };
     assert_eq!(lease.lease_id, "lease-1");
+    assert_eq!(lease.identity, "ID-1");
+    assert_eq!(lease.anchor_tick, 1000);
+    assert_eq!(lease.nonce_start, 5);
     assert_eq!(lease.nonce_count, 2);
     assert_eq!(lease.epoch, 228);
 
     let candidate = CandidateRequest {
         lease_id: lease.lease_id.clone(),
-        nonce: 0,
-        score: abysspool_miner::score::demo_score(&lease.lease_id, 0, &lease.task_hash),
-        task_hash: lease.task_hash.clone(),
+        worker_id: "w_1".to_string(),
+        nonce: lease.nonce_start,
+        score: abysspool_miner::score::demo_score(
+            &lease.lease_id,
+            lease.nonce_start,
+            &lease.task_hash,
+        ),
+        payload_hash: demo_payload_hash(&lease.lease_id, lease.nonce_start),
     };
     let outcome = api
         .submit_candidate("test-token", &candidate)
@@ -158,7 +174,7 @@ async fn registers_pulls_and_submits_against_documented_contract() {
     assert_eq!(outcome, SubmitOutcome::Accepted);
 
     assert_eq!(
-        api.pull("test-token", None, 1).await.unwrap(),
+        api.pull("test-token", "w_1", 1).await.unwrap(),
         PullResult::NoLease
     );
 
