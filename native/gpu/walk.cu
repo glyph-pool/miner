@@ -320,7 +320,7 @@ __device__ Rating compute_from_current(unsigned int shift_limit, unsigned int l,
 //   job_seeds   count * 10000 u64
 //   out_ann     count * 34816
 //   out_fields  count * 4 u32 { error, shift, valid, ticks }
-extern "C" __global__ void __launch_bounds__(256, 2) walk_kernel(const unsigned char* __restrict__ jobs_ann,
+extern "C" __global__ void __launch_bounds__(256, 3) walk_kernel(const unsigned char* __restrict__ jobs_ann,
                                        const unsigned int* __restrict__ job_fields,
                                        const unsigned long long* __restrict__ job_seeds,
                                        unsigned char* __restrict__ out_ann,
