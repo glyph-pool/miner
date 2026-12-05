@@ -696,6 +696,7 @@ impl Miner {
         // The lease authorises offsets [0, nonce_count). The base nonce's
         // final eight bytes are zero; each candidate sets them to its offset.
         let count = lease.nonce_count.clamp(1, MAX_NONCES_PER_LEASE);
+        let parent_score = task.parent_score;
         let parent = match anchor {
             Some(_) => match task.parent_ann.as_deref() {
                 Some(encoded) => {
@@ -721,6 +722,7 @@ impl Miner {
             },
             None => None,
         };
+        let parent_shift = parent.as_ref().map(|(_, shift)| *shift);
         // A root lease scans its full range. A parent lease may abort once the
         // configured fraction (or the reroot probe) is walked without a
         // candidate that advances past the parent or clears the floor.
@@ -804,8 +806,20 @@ impl Miner {
             .candidates
             .iter()
             .filter(|candidate| {
-                candidate.scored.valid
-                    && (candidate.scored.shift > 0 || candidate.scored.error <= solution_threshold)
+                if !candidate.scored.valid {
+                    return false;
+                }
+                match (parent_shift, parent_score) {
+                    // A parented lease must strictly improve the recorded
+                    // parent: higher shift, or equal shift and lower error.
+                    (Some(shift), Some(score)) => {
+                        candidate.scored.shift > shift
+                            || (candidate.scored.shift == shift && candidate.scored.error < score)
+                    }
+                    // Legacy parent without a score still needs an admissible
+                    // frame; root leases use the frame-0 floor.
+                    _ => candidate.scored.shift > 0 || candidate.scored.error <= solution_threshold,
+                }
             })
             .cloned()
             .collect();

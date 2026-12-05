@@ -64,6 +64,8 @@ pub struct LeaseTask {
     /// Parent shift for the parent ANN; default 0.
     #[serde(default)]
     pub parent_shift: Option<u32>,
+    #[serde(default)]
+    pub parent_score: Option<u32>,
     /// Pool-broadcast search direction. Workers execute this plan; they do not
     /// choose a root, parent, anchor or L/K arm themselves.
     #[serde(default)]
