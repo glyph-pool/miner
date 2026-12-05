@@ -473,6 +473,18 @@ impl Gpu {
             // SAFETY: the PTX image is NUL-terminated and lives for the call.
             let code =
                 unsafe { (driver.cu_module_load_data)(&mut module, ptx.as_ptr().cast::<c_void>()) };
+            if code == 222 {
+                // CUDA_ERROR_UNSUPPORTED_PTX_VERSION: the embedded PTX comes
+                // from a newer toolkit than this driver understands.
+                let driver_version = driver_version()
+                    .map(|value| format!("{}.{}", value / 1000, (value % 1000) / 10))
+                    .unwrap_or_else(|| "unknown".to_string());
+                bail!(
+                    "CUDA driver {driver_version} cannot JIT the embedded PTX: the binary was built \
+                     with a newer CUDA toolkit than the driver supports. Rebuild with nvcc from a \
+                     toolkit no newer than the driver (for a 550.xx driver use CUDA 12.4 or older)."
+                );
+            }
             check(driver, code, "cuModuleLoadData (PTX JIT)")?;
 
             let mut function: CuFunction = ptr::null_mut();

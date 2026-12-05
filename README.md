@@ -61,6 +61,11 @@ mines and reports normally on hosts without any NVIDIA software. The CUDA
 toolkit is needed to build, not to run: point `GLYPH_CUDA_NVCC` at `nvcc`, or
 set `CUDA_PATH`/`CUDA_HOME`, or put `nvcc` on `PATH`.
 
+Build with a toolkit **no newer than the oldest driver you support**: the driver
+JITs the embedded PTX and rejects a newer PTX ISA (CUDA error 222). A HiveOS
+rig on driver 550.xx therefore needs CUDA 12.4 or older to build; the binary
+then runs on that driver and newer ones.
+
 Device selection:
 
 - `--device auto` (default): `both` when a usable GPU is present, otherwise CPU,

@@ -399,6 +399,24 @@ impl Api {
         }
     }
 
+    /// Release a fully scanned lease so the scheduler can issue fresh work for
+    /// the same identity. Idempotent: an accepted lease stays accepted.
+    pub async fn release_lease(&self, token: &str, lease_id: &str) -> Result<()> {
+        let url = self.url(&format!("/v1/leases/{lease_id}/release"));
+        let response = self
+            .send_with_retry(|| self.client.post(&url).bearer_auth(token))
+            .await?;
+        if response.status().is_success()
+            || response.status() == StatusCode::NOT_FOUND
+            || response.status() == StatusCode::CONFLICT
+        {
+            return Ok(());
+        }
+        let status = response.status();
+        let detail = response.text().await.unwrap_or_default();
+        anyhow::bail!("lease release failed: HTTP {status}: {detail}")
+    }
+
     pub async fn submit_candidate(
         &self,
         token: &str,

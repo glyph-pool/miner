@@ -17,7 +17,7 @@ use tracing::{debug, info, warn};
 
 /// Upper bound on candidates submitted per lease. The demo scorer is cheap, but
 /// a gateway-supplied `nonce_count` is untrusted input.
-const MAX_NONCES_PER_LEASE: u64 = 1024;
+const MAX_NONCES_PER_LEASE: u64 = 8192;
 const INITIAL_POLL_BACKOFF: Duration = Duration::from_secs(2);
 const MAX_POLL_BACKOFF: Duration = Duration::from_secs(30);
 
@@ -95,6 +95,22 @@ pub async fn run(options: Options) -> Result<()> {
     // `auto` falls back to CPU, and it reports why.
     let devices = gpu_cmd::resolve_devices(options.device, &options.gpus)?;
     let cpu_scan = options.device != DeviceMode::Gpu;
+    // Report the plan before any network or pool work so the selection (and
+    // any fallback reason) is visible even when registration fails.
+    println!(
+        "{}",
+        serde_json::json!({
+            "event": "devices",
+            "mode": options.device.name(),
+            "cpu_scan": cpu_scan,
+            "cpu_threads": if cpu_scan { options.threads.max(1) } else { 0 },
+            "gpus": devices.gpus.iter().map(|gpu| serde_json::json!({
+                "index": gpu.index,
+                "name": gpu.name,
+            })).collect::<Vec<_>>(),
+            "fallback_reason": devices.fallback_reason,
+        })
+    );
     let pool_size = if cpu_scan { threads } else { 1 };
     check_worker_memory(pool_size)?;
 
@@ -151,20 +167,6 @@ pub async fn run(options: Options) -> Result<()> {
     // work. A failure leaves the WAL intact for the next attempt.
     miner.startup_retry_failed = !miner.retry_pending().await;
 
-    println!(
-        "{}",
-        serde_json::json!({
-            "event": "devices",
-            "mode": miner.device_mode.name(),
-            "cpu_scan": miner.cpu_scan,
-            "cpu_threads": if miner.cpu_scan { miner.pool_size } else { 0 },
-            "gpus": miner.devices.gpus.iter().map(|gpu| serde_json::json!({
-                "index": gpu.index,
-                "name": gpu.name,
-            })).collect::<Vec<_>>(),
-            "fallback_reason": miner.devices.fallback_reason,
-        })
-    );
     info!(
         gateway = %miner.api.gateway(),
         worker_id = %miner.worker_id,
@@ -451,6 +453,11 @@ impl Miner {
                 }
             }
         }
+        // A full scan is over; let the same identity receive a fresh nonce
+        // range immediately instead of waiting for the lease TTL.
+        if let Err(error) = self.api.release_lease(&self.token, &lease.lease_id).await {
+            debug!(%error, "lease release failed; it will expire on its own");
+        }
         Ok(())
     }
 
@@ -664,6 +671,9 @@ impl Miner {
                 _ => "all authorised nonces were refused or timed out".to_string(),
             };
             report_status(&lease.lease_id, "no_admissible", &reason);
+            if let Err(error) = self.api.release_lease(&self.token, &lease.lease_id).await {
+                debug!(%error, "lease release failed; it will expire on its own");
+            }
             return Ok(());
         }
 
@@ -731,6 +741,11 @@ impl Miner {
                     bail!("gateway rejected credentials while submitting")
                 }
             }
+        }
+        // A full scan is over; let the same identity receive a fresh nonce
+        // range immediately instead of waiting for the lease TTL.
+        if let Err(error) = self.api.release_lease(&self.token, &lease.lease_id).await {
+            debug!(%error, "lease release failed; it will expire on its own");
         }
         Ok(())
     }

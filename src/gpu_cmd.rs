@@ -521,9 +521,24 @@ mod imp {
             }
         }
 
-        let mut verify: std::collections::BTreeSet<usize> =
-            (0..options.verify_samples.min(outs.len())).collect();
-        verify.extend(admissible.iter().copied());
+        // Profiling runs (`--no-verify`) never touch the scalar oracle; a
+        // submission path always verifies admissible candidates.
+        let mut verify: std::collections::BTreeSet<usize> = if options.verify {
+            (0..options.verify_samples.min(outs.len())).collect()
+        } else {
+            std::collections::BTreeSet::new()
+        };
+        if options.verify {
+            verify.extend(admissible.iter().copied());
+        }
+        let scores_le_4092 = outs
+            .iter()
+            .filter(|out| out.valid && out.error <= 4092)
+            .count();
+        let scores_le_4350 = outs
+            .iter()
+            .filter(|out| out.valid && out.error <= 4350)
+            .count();
         for index in verify {
             let (offset, nonce) = &nonces[index];
             let scored = engine.score_from_parent(
@@ -606,7 +621,9 @@ mod imp {
                 "admissible": admissible.len(),
                 "best_error": best.map(|index| outs[index].error),
                 "best_shift": best.map(|index| outs[index].shift),
-                "parity": "verified",
+                "scores_le_4092": scores_le_4092,
+                "scores_le_4350": scores_le_4350,
+                "parity": if options.verify { "verified" } else { "unverified-profile" },
             })
         );
         Ok(true)
@@ -1188,7 +1205,9 @@ pub fn resolve_devices(mode: DeviceMode, requested: &[usize]) -> anyhow::Result<
 
 #[cfg(test)]
 mod tests {
-    use super::{DeviceMode, resolve_devices};
+    use super::DeviceMode;
+    #[cfg(not(feature = "cuda"))]
+    use super::resolve_devices;
 
     #[test]
     fn device_modes_parse_from_cli_values() {
