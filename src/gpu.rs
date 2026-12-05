@@ -18,7 +18,7 @@ use anyhow::{Result, bail};
 use crate::scoring::{ANN_BYTES, EngineConfig, MUTATION_SEEDS, SEQUENCE_LENGTH};
 
 const CUDA_SUCCESS: c_int = 0;
-const CU_THREADS_PER_BLOCK: u32 = 512;
+const CU_THREADS_PER_BLOCK: u32 = 1024;
 const CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR: c_int = 75;
 const CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR: c_int = 76;
 
