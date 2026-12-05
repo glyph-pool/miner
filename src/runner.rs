@@ -443,7 +443,13 @@ impl Miner {
 
         let digest = scoring::ann_digest(&scored.ann);
         let payload_hash = hex::encode(digest);
-        let child_ann_hash = hex::encode(&digest[..4]);
+        // The reference childAnnHash is K12(ANN)[0..4] read little-endian; the
+        // CSV stores that u32 as hex. Keep this encoding canonical across
+        // miner and verifier.
+        let child_ann_hash = format!(
+            "{:08x}",
+            u32::from_le_bytes([digest[0], digest[1], digest[2], digest[3]])
+        );
         let candidate = CandidateRequest {
             lease_id: lease.lease_id.clone(),
             worker_id: self.worker_id.clone(),
@@ -520,6 +526,16 @@ async fn sleep_or_shutdown(shutdown: &mut watch::Receiver<bool>, duration: Durat
 #[cfg(test)]
 mod tests {
     use super::decode_targets;
+
+    #[test]
+    fn child_ann_hash_is_reference_little_endian() {
+        let digest = [0x40u8, 0xaa, 0x5f, 0x27];
+        let value = format!(
+            "{:08x}",
+            u32::from_le_bytes([digest[0], digest[1], digest[2], digest[3]])
+        );
+        assert_eq!(value, "275faa40");
+    }
 
     #[test]
     fn targets_accept_provider_bitstring_and_scheduler_hex() {
