@@ -321,6 +321,11 @@ impl Miner {
                             warn!(lease_id = %lease.lease_id, error = %err, "lease processing failed");
                             work_failure
                                 .get_or_insert_with(|| format!("lease {}: {err}", lease.lease_id));
+                            if let Err(release) =
+                                self.api.release_lease(&self.token, &lease.lease_id).await
+                            {
+                                warn!(%release, "failed to release a failed lease");
+                            }
                         }
                     }
                 }
