@@ -10,6 +10,9 @@ on:
         required: true
         default: v0.1.0
 
+env:
+  RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+
 permissions:
   contents: write
 
@@ -28,8 +31,8 @@ jobs:
           mkdir -p dist/linux
           cp target/release/glyph-pool-miner dist/linux/
           cp README.md dist/linux/
-          tar -C dist/linux -czf "glyph-pool-miner-${GITHUB_REF_NAME}-linux-x86_64.tar.gz" .
-          sha256sum "glyph-pool-miner-${GITHUB_REF_NAME}-linux-x86_64.tar.gz" > SHA256SUMS.linux
+          tar -C dist/linux -czf "glyph-pool-miner-${RELEASE_TAG}-linux-x86_64.tar.gz" .
+          sha256sum "glyph-pool-miner-${RELEASE_TAG}-linux-x86_64.tar.gz" > SHA256SUMS.linux
       - uses: actions/upload-artifact@v4
         with:
           name: linux
@@ -58,8 +61,8 @@ jobs:
           mkdir -p dist/windows
           cp target/x86_64-pc-windows-gnu/release/glyph-pool-miner.exe dist/windows/
           cp README.md dist/windows/
-          (cd dist/windows && zip -q -r "../../glyph-pool-miner-${GITHUB_REF_NAME}-windows-x86_64.zip" .)
-          sha256sum "glyph-pool-miner-${GITHUB_REF_NAME}-windows-x86_64.zip" > SHA256SUMS.windows
+          (cd dist/windows && zip -q -r "../../glyph-pool-miner-${RELEASE_TAG}-windows-x86_64.zip" .)
+          sha256sum "glyph-pool-miner-${RELEASE_TAG}-windows-x86_64.zip" > SHA256SUMS.windows
       - uses: actions/upload-artifact@v4
         with:
           name: windows
@@ -82,8 +85,8 @@ jobs:
           mkdir -p dist/glyphminer
           tar -xzf artifacts/glyph-pool-miner-*-linux-x86_64.tar.gz -C dist/glyphminer
           cp packaging/hiveos/glyphminer/h-* packaging/hiveos/install.sh dist/glyphminer/
-          tar -C dist -czf "glyphminer-${GITHUB_REF_NAME}-hiveos.tar.gz" glyphminer
-          sha256sum "glyphminer-${GITHUB_REF_NAME}-hiveos.tar.gz" > SHA256SUMS.hiveos
+          tar -C dist -czf "glyphminer-${RELEASE_TAG}-hiveos.tar.gz" glyphminer
+          sha256sum "glyphminer-${RELEASE_TAG}-hiveos.tar.gz" > SHA256SUMS.hiveos
       - uses: actions/upload-artifact@v4
         with:
           name: hiveos
@@ -103,7 +106,7 @@ jobs:
       - name: Publish GitHub release
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG: ${{ inputs.tag || github.ref_name }}
+          TAG: ${{ env.RELEASE_TAG }}
         run: |
           set -euo pipefail
           if gh release view "$TAG" >/dev/null 2>&1; then
