@@ -144,12 +144,12 @@ pub fn run(options: &Options) -> Result<bool> {
                         &node.anchor,
                         options.engine_config.shift_limit,
                     )?;
-                    // A missing hash cannot vouch for the ANN; only a present one
-                    // gates the row.
+                    // A missing hash cannot vouch for the ANN. Ant vectors are
+                    // fail-closed: no expected hash means the row fails.
                     let child_ok = node
                         .child_hash
                         .map(|expected| child_hash_matches(&scored.ann, expected))
-                        .unwrap_or(true);
+                        .unwrap_or(false);
                     let matches = score_matches(&scored, node.score, node.shift) && child_ok;
                     checked += 1;
                     if !matches {

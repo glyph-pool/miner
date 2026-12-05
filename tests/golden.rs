@@ -72,10 +72,11 @@ fn reference_rows_score_exactly() {
         if let Some(shift) = node.shift {
             assert_eq!(scored.shift, shift, "chain {} shift mismatch", chain.id);
         }
-        if let Some(expected) = node.child_hash {
-            let digest = ann_digest(&scored.ann);
-            let got = u32::from_le_bytes([digest[0], digest[1], digest[2], digest[3]]);
-            assert_eq!(got, expected, "chain {} ANN mismatch", chain.id);
-        }
+        let expected = node
+            .child_hash
+            .expect("authoritative ant fixtures must carry childAnnHash");
+        let digest = ann_digest(&scored.ann);
+        let got = u32::from_le_bytes([digest[0], digest[1], digest[2], digest[3]]);
+        assert_eq!(got, expected, "chain {} ANN mismatch", chain.id);
     }
 }
