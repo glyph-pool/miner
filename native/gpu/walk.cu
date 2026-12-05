@@ -35,7 +35,6 @@ static_assert(sizeof(State) == GPU_LINKS * sizeof(unsigned short) +
 // Static shared total: 2 states (30720) + 2 neuron buffers (2048) + scalars.
 // Dropping the rollback copy leaves room for more resident blocks per SM.
 __shared__ State s_cur;
-__shared__ State s_best;
 __shared__ unsigned char s_neuron_a[GPU_NEURON_COUNT];
 __shared__ unsigned char s_neuron_b[GPU_NEURON_COUNT];
 __shared__ unsigned int s_shift;
@@ -88,6 +87,21 @@ __device__ __forceinline__ void copy_state(State* dst, const State* src) {
     }
     for (unsigned i = threadIdx.x; i < GPU_NEURON_COUNT; i += kThreads) {
         dst->lut[i] = src->lut[i];
+    }
+}
+
+__device__ void store_state(unsigned char* dst) {
+    for (unsigned i = threadIdx.x; i < GPU_LINKS; i += kThreads) {
+        const unsigned short value = s_cur.wiring[i];
+        dst[2 * i] = static_cast<unsigned char>(value & 0xFF);
+        dst[2 * i + 1] = static_cast<unsigned char>(value >> 8);
+    }
+    for (unsigned n = threadIdx.x; n < GPU_NEURON_COUNT; n += kThreads) {
+        dst[GPU_LINKS * 2 + n] = s_cur.initial[n];
+        const unsigned base = GPU_LINKS * 2 + GPU_NEURON_COUNT + n * GPU_LUT_SIZE;
+        for (unsigned j = 0; j < GPU_LUT_SIZE; ++j) {
+            dst[base + j] = lut_at(s_cur.lut, n, j);
+        }
     }
 }
 
@@ -240,12 +254,12 @@ __device__ Rating compute_from_current(unsigned int shift_limit, unsigned int l,
                                        unsigned int mode, const unsigned long long* seeds,
                                        unsigned int advance_threshold,
                                        const unsigned char* targets, unsigned int control,
-                                       unsigned int output) {
+                                       unsigned int output, unsigned char* out_ann) {
     const unsigned tid = threadIdx.x;
     Rating cur = advance_shift(advance_threshold, shift_limit, targets, control, output,
                                GPU_INVALID_ERROR - 1u);
     Rating best = cur;
-    copy_state(&s_best, &s_cur);
+    store_state(out_ann);
     __syncthreads();
 
     for (unsigned step = 0; step < GPU_MUTATIONS; ++step) {
@@ -300,7 +314,7 @@ __device__ Rating compute_from_current(unsigned int shift_limit, unsigned int l,
             }
         }
         if (s_snapshot != 0) {
-            copy_state(&s_best, &s_cur);
+            store_state(out_ann);
         }
         __syncthreads();
     }
@@ -320,7 +334,7 @@ __device__ Rating compute_from_current(unsigned int shift_limit, unsigned int l,
 //   job_seeds   count * 10000 u64
 //   out_ann     count * 34816
 //   out_fields  count * 4 u32 { error, shift, valid, ticks }
-extern "C" __global__ void __launch_bounds__(256, 3) walk_kernel(const unsigned char* __restrict__ jobs_ann,
+extern "C" __global__ void __launch_bounds__(256, 5) walk_kernel(const unsigned char* __restrict__ jobs_ann,
                                        const unsigned int* __restrict__ job_fields,
                                        const unsigned long long* __restrict__ job_seeds,
                                        unsigned char* __restrict__ out_ann,
@@ -355,26 +369,13 @@ extern "C" __global__ void __launch_bounds__(256, 3) walk_kernel(const unsigned 
     __syncthreads();
 
     const Rating best = compute_from_current(fields[0], fields[2], fields[3], fields[4], seeds,
-                                             advance_threshold, targets, control, output);
+                                             advance_threshold, targets, control, output, out_ann);
 
-    unsigned char* dst = out_ann + static_cast<unsigned long long>(job) * GPU_ANN_BYTES;
     unsigned int* result = out_fields + job * 4u;
     if (tid == 0) {
         result[0] = best.error;
         result[1] = best.shift;
         result[2] = rating_valid(best) ? 1u : 0u;
         result[3] = s_total_ticks;
-    }
-    for (unsigned i = tid; i < GPU_LINKS; i += kThreads) {
-        const unsigned short value = s_best.wiring[i];
-        dst[2 * i] = static_cast<unsigned char>(value & 0xFF);
-        dst[2 * i + 1] = static_cast<unsigned char>(value >> 8);
-    }
-    for (unsigned n = tid; n < GPU_NEURON_COUNT; n += kThreads) {
-        dst[GPU_LINKS * 2 + n] = s_best.initial[n];
-        const unsigned base = GPU_LINKS * 2 + GPU_NEURON_COUNT + n * GPU_LUT_SIZE;
-        for (unsigned j = 0; j < GPU_LUT_SIZE; ++j) {
-            dst[base + j] = lut_at(s_best.lut, n, j);
-        }
     }
 }
