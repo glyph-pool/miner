@@ -291,7 +291,7 @@ fn real_binary_mines_task_lease_end_to_end() {
     let score = candidate["score"]
         .as_u64()
         .unwrap_or_else(|| panic!("score must be a JSON integer: {candidate}"));
-    assert!(score > 0, "score must be positive: {candidate}");
+    assert_eq!(score, 6534, "deterministic fixture score: {candidate}");
     assert_eq!(
         candidate["nonce_hex"].as_str(),
         Some(nonce.as_str()),
@@ -300,9 +300,9 @@ fn real_binary_mines_task_lease_end_to_end() {
     let child_ann_hash = candidate["child_ann_hash"]
         .as_str()
         .unwrap_or_else(|| panic!("child_ann_hash missing: {candidate}"));
-    assert!(
-        is_hex(child_ann_hash, 8),
-        "child_ann_hash must be 8 hex chars: {child_ann_hash}"
+    assert_eq!(
+        child_ann_hash, "12b72029",
+        "reference little-endian childAnnHash: {child_ann_hash}"
     );
     let payload_hash = candidate["payload_hash"]
         .as_str()
