@@ -30,14 +30,16 @@ jobs:
           set -euo pipefail
           mkdir -p dist/linux
           cp target/release/glyph-pool-miner dist/linux/
+          cp target/release/glyph-pool-miner "glyph-pool-miner-linux-x86_64"
           cp README.md dist/linux/
           tar -C dist/linux -czf "glyph-pool-miner-${RELEASE_TAG}-linux-x86_64.tar.gz" .
-          sha256sum "glyph-pool-miner-${RELEASE_TAG}-linux-x86_64.tar.gz" > SHA256SUMS.linux
+          sha256sum "glyph-pool-miner-${RELEASE_TAG}-linux-x86_64.tar.gz" "glyph-pool-miner-linux-x86_64" > SHA256SUMS.linux
       - uses: actions/upload-artifact@v4
         with:
           name: linux
           path: |
             glyph-pool-miner-*-linux-x86_64.tar.gz
+            glyph-pool-miner-linux-x86_64
             SHA256SUMS.linux
 
   windows:
@@ -60,14 +62,16 @@ jobs:
           set -euo pipefail
           mkdir -p dist/windows
           cp target/x86_64-pc-windows-gnu/release/glyph-pool-miner.exe dist/windows/
+          cp target/x86_64-pc-windows-gnu/release/glyph-pool-miner.exe "glyph-pool-miner-windows-x86_64.exe"
           cp README.md dist/windows/
           (cd dist/windows && zip -q -r "../../glyph-pool-miner-${RELEASE_TAG}-windows-x86_64.zip" .)
-          sha256sum "glyph-pool-miner-${RELEASE_TAG}-windows-x86_64.zip" > SHA256SUMS.windows
+          sha256sum "glyph-pool-miner-${RELEASE_TAG}-windows-x86_64.zip" "glyph-pool-miner-windows-x86_64.exe" > SHA256SUMS.windows
       - uses: actions/upload-artifact@v4
         with:
           name: windows
           path: |
             glyph-pool-miner-*-windows-x86_64.zip
+            glyph-pool-miner-windows-x86_64.exe
             SHA256SUMS.windows
 
   hiveos:
