@@ -16,5 +16,10 @@ fn main() {
         println!("cargo:rustc-link-lib=dylib=stdc++");
     } else if target.contains("apple") {
         println!("cargo:rustc-link-lib=dylib=c++");
+    } else if target.contains("windows") {
+        // Keep the Windows zip self-contained; do not require a MinGW DLL on
+        // the miner's PATH.
+        println!("cargo:rustc-link-arg=-static-libgcc");
+        println!("cargo:rustc-link-arg=-static-libstdc++");
     }
 }

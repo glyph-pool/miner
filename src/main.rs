@@ -30,6 +30,9 @@ struct Cli {
     /// Use the SHA-256 demo scorer instead of the bpp9000 kernel.
     #[arg(long)]
     demo: bool,
+    /// Accepted for HiveOS compatibility; the current client is headless.
+    #[arg(long, hide = true)]
+    no_tui: bool,
 }
 
 #[derive(Debug, Subcommand)]

@@ -1,0 +1,107 @@
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build
+        run: cargo build --release --locked
+      - name: Package
+        run: |
+          set -euo pipefail
+          mkdir -p dist/linux
+          cp target/release/glyph-pool-miner dist/linux/
+          cp README.md dist/linux/
+          tar -C dist/linux -czf "glyph-pool-miner-${GITHUB_REF_NAME}-linux-x86_64.tar.gz" .
+          sha256sum "glyph-pool-miner-${GITHUB_REF_NAME}-linux-x86_64.tar.gz" > SHA256SUMS.linux
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux
+          path: |
+            glyph-pool-miner-*-linux-x86_64.tar.gz
+            SHA256SUMS.linux
+
+  windows:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-gnu
+      - name: MinGW C++ toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends g++-mingw-w64-x86-64-posix
+          echo "CC_x86_64_pc_windows_gnu=x86_64-w64-mingw32-gcc-posix" >> "$GITHUB_ENV"
+          echo "CXX_x86_64_pc_windows_gnu=x86_64-w64-mingw32-g++-posix" >> "$GITHUB_ENV"
+      - name: Build
+        run: cargo build --release --locked --target x86_64-pc-windows-gnu
+      - name: Package
+        run: |
+          set -euo pipefail
+          mkdir -p dist/windows
+          cp target/x86_64-pc-windows-gnu/release/glyph-pool-miner.exe dist/windows/
+          cp README.md dist/windows/
+          (cd dist/windows && zip -q -r "../../glyph-pool-miner-${GITHUB_REF_NAME}-windows-x86_64.zip" .)
+          sha256sum "glyph-pool-miner-${GITHUB_REF_NAME}-windows-x86_64.zip" > SHA256SUMS.windows
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows
+          path: |
+            glyph-pool-miner-*-windows-x86_64.zip
+            SHA256SUMS.windows
+
+  hiveos:
+    needs: linux
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: linux
+          path: artifacts
+      - name: Package
+        run: |
+          set -euo pipefail
+          mkdir -p dist/glyphminer
+          tar -xzf artifacts/glyph-pool-miner-*-linux-x86_64.tar.gz -C dist/glyphminer
+          cp packaging/hiveos/glyphminer/h-* packaging/hiveos/install.sh dist/glyphminer/
+          tar -C dist -czf "glyphminer-${GITHUB_REF_NAME}-hiveos.tar.gz" glyphminer
+          sha256sum "glyphminer-${GITHUB_REF_NAME}-hiveos.tar.gz" > SHA256SUMS.hiveos
+      - uses: actions/upload-artifact@v4
+        with:
+          name: hiveos
+          path: |
+            glyphminer-*-hiveos.tar.gz
+            SHA256SUMS.hiveos
+
+  publish:
+    needs: [linux, windows, hiveos]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: assets
+          merge-multiple: true
+      - name: Publish GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" assets/* --clobber
+          else
+            gh release create "$TAG" assets/* --generate-notes --title "Glyph Pool miner $TAG"
+          fi
