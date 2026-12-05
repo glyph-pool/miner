@@ -209,7 +209,7 @@ impl Api {
         }
         let client = Client::builder()
             .user_agent(concat!("glyph-pool-miner/", env!("CARGO_PKG_VERSION")))
-            .timeout(Duration::from_secs(30))
+            .timeout(Duration::from_secs(90))
             .build()
             .context("failed to build HTTP client")?;
         Ok(Self {

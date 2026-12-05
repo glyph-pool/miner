@@ -122,6 +122,28 @@ int gpm_engine_root_digest(gpm_engine* handle, const uint8_t* pubkey, uint8_t* d
     return 1;
 }
 
+void gpm_engine_mutation_seeds(gpm_engine* handle, const uint8_t* pubkey, const uint8_t* nonce,
+                               const uint8_t* anchor_or_null, uint64_t* out) {
+    handle->eng->export_mutation_seeds(pubkey, nonce, anchor_or_null, out);
+}
+
+int gpm_engine_targets(gpm_engine* handle, uint8_t* out, size_t capacity) {
+    if (out == nullptr || capacity < gp::SEQUENCE_LENGTH) {
+        return 0;
+    }
+    handle->eng->export_targets(out);
+    return 1;
+}
+
+void gpm_engine_control_output(gpm_engine* handle, uint32_t* control, uint32_t* output) {
+    if (control != nullptr) {
+        *control = handle->eng->control_index();
+    }
+    if (output != nullptr) {
+        *output = handle->eng->output_index();
+    }
+}
+
 int gpm_engine_score(gpm_engine* handle, const uint8_t* pubkey, const uint8_t* nonce,
                      gpm_result* result) {
     gp::Ann ann;

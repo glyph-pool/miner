@@ -1,9 +1,30 @@
 #include "bpp9000.hpp"
 
+#include "gpu/params.h"
 #include "k12.h"
 
 #include <cstdio>
 #include <cstring>
+
+// The CUDA device build cannot include this header (its PTX build has no host
+// compiler); params.h mirrors the layout constants. A drift fails every build.
+static_assert(gp::POPULATION == GPU_POPULATION, "gpu params drift: population");
+static_assert(gp::LUT_SIZE == GPU_LUT_SIZE, "gpu params drift: lut size");
+static_assert(gp::WINDOW_WIDTH == GPU_WINDOW_WIDTH, "gpu params drift: window");
+static_assert(gp::MUTATIONS == GPU_MUTATIONS, "gpu params drift: mutations");
+static_assert(gp::MAX_CHANGES_PER_STEP == GPU_MAX_CHANGES_PER_STEP,
+              "gpu params drift: changes per step");
+static_assert(gp::MAX_TICKS == GPU_MAX_TICKS, "gpu params drift: max ticks");
+static_assert(gp::LINKS == GPU_LINKS, "gpu params drift: links");
+static_assert(gp::NEURON_COUNT == GPU_NEURON_COUNT, "gpu params drift: neurons");
+static_assert(gp::LUT_CELLS == GPU_LUT_CELLS, "gpu params drift: lut cells");
+static_assert(gp::MUTATION_SEEDS == GPU_MUTATION_SEEDS, "gpu params drift: seeds");
+static_assert(gp::ANN_BYTES == GPU_ANN_BYTES, "gpu params drift: ann bytes");
+static_assert(gp::INVALID_ERROR == GPU_INVALID_ERROR, "gpu params drift: invalid");
+static_assert(gp::TRIT_UNKNOWN == GPU_TRIT_UNKNOWN, "gpu params drift: unknown trit");
+static_assert(gp::MODE_START == GPU_MODE_START, "gpu params drift: mode start");
+static_assert(gp::MODE_WIRING == GPU_MODE_WIRING, "gpu params drift: mode wiring");
+static_assert(gp::MODE_LUT == GPU_MODE_LUT, "gpu params drift: mode lut");
 
 namespace gp {
 namespace {
@@ -263,11 +284,20 @@ void Engine::apply_root_material(const RootMaterial& root) {
 
 void Engine::derive_mutation_seeds(const uint8_t pubkey[32], const uint8_t nonce[32],
                                    const uint8_t* anchor_tick_digest) {
-    mutation_seeds_into(pubkey, nonce, anchor_tick_digest);
+    mutation_seeds_into(pubkey, nonce, anchor_tick_digest, mutation_seed);
+}
+
+void Engine::export_mutation_seeds(const uint8_t pubkey[32], const uint8_t nonce[32],
+                                   const uint8_t* anchor_tick_digest, uint64_t* out) {
+    mutation_seeds_into(pubkey, nonce, anchor_tick_digest, out);
+}
+
+void Engine::export_targets(uint8_t* out) const {
+    std::memcpy(out, targets_.data(), SEQUENCE_LENGTH);
 }
 
 void Engine::mutation_seeds_into(const uint8_t pubkey[32], const uint8_t nonce[32],
-                                 const uint8_t* anchor_tick_digest) {
+                                 const uint8_t* anchor_tick_digest, uint64_t* out) {
     uint8_t combined[96] = {0};
     std::memcpy(combined, pubkey, 32);
     std::memcpy(combined + 32, nonce, 32);
@@ -281,8 +311,8 @@ void Engine::mutation_seeds_into(const uint8_t pubkey[32], const uint8_t nonce[3
     }
     uint8_t search_hash[32];
     k12_digest(combined, combined_size, search_hash, 32);
-    random2(search_hash, pool.data(), reinterpret_cast<uint8_t*>(mutation_seed),
-            sizeof(mutation_seed));
+    random2(search_hash, pool.data(), reinterpret_cast<uint8_t*>(out),
+            sizeof(uint64_t) * MUTATION_SEEDS);
 }
 
 void Engine::derive_root_ann(const uint8_t pubkey[32], Ann& out) {

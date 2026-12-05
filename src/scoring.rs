@@ -16,6 +16,8 @@ pub const SHIFT_CAP: u32 = 168;
 pub const ADVANCE_THRESHOLD: u32 = 3504;
 pub const SOLUTION_THRESHOLD: u32 = 4350;
 pub const ANN_BYTES: usize = 34_816;
+/// Mutation seeds per walk: MUTATIONS * MAX_CHANGES_PER_STEP.
+pub const MUTATION_SEEDS: usize = 10_000;
 pub const INVALID_ERROR: u32 = 0xFFFF_FFFF;
 
 #[repr(C)]
@@ -118,6 +120,15 @@ unsafe extern "C" {
         result: *mut RawResult,
     ) -> c_int;
     fn gpm_ann_digest(ann: *const u8, out32: *mut u8);
+    fn gpm_engine_mutation_seeds(
+        handle: *mut EngineHandle,
+        pubkey: *const u8,
+        nonce: *const u8,
+        anchor_or_null: *const u8,
+        out: *mut u64,
+    );
+    fn gpm_engine_targets(handle: *mut EngineHandle, out: *mut u8, capacity: usize) -> c_int;
+    fn gpm_engine_control_output(handle: *mut EngineHandle, control: *mut u32, output: *mut u32);
 }
 
 /// Tick kernel selection.
@@ -326,6 +337,47 @@ impl Engine {
         // SAFETY: the C side writes exactly 32 bytes.
         unsafe { gpm_engine_root_digest(self.handle, pubkey.as_ptr(), digest.as_mut_ptr()) };
         digest
+    }
+
+    /// The 1000x10 mutation seed table the walk for `(pubkey, nonce, anchor)`
+    /// consumes. Used to hand a job to the CUDA kernel without re-deriving it
+    /// (and without a 512 MiB pool per device).
+    pub fn mutation_seeds(
+        &mut self,
+        pubkey: &[u8; 32],
+        nonce: &[u8; 32],
+        anchor: Option<&[u8; 32]>,
+    ) -> Vec<u64> {
+        let mut seeds = vec![0u64; MUTATION_SEEDS];
+        // SAFETY: all inputs are 32 bytes; the C side writes MUTATION_SEEDS u64.
+        unsafe {
+            gpm_engine_mutation_seeds(
+                self.handle,
+                pubkey.as_ptr(),
+                nonce.as_ptr(),
+                anchor.map_or(std::ptr::null(), |anchor| anchor.as_ptr()),
+                seeds.as_mut_ptr(),
+            )
+        };
+        seeds
+    }
+
+    /// The target sequence the engine scored its task into.
+    pub fn targets(&mut self) -> Vec<u8> {
+        let mut targets = vec![0u8; SEQUENCE_LENGTH];
+        // SAFETY: the buffer is SEQUENCE_LENGTH bytes and the C side checks it.
+        let ok = unsafe { gpm_engine_targets(self.handle, targets.as_mut_ptr(), targets.len()) };
+        assert!(ok != 0, "engine target export failed");
+        targets
+    }
+
+    /// Fixed control/output neurons derived from the mining seed.
+    pub fn control_output(&self) -> (u32, u32) {
+        let mut control = 0u32;
+        let mut output = 0u32;
+        // SAFETY: both are valid out pointers.
+        unsafe { gpm_engine_control_output(self.handle, &mut control, &mut output) };
+        (control, output)
     }
 
     pub fn score(&mut self, pubkey: &[u8; 32], nonce: &[u8; 32]) -> Result<Scored> {

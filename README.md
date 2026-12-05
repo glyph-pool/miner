@@ -40,11 +40,68 @@ this reference host (Ryzen 5 6600HS, 13.6 GiB RAM) the live budget was
 `--threads 1` is the safe default. `--threads` has no effect on `--demo`, whose
 SHA-256 scorer is cheap and submits sequentially.
 
-`--threads 2` therefore really walks two nonces at a time. Workers claim
-offsets from a shared counter, so a long scan stays balanced; the best
-admissible candidate is chosen deterministically by `(highest shift, lowest
-error, lowest offset)`. The first engine build per lease reports the worker
+`--threads 2` therefore really walks two nonces at a time. With GPUs in the
+plan the range is split by probable throughput (one 3090 is roughly 100 scalar
+cores here), so `--device both` does not leave the GPUs idle behind an even CPU
+share. The best admissible candidate is chosen deterministically by `(highest
+shift, lowest error, lowest offset)`. The first engine build per lease reports the worker
 count and pool size on stderr.
+
+### CUDA (opt-in, `--features cuda`)
+
+```sh
+cargo build --release --features cuda
+```
+
+The build compiles the bpp9000 walk kernel to PTX with `nvcc -ptx` (compute_52
+and compute_86 by default; `GLYPH_CUDA_ARCHS=75,86` overrides it) and embeds
+it. The host resolves the CUDA driver API at runtime (`libcuda.so.1` on Linux,
+`nvcuda.dll` on Windows), so the binary has no CUDA link dependency and starts,
+mines and reports normally on hosts without any NVIDIA software. The CUDA
+toolkit is needed to build, not to run: point `GLYPH_CUDA_NVCC` at `nvcc`, or
+set `CUDA_PATH`/`CUDA_HOME`, or put `nvcc` on `PATH`.
+
+Device selection:
+
+- `--device auto` (default): `both` when a usable GPU is present, otherwise CPU,
+  with the reason reported in the startup `devices` event.
+- `--device cpu|gpu|both`: explicit. `gpu`/`both` fail with an actionable error
+  when CUDA is unusable; they never silently downgrade to CPU.
+- `--gpu <index>`: repeatable; defaults to every device.
+
+The lease nonce range is split across CPU workers and the selected GPUs. Each
+GPU walks its share in one kernel launch (one block per nonce, 512 threads per
+block, bit-exact integer arithmetic). A GPU-produced candidate is submitted only
+after the scalar oracle reproduces its score, shift and full ANN; a mismatch
+aborts the lease instead of submitting. Scan progress events report the device
+(`cpu`/`gpu`), worker index, offset, walks and walks/s.
+
+Parity and throughput tools (built only with `--features cuda`; any score,
+shift or ANN mismatch exits non-zero):
+
+```sh
+# Replay golden vectors and compare with the CSV expectations, plus the scalar
+# oracle for the first rows/chains. Batched per kernel launch.
+cargo run --release --features cuda -- gpu-bench \
+  --testdata ../research/src/core/test/data --all --oracle 2
+
+# Synthetic canonical walks across all GPUs.
+cargo run --release --features cuda -- gpu-bench \
+  --testdata ../research/src/core/test/data --rows 1 --oracle 0 \
+  --walks 512 --rounds 2 --gpus all
+
+# Explicit nonces on one device (compared with the scalar oracle by default).
+cargo run --release --features cuda -- gpu-search \
+  --seed <hex> --pubkey <hex> --nonce <hex> --gpu 0
+
+# Scan lease exports end to end on the GPU; admissible candidates are verified
+# against the scalar oracle before they are reported. --lease is repeatable.
+cargo run --release --features cuda -- gpu-search \
+  --lease scan_input.json --gpu 0 --verify-samples 0
+```
+
+`scripts/gpu-test.sh` runs the parity tests and skips cleanly when `nvcc` or a
+visible GPU is absent, so CPU-only CI stays green.
 
 ## Run
 

@@ -14,6 +14,13 @@ path = "src/lib.rs"
 name = "glyph-pool-miner"
 path = "src/main.rs"
 
+[features]
+# Opt-in CUDA backend. The kernel is embedded as PTX and the driver API is
+# resolved at runtime, so the binary has no CUDA link dependency. Building this
+# feature needs nvcc; running it does not.
+default = []
+cuda = []
+
 [dependencies]
 anyhow = "1"
 clap = { version = "4", features = ["derive", "env"] }

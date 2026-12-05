@@ -145,6 +145,12 @@ public:
 
     // Standalone walk: root from pubkey, K = 0.
     Rating compute_score(const uint8_t pubkey[32], const uint8_t nonce[32], Ann* best_ann);
+
+    // Material the CUDA walk consumes. These derive the same bytes the CPU
+    // walk uses, so a GPU job needs no K12/random2 on the device.
+    void export_mutation_seeds(const uint8_t pubkey[32], const uint8_t nonce[32],
+                               const uint8_t* anchor_tick_digest, uint64_t* out);
+    void export_targets(uint8_t* out) const;
     // Ant walk: inherit parentAnn, parentShift, child's own seeds and anchor.
     Rating compute_score_from_parent(const Ann& parent, uint32_t parent_shift,
                                      const uint8_t pubkey[32], const uint8_t nonce[32],
@@ -190,7 +196,7 @@ private:
     void derive_mutation_seeds(const uint8_t pubkey[32], const uint8_t nonce[32],
                                const uint8_t* anchor_tick_digest);
     void mutation_seeds_into(const uint8_t pubkey[32], const uint8_t nonce[32],
-                             const uint8_t* anchor_tick_digest);
+                             const uint8_t* anchor_tick_digest, uint64_t* out);
     Rating advance_shift();
     Rating compute_from_current(unsigned L, uint64_t K, uint8_t mode);
     void mutate(uint8_t mode, uint64_t seed_value);

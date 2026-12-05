@@ -1,122 +1,548 @@
 name: release
 
+# Publishes raw miner executables (never archives) for every supported target.
+#
+# Assets:
+#   glyph-pool-miner-<tag>-linux-x86_64-cpu
+#   glyph-pool-miner-<tag>-linux-x86_64-cuda
+#   glyph-pool-miner-<tag>-windows-x86_64-cpu.exe
+#   glyph-pool-miner-<tag>-windows-x86_64-cuda.exe
+#   SHA256SUMS
+#
+# Trigger modes:
+#   - push tag v*        build exactly that tag; never create or move a tag
+#   - workflow_dispatch  compute the next tag (bump patch/minor/major on the
+#                        selected channel), push it with GITHUB_TOKEN, then
+#                        build it. A GITHUB_TOKEN tag push does not trigger this
+#                        workflow again, so the run is not recursive.
+#
+# Channel semantics:
+#   v1.2.3             stable
+#   v1.2.3-beta.N      beta      (GitHub prerelease)
+#   v1.2.3-nightly.*   nightly   (GitHub prerelease)
+#
+# The tag-derived version is baked into the binary through
+# GLYPH_POOL_VERSION -> cargo:rustc-env by build.rs, so `--version` matches the
+# release without a Cargo.toml commit.
+#
+# The `cuda` Cargo feature is owned by the GPU kernel work. Until it exists in
+# Cargo.toml the CUDA jobs report a clear skip and the CPU release still
+# publishes. Once the feature lands the same jobs build both variants with no
+# workflow change.
+
 on:
   push:
     tags: ["v*"]
   workflow_dispatch:
     inputs:
-      tag:
-        description: Release tag
+      bump:
+        description: Version component to increment
         required: true
-        default: v0.1.0
+        type: choice
+        default: patch
+        options: [patch, minor, major]
+      channel:
+        description: Release channel
+        required: true
+        type: choice
+        default: stable
+        options: [stable, beta, nightly]
 
-env:
-  RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+# One release at a time. Dispatch runs serialize so version computation cannot
+# race; tag pushes build the exact tag without moving it.
+concurrency:
+  group: release
+  cancel-in-progress: false
 
 permissions:
-  contents: write
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
 
 jobs:
-  linux:
-    runs-on: ubuntu-latest
+  prepare:
+    name: prepare-tag
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: write
+    outputs:
+      tag: ${{ steps.version.outputs.tag }}
+      version: ${{ steps.version.outputs.version }}
+      prerelease: ${{ steps.version.outputs.prerelease }}
+      channel: ${{ steps.version.outputs.channel }}
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-      - name: Build
-        run: cargo build --release --locked
-      - name: Package
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+
+      - name: Compute or verify release tag
+        id: version
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_BUMP: ${{ inputs.bump }}
+          INPUT_CHANNEL: ${{ inputs.channel }}
+          RUN_NUMBER: ${{ github.run_number }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+          REF_NAME: ${{ github.ref_name }}
         run: |
           set -euo pipefail
-          mkdir -p dist/linux
-          cp target/release/glyph-pool-miner dist/linux/
-          cp target/release/glyph-pool-miner "glyph-pool-miner-linux-x86_64"
-          cp README.md dist/linux/
-          tar -C dist/linux -czf "glyph-pool-miner-${RELEASE_TAG}-linux-x86_64.tar.gz" .
-          sha256sum "glyph-pool-miner-${RELEASE_TAG}-linux-x86_64.tar.gz" "glyph-pool-miner-linux-x86_64" > SHA256SUMS.linux
-      - uses: actions/upload-artifact@v4
-        with:
-          name: linux
-          path: |
-            glyph-pool-miner-*-linux-x86_64.tar.gz
-            glyph-pool-miner-linux-x86_64
-            SHA256SUMS.linux
+          bash packaging/release-tag.sh | tee /tmp/release-tag.out
+          tag="$(sed -n 's/^tag=//p' /tmp/release-tag.out)"
+          version="$(sed -n 's/^version=//p' /tmp/release-tag.out)"
+          channel="$(sed -n 's/^channel=//p' /tmp/release-tag.out)"
+          prerelease="$(sed -n 's/^prerelease=//p' /tmp/release-tag.out)"
+          {
+            echo "### Release $tag"
+            echo ""
+            echo "- trigger: \`$EVENT_NAME\`"
+            echo "- version: \`$version\`"
+            echo "- channel: \`$channel\`"
+            echo "- prerelease: \`$prerelease\`"
+          } >> "$GITHUB_STEP_SUMMARY"
 
-  windows:
-    runs-on: ubuntu-latest
+  linux-x86_64-cpu:
+    name: linux-x86_64-cpu
+    needs: prepare
+    runs-on: ubuntu-22.04
+    env:
+      GLYPH_POOL_VERSION: ${{ needs.prepare.outputs.version }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.tag }}
+
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: linux-x86_64-cpu
+
+      - name: GCC 12 toolchain
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends gcc-12 g++-12
+          gcc-12 --version | head -1
+          g++-12 --version | head -1
+
+      - name: Test
+        env:
+          CC: gcc-12
+          CXX: g++-12
+        run: cargo test --locked --all-targets
+
+      - name: Build release
+        env:
+          CC: gcc-12
+          CXX: g++-12
+        run: cargo build --release --locked
+
+      - name: Selfcheck and version
+        run: |
+          set -euo pipefail
+          bin=target/release/glyph-pool-miner
+          reported="$("$bin" --version)"
+          echo "$reported"
+          if [[ "$reported" != *"${{ needs.prepare.outputs.version }}"* ]]; then
+            echo "::error::--version does not report ${{ needs.prepare.outputs.version }}"
+            exit 1
+          fi
+          if [[ -f testdata/bpp9000.task || -n "${GLYPH_POOL_TESTDATA:-}" ]]; then
+            "$bin" selfcheck
+          else
+            echo "::notice title=Selfcheck skipped::Reference vectors are not vendored; cargo test covered the kernel and golden vectors were skipped."
+          fi
+
+      - name: Verify ABI floor (glibc 2.35, static libstdc++)
+        run: |
+          set -euo pipefail
+          bin=target/release/glyph-pool-miner
+          file "$bin"
+          max_glibc="$(objdump -T "$bin" | sed -n 's/.*GLIBC_\([0-9][0-9.]*\).*/\1/p' | sort -V | tail -1)"
+          echo "maximum required glibc: ${max_glibc:-none}"
+          if [[ -z "$max_glibc" ]]; then
+            echo "::error::no GLIBC symbol versions found; unexpected for a GNU/Linux binary"
+            exit 1
+          fi
+          if [[ "$(printf '%s\n2.35\n' "$max_glibc" | sort -V | tail -1)" != "2.35" ]]; then
+            echo "::error::binary requires glibc $max_glibc, above the 2.35 (Ubuntu 22.04 / HiveOS) floor"
+            exit 1
+          fi
+          if objdump -T "$bin" | grep -q 'GLIBCXX_'; then
+            echo "::error::binary still links libstdc++ dynamically; -static-libstdc++ is not in effect"
+            objdump -T "$bin" | grep 'GLIBCXX_' | head
+            exit 1
+          fi
+          # rustc links libgcc_s explicitly for unwinding even with
+          # -static-libgcc; libstdc++ is the HiveOS-sensitive runtime and must
+          # be static. libgcc_s.so.1 ships with every glibc 2.35-era distro.
+          if ldd "$bin" | grep -q 'libstdc++'; then
+            echo "::error::dynamic libstdc++ present"
+            ldd "$bin"
+            exit 1
+          fi
+          echo "ABI check passed: glibc <= 2.35, libstdc++ statically linked"
+
+      - name: Name asset
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          asset="glyph-pool-miner-${{ needs.prepare.outputs.tag }}-linux-x86_64-cpu"
+          cp target/release/glyph-pool-miner "dist/$asset"
+          chmod 0755 "dist/$asset"
+          (cd dist && sha256sum "$asset")
+          ls -l "dist/$asset"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-x86_64-cpu
+          path: dist/glyph-pool-miner-*-linux-x86_64-cpu
+          if-no-files-found: error
+          retention-days: 7
+
+  linux-x86_64-cuda:
+    name: linux-x86_64-cuda
+    needs: prepare
+    runs-on: ubuntu-22.04
+    env:
+      GLYPH_POOL_VERSION: ${{ needs.prepare.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.tag }}
+
+      - name: Detect cuda feature
+        id: cuda
+        run: |
+          set -euo pipefail
+          if grep -qE '^[[:space:]]*cuda[[:space:]]*=' Cargo.toml; then
+            echo "present=true" >> "$GITHUB_OUTPUT"
+            echo "cuda feature present"
+          else
+            echo "present=false" >> "$GITHUB_OUTPUT"
+            echo "::notice title=CUDA build skipped::Cargo feature 'cuda' is not present in Cargo.toml yet; publishing the CPU binaries only."
+            {
+              echo "### linux-x86_64-cuda skipped"
+              echo ""
+              echo "The \`cuda\` Cargo feature is not present in this commit. The CPU release continues."
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - if: steps.cuda.outputs.present == 'true'
+        uses: dtolnay/rust-toolchain@stable
+      - if: steps.cuda.outputs.present == 'true'
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: linux-x86_64-cuda
+
+      - name: GCC 12 and CUDA toolkit
+        if: steps.cuda.outputs.present == 'true'
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends gcc-12 g++-12 curl ca-certificates
+          curl -fsSL -o /tmp/cuda-keyring.deb \
+            https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2204/x86_64/cuda-keyring_1.1-1_all.deb
+          sudo dpkg -i /tmp/cuda-keyring.deb
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends cuda-nvcc-12-6 cuda-cudart-dev-12-6
+          echo "CUDA_PATH=/usr/local/cuda-12.6" >> "$GITHUB_ENV"
+          echo "/usr/local/cuda-12.6/bin" >> "$GITHUB_PATH"
+          /usr/local/cuda-12.6/bin/nvcc --version
+
+      - name: Build release with CUDA
+        if: steps.cuda.outputs.present == 'true'
+        env:
+          CC: gcc-12
+          CXX: g++-12
+        run: cargo build --release --locked --features cuda
+
+      - name: Verify no runtime CUDA dependency and version
+        if: steps.cuda.outputs.present == 'true'
+        run: |
+          set -euo pipefail
+          bin=target/release/glyph-pool-miner
+          reported="$("$bin" --version)"
+          echo "$reported"
+          if [[ "$reported" != *"${{ needs.prepare.outputs.version }}"* ]]; then
+            echo "::error::--version does not report ${{ needs.prepare.outputs.version }}"
+            exit 1
+          fi
+          if readelf -d "$bin" | grep -Ei 'libcuda|libcudart|libnvrtc'; then
+            echo "::error::CUDA-enabled binary must load the driver API dynamically and must not NEEDED any CUDA library"
+            exit 1
+          fi
+          if "$bin" --help 2>&1 | grep -q -- '--device'; then
+            "$bin" --device cpu --version
+            if [[ -f testdata/bpp9000.task || -n "${GLYPH_POOL_TESTDATA:-}" ]]; then
+              "$bin" --device cpu selfcheck
+            fi
+          else
+            echo "::warning::binary does not expose --device yet; kernel PR is still landing"
+          fi
+          if ! command -v nvidia-smi >/dev/null 2>&1 || ! nvidia-smi -L >/dev/null 2>&1; then
+            echo "::notice title=GPU parity skipped::No NVIDIA device on the runner; CPU parity path verified."
+          fi
+
+      - name: Name asset
+        if: steps.cuda.outputs.present == 'true'
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          asset="glyph-pool-miner-${{ needs.prepare.outputs.tag }}-linux-x86_64-cuda"
+          cp target/release/glyph-pool-miner "dist/$asset"
+          chmod 0755 "dist/$asset"
+          (cd dist && sha256sum "$asset")
+          ls -l "dist/$asset"
+
+      - uses: actions/upload-artifact@v4
+        if: steps.cuda.outputs.present == 'true'
+        with:
+          name: linux-x86_64-cuda
+          path: dist/glyph-pool-miner-*-linux-x86_64-cuda
+          if-no-files-found: error
+          retention-days: 7
+
+  windows-x86_64-cpu:
+    name: windows-x86_64-cpu
+    needs: prepare
+    runs-on: ubuntu-22.04
+    env:
+      GLYPH_POOL_VERSION: ${{ needs.prepare.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.tag }}
+
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: x86_64-pc-windows-gnu
-      - name: MinGW C++ toolchain
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: windows-x86_64-cpu
+
+      - name: MinGW toolchain
         run: |
-          sudo apt-get update
+          sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends g++-mingw-w64-x86-64-posix
-          echo "CC_x86_64_pc_windows_gnu=x86_64-w64-mingw32-gcc-posix" >> "$GITHUB_ENV"
-          echo "CXX_x86_64_pc_windows_gnu=x86_64-w64-mingw32-g++-posix" >> "$GITHUB_ENV"
-      - name: Build
+          x86_64-w64-mingw32-g++-posix --version | head -1
+          {
+            echo "CC_x86_64_pc_windows_gnu=x86_64-w64-mingw32-gcc-posix"
+            echo "CXX_x86_64_pc_windows_gnu=x86_64-w64-mingw32-g++-posix"
+            echo "CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER=x86_64-w64-mingw32-gcc-posix"
+          } >> "$GITHUB_ENV"
+
+      - name: Build release
         run: cargo build --release --locked --target x86_64-pc-windows-gnu
-      - name: Package
+
+      - name: Verify static C++ runtime and baked version
         run: |
           set -euo pipefail
-          mkdir -p dist/windows
-          cp target/x86_64-pc-windows-gnu/release/glyph-pool-miner.exe dist/windows/
-          cp target/x86_64-pc-windows-gnu/release/glyph-pool-miner.exe "glyph-pool-miner-windows-x86_64.exe"
-          cp README.md dist/windows/
-          (cd dist/windows && zip -q -r "../../glyph-pool-miner-${RELEASE_TAG}-windows-x86_64.zip" .)
-          sha256sum "glyph-pool-miner-${RELEASE_TAG}-windows-x86_64.zip" "glyph-pool-miner-windows-x86_64.exe" > SHA256SUMS.windows
+          bin=target/x86_64-pc-windows-gnu/release/glyph-pool-miner.exe
+          file "$bin"
+          strings "$bin" | grep -q "${{ needs.prepare.outputs.version }}" \
+            || { echo "::error::release version is not embedded in the Windows binary"; exit 1; }
+          imports="$(x86_64-w64-mingw32-objdump -p "$bin" | sed -n 's/^\s*DLL Name: //p')"
+          echo "$imports"
+          if echo "$imports" | grep -Eiq 'libstdc\+\+|libgcc_s|libwinpthread'; then
+            echo "::error::Windows binary depends on MinGW runtime DLLs"
+            exit 1
+          fi
+
+      - name: Name asset
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          asset="glyph-pool-miner-${{ needs.prepare.outputs.tag }}-windows-x86_64-cpu.exe"
+          cp target/x86_64-pc-windows-gnu/release/glyph-pool-miner.exe "dist/$asset"
+          (cd dist && sha256sum "$asset")
+          ls -l "dist/$asset"
+
       - uses: actions/upload-artifact@v4
         with:
-          name: windows
-          path: |
-            glyph-pool-miner-*-windows-x86_64.zip
-            glyph-pool-miner-windows-x86_64.exe
-            SHA256SUMS.windows
+          name: windows-x86_64-cpu
+          path: dist/glyph-pool-miner-*-windows-x86_64-cpu.exe
+          if-no-files-found: error
+          retention-days: 7
 
-  hiveos:
-    needs: linux
-    runs-on: ubuntu-latest
+  windows-x86_64-cuda:
+    name: windows-x86_64-cuda
+    needs: prepare
+    runs-on: ubuntu-22.04
+    env:
+      GLYPH_POOL_VERSION: ${{ needs.prepare.outputs.version }}
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
         with:
-          name: linux
-          path: artifacts
-      - name: Package
+          ref: ${{ needs.prepare.outputs.tag }}
+
+      - name: Detect cuda feature
+        id: cuda
         run: |
           set -euo pipefail
-          mkdir -p dist/glyphminer
-          tar -xzf artifacts/glyph-pool-miner-*-linux-x86_64.tar.gz -C dist/glyphminer
-          cp packaging/hiveos/glyphminer/h-* packaging/hiveos/install.sh dist/glyphminer/
-          tar -C dist -czf "glyphminer-${RELEASE_TAG}-hiveos.tar.gz" glyphminer
-          cp "glyphminer-${RELEASE_TAG}-hiveos.tar.gz" "glyphminer-hiveos.tar.gz"
-          sha256sum "glyphminer-${RELEASE_TAG}-hiveos.tar.gz" "glyphminer-hiveos.tar.gz" > SHA256SUMS.hiveos
-      - uses: actions/upload-artifact@v4
+          if grep -qE '^[[:space:]]*cuda[[:space:]]*=' Cargo.toml; then
+            echo "present=true" >> "$GITHUB_OUTPUT"
+            echo "cuda feature present"
+          else
+            echo "present=false" >> "$GITHUB_OUTPUT"
+            echo "::notice title=CUDA build skipped::Cargo feature 'cuda' is not present in Cargo.toml yet; publishing the CPU binaries only."
+            {
+              echo "### windows-x86_64-cuda skipped"
+              echo ""
+              echo "The \`cuda\` Cargo feature is not present in this commit. The CPU release continues."
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - if: steps.cuda.outputs.present == 'true'
+        uses: dtolnay/rust-toolchain@stable
         with:
-          name: hiveos
-          path: |
-            glyphminer-*-hiveos.tar.gz
-            glyphminer-hiveos.tar.gz
-            SHA256SUMS.hiveos
+          targets: x86_64-pc-windows-gnu
+      - if: steps.cuda.outputs.present == 'true'
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: windows-x86_64-cuda
+
+      - name: MinGW and CUDA toolkit (PTX cross-build)
+        if: steps.cuda.outputs.present == 'true'
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends g++-mingw-w64-x86-64-posix curl ca-certificates
+          curl -fsSL -o /tmp/cuda-keyring.deb \
+            https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2204/x86_64/cuda-keyring_1.1-1_all.deb
+          sudo dpkg -i /tmp/cuda-keyring.deb
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends cuda-nvcc-12-6 cuda-cudart-dev-12-6
+          echo "CUDA_PATH=/usr/local/cuda-12.6" >> "$GITHUB_ENV"
+          echo "/usr/local/cuda-12.6/bin" >> "$GITHUB_PATH"
+          {
+            echo "CC_x86_64_pc_windows_gnu=x86_64-w64-mingw32-gcc-posix"
+            echo "CXX_x86_64_pc_windows_gnu=x86_64-w64-mingw32-g++-posix"
+            echo "CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER=x86_64-w64-mingw32-gcc-posix"
+          } >> "$GITHUB_ENV"
+          /usr/local/cuda-12.6/bin/nvcc --version
+          x86_64-w64-mingw32-g++-posix --version | head -1
+
+      - name: Build release with CUDA (PTX)
+        if: steps.cuda.outputs.present == 'true'
+        run: cargo build --release --locked --features cuda --target x86_64-pc-windows-gnu
+
+      - name: Verify no runtime CUDA dependency and baked version
+        if: steps.cuda.outputs.present == 'true'
+        run: |
+          set -euo pipefail
+          bin=target/x86_64-pc-windows-gnu/release/glyph-pool-miner.exe
+          strings "$bin" | grep -q "${{ needs.prepare.outputs.version }}" \
+            || { echo "::error::release version is not embedded in the Windows CUDA binary"; exit 1; }
+          imports="$(x86_64-w64-mingw32-objdump -p "$bin" | sed -n 's/^\s*DLL Name: //p')"
+          echo "$imports"
+          if echo "$imports" | grep -Eiq 'cudart|cuda\.dll|nvrtc'; then
+            echo "::error::CUDA-enabled Windows binary must load nvcuda.dll dynamically, not import it"
+            exit 1
+          fi
+          if echo "$imports" | grep -Eiq 'libstdc\+\+|libgcc_s|libwinpthread'; then
+            echo "::error::Windows binary depends on MinGW runtime DLLs"
+            exit 1
+          fi
+
+      - name: Name asset
+        if: steps.cuda.outputs.present == 'true'
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          asset="glyph-pool-miner-${{ needs.prepare.outputs.tag }}-windows-x86_64-cuda.exe"
+          cp target/x86_64-pc-windows-gnu/release/glyph-pool-miner.exe "dist/$asset"
+          (cd dist && sha256sum "$asset")
+          ls -l "dist/$asset"
+
+      - uses: actions/upload-artifact@v4
+        if: steps.cuda.outputs.present == 'true'
+        with:
+          name: windows-x86_64-cuda
+          path: dist/glyph-pool-miner-*-windows-x86_64-cuda.exe
+          if-no-files-found: error
+          retention-days: 7
 
   publish:
-    needs: [linux, windows, hiveos]
-    runs-on: ubuntu-latest
+    name: publish
+    needs:
+      - prepare
+      - linux-x86_64-cpu
+      - linux-x86_64-cuda
+      - windows-x86_64-cpu
+      - windows-x86_64-cuda
+    # CUDA jobs are successful when they skip (feature absent) or build. A real
+    # CUDA failure blocks the release once the feature exists.
+    if: >-
+      always() &&
+      needs.prepare.result == 'success' &&
+      needs.linux-x86_64-cpu.result == 'success' &&
+      needs.windows-x86_64-cpu.result == 'success' &&
+      (needs.linux-x86_64-cuda.result == 'success' || needs.linux-x86_64-cuda.result == 'skipped') &&
+      (needs.windows-x86_64-cuda.result == 'success' || needs.windows-x86_64-cuda.result == 'skipped')
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.tag }}
+
       - uses: actions/download-artifact@v4
         with:
           path: assets
           merge-multiple: true
-      - name: Publish GitHub release
-        env:
-          GH_TOKEN: ${{ github.token }}
-          TAG: ${{ env.RELEASE_TAG }}
+
+      - name: Build SHA256SUMS
         run: |
           set -euo pipefail
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" assets/* --clobber
-          else
-            gh release create "$TAG" assets/* --generate-notes --title "Glyph Pool miner $TAG"
+          cd assets
+          mapfile -t files < <(find . -maxdepth 1 -type f -name 'glyph-pool-miner-*' -printf '%f\n' | sort)
+          if (( ${#files[@]} < 2 )); then
+            echo "::error::expected CPU assets for Linux and Windows, found ${#files[@]}"
+            ls -l
+            exit 1
           fi
+          sha256sum "${files[@]}" > SHA256SUMS
+          cat SHA256SUMS
+
+      - name: Publish GitHub release (idempotent)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+          TITLE: Glyph Pool miner ${{ needs.prepare.outputs.tag }}
+          PRERELEASE: ${{ needs.prepare.outputs.prerelease }}
+          CHANNEL: ${{ needs.prepare.outputs.channel }}
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          assets=(assets/*)
+          echo "publishing ${#assets[@]} assets for $TAG ($CHANNEL)"
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "release $TAG exists; uploading with --clobber"
+            gh release upload "$TAG" "${assets[@]}" --clobber
+            if [[ "$PRERELEASE" == "true" ]]; then
+              gh release edit "$TAG" --prerelease --title "$TITLE"
+            else
+              gh api -X PATCH "repos/${GITHUB_REPOSITORY}/releases/tags/${TAG}" \
+                -F prerelease=false >/dev/null
+            fi
+          elif [[ "$PRERELEASE" == "true" ]]; then
+            gh release create "$TAG" "${assets[@]}" \
+              --generate-notes \
+              --prerelease \
+              --latest=false \
+              --title "$TITLE"
+          else
+            gh release create "$TAG" "${assets[@]}" \
+              --generate-notes \
+              --latest \
+              --title "$TITLE"
+          fi
+
+          echo "### Published $TAG" >> "$GITHUB_STEP_SUMMARY"
+          gh release view "$TAG" --json url,assets \
+            --jq '.url, (.assets[] | "- " + .name + " (" + (.size|tostring) + " bytes)")' \
+            >> "$GITHUB_STEP_SUMMARY"

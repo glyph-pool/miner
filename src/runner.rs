@@ -2,13 +2,14 @@ use crate::api::{
     Api, CandidateRequest, DEFAULT_GATEWAY, Lease, LeaseTask, PullResult, SubmitOutcome,
 };
 use crate::config::{self, StoredConfig};
+use crate::gpu_cmd::{self, DeviceMode, GpuDescriptor};
+use crate::gpu_scan::{self, Batch, BatchEntry, JobSpec};
 use crate::score::{demo_payload_hash, demo_score};
 use crate::scoring::{self, Engine, EngineConfig, EngineKind, Scored, parse_hex32};
 use crate::wal::PendingCandidates;
 use anyhow::{Context, Result, bail};
 use serde::Serialize;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::watch;
@@ -40,6 +41,10 @@ pub struct Options {
     /// Use the SHA-256 demo scorer. Without it a lease must carry task data.
     pub demo: bool,
     pub websocket: bool,
+    /// auto|cpu|gpu|both. `gpu`/`both` fail when CUDA is not usable.
+    pub device: DeviceMode,
+    /// Requested CUDA device indices (empty = all).
+    pub gpus: Vec<usize>,
 }
 
 #[derive(Debug, Serialize)]
@@ -66,7 +71,6 @@ struct Miner {
     api: Api,
     config_path: PathBuf,
     name: String,
-    threads: usize,
     worker_id: String,
     token: String,
     demo: bool,
@@ -76,11 +80,23 @@ struct Miner {
     wal: PendingCandidates,
     /// A startup replay left at least one candidate undelivered.
     startup_retry_failed: bool,
+    device_mode: DeviceMode,
+    devices: gpu_cmd::ResolvedDevices,
+    cpu_scan: bool,
+    /// Engines to keep: one per CPU worker, or one for derivation/verification
+    /// when the scan runs on GPUs only.
+    pool_size: usize,
 }
 
 pub async fn run(options: Options) -> Result<()> {
     let threads = options.threads.max(1);
-    check_worker_memory(threads)?;
+    // Resolve the device plan before allocating a single 512 MiB pool. An
+    // explicit `gpu`/`both` request without usable CUDA is a hard error; only
+    // `auto` falls back to CPU, and it reports why.
+    let devices = gpu_cmd::resolve_devices(options.device, &options.gpus)?;
+    let cpu_scan = options.device != DeviceMode::Gpu;
+    let pool_size = if cpu_scan { threads } else { 1 };
+    check_worker_memory(pool_size)?;
 
     let state_dir = config::state_dir()?;
     let config_path = state_dir.join("miner.json");
@@ -111,7 +127,6 @@ pub async fn run(options: Options) -> Result<()> {
         api,
         config_path,
         name: options.name,
-        threads,
         worker_id,
         token,
         demo: options.demo,
@@ -120,6 +135,10 @@ pub async fn run(options: Options) -> Result<()> {
         engine_key: None,
         wal,
         startup_retry_failed: false,
+        device_mode: options.device,
+        devices,
+        cpu_scan,
+        pool_size,
     };
 
     if miner.token.is_empty() {
@@ -132,10 +151,27 @@ pub async fn run(options: Options) -> Result<()> {
     // work. A failure leaves the WAL intact for the next attempt.
     miner.startup_retry_failed = !miner.retry_pending().await;
 
+    println!(
+        "{}",
+        serde_json::json!({
+            "event": "devices",
+            "mode": miner.device_mode.name(),
+            "cpu_scan": miner.cpu_scan,
+            "cpu_threads": if miner.cpu_scan { miner.pool_size } else { 0 },
+            "gpus": miner.devices.gpus.iter().map(|gpu| serde_json::json!({
+                "index": gpu.index,
+                "name": gpu.name,
+            })).collect::<Vec<_>>(),
+            "fallback_reason": miner.devices.fallback_reason,
+        })
+    );
     info!(
         gateway = %miner.api.gateway(),
         worker_id = %miner.worker_id,
-        threads = miner.threads,
+        threads = miner.pool_size,
+        cpu_scan = miner.cpu_scan,
+        gpus = miner.devices.gpus.len(),
+        fallback_reason = miner.devices.fallback_reason.as_deref().unwrap_or(""),
         "worker started"
     );
 
@@ -514,15 +550,15 @@ impl Miner {
             config: engine_config,
             targets: targets.to_vec(),
         };
-        if self.engine_key.as_ref() != Some(&key) || self.engines.len() != self.threads {
+        if self.engine_key.as_ref() != Some(&key) || self.engines.len() != self.pool_size {
             info!(
-                workers = self.threads,
+                workers = self.pool_size,
                 pool_mib = ENGINE_POOL_MIB,
                 "building bpp9000 engine pool for lease task"
             );
             self.engine_key = None;
             self.engines.clear();
-            for index in 0..self.threads {
+            for index in 0..self.pool_size {
                 let engine =
                     Engine::from_targets(seed, targets, EngineKind::Auto, engine_config)
                         .with_context(|| format!("failed to initialise bpp9000 worker {index}"))?;
@@ -560,77 +596,140 @@ impl Miner {
             None => None,
         };
 
-        let engines = std::mem::take(&mut self.engines);
+        let gpu_devices = self.devices.gpus.clone();
+        let cpu_workers = if self.cpu_scan { self.engines.len() } else { 0 };
+        let mut pool = std::mem::take(&mut self.engines);
+        let (targets, control, output) = {
+            let engine = pool.first_mut().expect("the engine pool is non-empty");
+            let targets = engine.targets();
+            let (control, output) = engine.control_output();
+            (targets, control, output)
+        };
+
         let scan = run_scan(
             &ScanRequest {
                 lease_id: &lease.lease_id,
                 pubkey,
                 base_nonce: nonce,
                 anchor,
-                parent,
+                parent: parent.clone(),
                 count,
                 shift_limit,
-                workers: engines.len(),
+                cpu_workers,
+                gpu_devices: &gpu_devices,
+                targets: &targets,
+                control,
+                output,
+                advance_threshold: engine_config.advance_threshold,
+                allow_gpu_fallback: self.device_mode == DeviceMode::Auto,
             },
-            engines,
+            pool,
         );
         self.engines = scan.engines;
         if let Some(error) = scan.error {
             bail!("{error}");
         }
 
-        let Some((scored, offset, nonce)) = scan.best else {
-            report_status(
-                &lease.lease_id,
-                "no_admissible",
-                "all authorised nonces were refused or timed out",
-            );
-            return Ok(());
-        };
-        if scored.shift == 0 && scored.error > solution_threshold {
-            report_status(
-                &lease.lease_id,
-                "no_admissible",
-                &format!(
+        // Admissible: any advanced shift, or a frame-0 error within the floor.
+        let mut admissible: Vec<Candidate> = scan
+            .candidates
+            .iter()
+            .filter(|candidate| {
+                candidate.scored.valid
+                    && (candidate.scored.shift > 0 || candidate.scored.error <= solution_threshold)
+            })
+            .cloned()
+            .collect();
+        admissible.sort_by(|a, b| {
+            b.scored
+                .shift
+                .cmp(&a.scored.shift)
+                .then(a.scored.error.cmp(&b.scored.error))
+                .then(a.offset.cmp(&b.offset))
+        });
+
+        if admissible.is_empty() {
+            let best = scan.candidates.iter().max_by(|a, b| {
+                a.scored
+                    .shift
+                    .cmp(&b.scored.shift)
+                    .then(b.scored.error.cmp(&a.scored.error))
+                    .then(b.offset.cmp(&a.offset))
+            });
+            let reason = match best {
+                Some(candidate) if candidate.scored.valid => format!(
                     "best of {} nonces is below the frame-0 floor: error {} > {}",
-                    count, scored.error, solution_threshold
+                    count, candidate.scored.error, solution_threshold
                 ),
-            );
+                _ => "all authorised nonces were refused or timed out".to_string(),
+            };
+            report_status(&lease.lease_id, "no_admissible", &reason);
             return Ok(());
         }
 
-        let digest = scoring::ann_digest(&scored.ann);
-        let payload_hash = hex::encode(digest);
-        // The reference childAnnHash is K12(ANN)[0..4] read little-endian; the
-        // CSV stores that u32 as hex. Keep this encoding canonical across
-        // miner and verifier.
-        let child_ann_hash = format!(
-            "{:08x}",
-            u32::from_le_bytes([digest[0], digest[1], digest[2], digest[3]])
-        );
-        let candidate = CandidateRequest {
-            lease_id: lease.lease_id.clone(),
-            worker_id: self.worker_id.clone(),
-            nonce: offset,
-            score: u64::from(scored.error),
-            payload_hash,
-            nonce_hex: Some(hex::encode(nonce)),
-            child_ann_hash: Some(child_ann_hash),
-        };
-        metrics.candidates += 1;
-        metrics.submitted += 1;
-        match self.submit(candidate, reauth_used).await? {
-            SubmitOutcome::Accepted => metrics.accepted += 1,
-            SubmitOutcome::Duplicate => {
-                metrics.accepted += 1;
-                debug!(lease_id = %lease.lease_id, "gateway already holds this candidate");
+        // A GPU-produced network is submitted only after the scalar oracle
+        // reproduces its score, shift and full ANN.
+        if let Some(engine) = self.engines.first_mut() {
+            for candidate in admissible.iter_mut() {
+                if matches!(candidate.source, CandidateSource::Cpu) {
+                    continue;
+                }
+                let scored = score_nonce(
+                    engine,
+                    pubkey,
+                    &candidate.nonce,
+                    anchor,
+                    parent.as_ref(),
+                    shift_limit,
+                )?;
+                if scored.error != candidate.scored.error
+                    || scored.shift != candidate.scored.shift
+                    || scored.ann != candidate.scored.ann
+                {
+                    bail!(
+                        "GPU result for offset {} ({:?}) disagrees with the scalar oracle; refusing to submit",
+                        candidate.offset,
+                        candidate.source
+                    );
+                }
+                candidate.scored = scored;
             }
-            SubmitOutcome::Rejected(reason) => {
-                metrics.rejected += 1;
-                debug!(lease_id = %lease.lease_id, reason = %reason, "candidate rejected");
-            }
-            SubmitOutcome::Unauthorized => {
-                bail!("gateway rejected credentials while submitting")
+        }
+
+        for candidate in &admissible {
+            let digest = scoring::ann_digest(&candidate.scored.ann);
+            let payload_hash = hex::encode(digest);
+            // The reference childAnnHash is K12(ANN)[0..4] read little-endian;
+            // the CSV stores that u32 as hex. Keep this encoding canonical
+            // across miner and verifier.
+            let child_ann_hash = format!(
+                "{:08x}",
+                u32::from_le_bytes([digest[0], digest[1], digest[2], digest[3]])
+            );
+            let request = CandidateRequest {
+                lease_id: lease.lease_id.clone(),
+                worker_id: self.worker_id.clone(),
+                nonce: candidate.offset,
+                score: u64::from(candidate.scored.error),
+                payload_hash,
+                nonce_hex: Some(hex::encode(candidate.nonce)),
+                child_ann_hash: Some(child_ann_hash),
+            };
+            metrics.candidates += 1;
+            metrics.submitted += 1;
+            match self.submit(request, reauth_used).await? {
+                SubmitOutcome::Accepted => metrics.accepted += 1,
+                SubmitOutcome::Duplicate => {
+                    metrics.accepted += 1;
+                    debug!(lease_id = %lease.lease_id, "gateway already holds this candidate");
+                }
+                SubmitOutcome::Rejected(reason) => {
+                    metrics.rejected += 1;
+                    debug!(lease_id = %lease.lease_id, reason = %reason, "candidate rejected");
+                }
+                SubmitOutcome::Unauthorized => {
+                    bail!("gateway rejected credentials while submitting")
+                }
             }
         }
         Ok(())
@@ -691,7 +790,23 @@ impl Miner {
     }
 }
 
-/// A nonce scan over one lease, shared by the worker threads.
+/// Where a candidate came from; GPU results need oracle verification.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CandidateSource {
+    Cpu,
+    Gpu(usize),
+}
+
+#[derive(Clone, Debug)]
+struct Candidate {
+    scored: Scored,
+    offset: u64,
+    nonce: [u8; 32],
+    source: CandidateSource,
+}
+
+/// A nonce scan over one lease. Offsets are split across CPU workers and the
+/// selected GPUs; each GPU walks its share in one kernel launch.
 struct ScanRequest<'a> {
     lease_id: &'a str,
     pubkey: [u8; 32],
@@ -700,169 +815,379 @@ struct ScanRequest<'a> {
     parent: Option<(Arc<Vec<u8>>, u32)>,
     count: u64,
     shift_limit: u32,
-    workers: usize,
-}
-
-struct ScanWorkerResult {
-    engine: Engine,
-    best: Option<(Scored, u64, [u8; 32])>,
-    error: Option<String>,
+    cpu_workers: usize,
+    gpu_devices: &'a [GpuDescriptor],
+    targets: &'a [u8],
+    control: u32,
+    output: u32,
+    advance_threshold: u32,
+    /// `auto` may re-run a failed GPU share on CPU (with a reported reason);
+    /// explicit `gpu`/`both` fail instead of silently downgrading.
+    allow_gpu_fallback: bool,
 }
 
 struct ScanResult {
     engines: Vec<Engine>,
-    best: Option<(Scored, u64, [u8; 32])>,
+    candidates: Vec<Candidate>,
     error: Option<String>,
 }
 
-fn better_candidate(
-    candidate: &(Scored, u64, [u8; 32]),
-    current: Option<&(Scored, u64, [u8; 32])>,
-) -> bool {
-    match current {
-        None => true,
-        Some((scored, offset, _)) => {
-            let (candidate_scored, candidate_offset, _) = candidate;
-            candidate_scored.shift > scored.shift
-                || (candidate_scored.shift == scored.shift
-                    && (candidate_scored.error < scored.error
-                        || (candidate_scored.error == scored.error && *candidate_offset < *offset)))
-        }
+fn nonce_at(base: &[u8; 32], offset: u64) -> [u8; 32] {
+    let mut nonce = *base;
+    nonce[24..].copy_from_slice(&offset.to_be_bytes());
+    nonce
+}
+
+fn score_nonce(
+    engine: &mut Engine,
+    pubkey: [u8; 32],
+    nonce: &[u8; 32],
+    anchor: Option<[u8; 32]>,
+    parent: Option<&(Arc<Vec<u8>>, u32)>,
+    limit: u32,
+) -> Result<Scored> {
+    match (anchor, parent) {
+        (Some(anchor), Some((parent, parent_shift))) => engine.score_from_parent(
+            parent.as_slice(),
+            *parent_shift,
+            &pubkey,
+            nonce,
+            &anchor,
+            limit,
+        ),
+        (None, _) => engine.score(&pubkey, nonce),
+        _ => unreachable!("a parent is prepared for every anchored lease"),
     }
 }
 
-/// Walk `[0, count)` with one engine per worker. Work is claimed from a shared
-/// counter, and each worker returns its engine so the pool can be reused.
-fn run_scan(request: &ScanRequest<'_>, engines: Vec<Engine>) -> ScanResult {
-    if engines.is_empty() {
+fn build_job(
+    engine: &mut Engine,
+    request: &ScanRequest<'_>,
+    nonce: &[u8; 32],
+    root: Option<&[u8]>,
+) -> std::result::Result<JobSpec, String> {
+    let l = u32::from(nonce[1] & 0x0F);
+    let mode = u32::from((nonce[1] >> 4) & 0x03);
+    match (&request.parent, request.anchor) {
+        (Some((parent, parent_shift)), Some(anchor)) => {
+            let seeds = engine.mutation_seeds(&request.pubkey, nonce, Some(&anchor));
+            JobSpec::new(
+                parent.as_slice(),
+                &seeds,
+                request.shift_limit,
+                *parent_shift,
+                l,
+                u32::from(nonce[2]),
+                mode,
+            )
+        }
+        (None, _) => {
+            let ann = root.ok_or_else(|| "missing root network".to_string())?;
+            let seeds = engine.mutation_seeds(&request.pubkey, nonce, None);
+            JobSpec::new(
+                ann,
+                &seeds,
+                request.shift_limit,
+                0,
+                l,
+                u32::from(nonce[2]),
+                mode,
+            )
+        }
+        _ => Err("an anchored job needs a parent network".to_string()),
+    }
+}
+
+fn run_scan(request: &ScanRequest<'_>, mut engines: Vec<Engine>) -> ScanResult {
+    let cpu_workers = request.cpu_workers.min(engines.len());
+    let producers = cpu_workers + request.gpu_devices.len();
+    if producers == 0 {
         return ScanResult {
             engines,
-            best: None,
-            error: Some("no bpp9000 engine was configured".to_string()),
+            candidates: Vec::new(),
+            error: Some("no scan worker was configured".to_string()),
         };
     }
-
-    let next = AtomicU64::new(0);
-    let completed = AtomicU64::new(0);
-    let telemetry: Mutex<Option<(u32, u32, u64)>> = Mutex::new(None);
     let started = Instant::now();
+    let telemetry: Mutex<Option<(u32, u32, u64)>> = Mutex::new(None);
 
-    let results: Vec<ScanWorkerResult> =
-        std::thread::scope(|scope| {
-            let mut handles = Vec::with_capacity(engines.len());
-            for engine in engines {
-                let next = &next;
-                let completed = &completed;
-                let telemetry = &telemetry;
-                handles.push(scope.spawn(move || {
-                    scan_worker(engine, request, next, completed, telemetry, started)
-                }));
-            }
-            handles
-                .into_iter()
-                .map(|handle| handle.join().expect("nonce scan worker panicked"))
-                .collect()
-        });
+    // Split the range by probable throughput, not evenly: one 3090 is roughly
+    // 100 scalar cores here, so an even split would leave the GPUs idle while
+    // the CPU grinds through its share. Each producer gets a contiguous slice.
+    let gpu_count = request.gpu_devices.len();
+    let cpu_share = if cpu_workers == 0 {
+        0
+    } else if gpu_count == 0 {
+        // CPU-only deployment: the whole authorised range is the CPU's.
+        request.count as usize
+    } else {
+        let weighted = request.count as usize * cpu_workers / (cpu_workers + 100 * gpu_count);
+        weighted.clamp(1, request.count as usize)
+    };
+    let gpu_total = request.count as usize - cpu_share;
+    let gpu_range = |slot: usize| -> (u64, u64) {
+        let start = gpu_total * slot / gpu_count.max(1);
+        let end = gpu_total * (slot + 1) / gpu_count.max(1);
+        (start as u64, end as u64)
+    };
+    let cpu_range = |worker: usize| -> (u64, u64) {
+        let start = gpu_total as u64 + cpu_share as u64 * worker as u64 / cpu_workers.max(1) as u64;
+        let end =
+            gpu_total as u64 + cpu_share as u64 * (worker + 1) as u64 / cpu_workers.max(1) as u64;
+        (start, end.max(start))
+    };
 
-    let mut best: Option<(Scored, u64, [u8; 32])> = None;
-    let mut error = None;
-    let mut engines = Vec::with_capacity(results.len());
-    for result in results {
-        if error.is_none() {
-            error = result.error;
-        }
-        if let Some(candidate) = result.best {
-            if better_candidate(&candidate, best.as_ref()) {
-                best = Some(candidate);
-            }
-        }
-        engines.push(result.engine);
-    }
-    ScanResult {
-        engines,
-        best,
-        error,
-    }
-}
-
-fn scan_worker(
-    mut engine: Engine,
-    request: &ScanRequest<'_>,
-    next: &AtomicU64,
-    completed: &AtomicU64,
-    telemetry: &Mutex<Option<(u32, u32, u64)>>,
-    started: Instant,
-) -> ScanWorkerResult {
-    let mut best: Option<(Scored, u64, [u8; 32])> = None;
-    let mut error = None;
-
-    loop {
-        let offset = next.fetch_add(1, Ordering::Relaxed);
-        if offset >= request.count {
-            break;
-        }
-
-        let mut nonce = request.base_nonce;
-        nonce[24..].copy_from_slice(&offset.to_be_bytes());
-        if scoring::is_canonical_nonce(&nonce, request.anchor.is_some()) {
-            let scored = match (&request.anchor, &request.parent) {
-                (Some(anchor), Some((parent, parent_shift))) => engine.score_from_parent(
-                    parent.as_slice(),
-                    *parent_shift,
-                    &request.pubkey,
-                    &nonce,
-                    anchor,
-                    request.shift_limit,
-                ),
-                (None, _) => engine.score(&request.pubkey, &nonce),
-                _ => unreachable!("a parent is prepared for every anchored lease"),
-            };
-            match scored {
-                Ok(scored) if scored.valid => {
-                    let candidate = (scored, offset, nonce);
-                    if better_candidate(&candidate, best.as_ref()) {
-                        offer_best(telemetry, &candidate);
-                        best = Some(candidate);
+    // Build every GPU batch on this thread; seed derivation needs the CPU pool.
+    let mut batches: Vec<Batch> = Vec::new();
+    let mut build_error = None;
+    if !request.gpu_devices.is_empty() {
+        let engine = engines.first_mut().expect("the engine pool is non-empty");
+        let root = if request.parent.is_none() {
+            Some(engine.root_ann(&request.pubkey))
+        } else {
+            None
+        };
+        for (slot, descriptor) in request.gpu_devices.iter().enumerate() {
+            let (start, end) = gpu_range(slot);
+            let mut entries = Vec::new();
+            for offset in start..end {
+                let nonce = nonce_at(&request.base_nonce, offset);
+                if scoring::is_canonical_nonce(&nonce, request.anchor.is_some()) {
+                    match build_job(engine, request, &nonce, root.as_deref()) {
+                        Ok(job) => entries.push(BatchEntry { offset, nonce, job }),
+                        Err(error) => {
+                            build_error = Some(error);
+                            break;
+                        }
                     }
                 }
-                Ok(_) => {}
-                Err(err) => {
-                    error = Some(format!("bpp9000 walk failed at offset {offset}: {err}"));
-                    break;
-                }
             }
+            batches.push(Batch {
+                device: descriptor.index,
+                targets: request.targets.to_vec(),
+                control: request.control,
+                output: request.output,
+                advance_threshold: request.advance_threshold,
+                entries,
+            });
         }
+    }
+    if let Some(error) = build_error {
+        return ScanResult {
+            engines,
+            candidates: Vec::new(),
+            error: Some(error),
+        };
+    }
+    let gpu_offsets: Vec<(usize, u64, [u8; 32])> = batches
+        .iter()
+        .flat_map(|batch| {
+            batch
+                .entries
+                .iter()
+                .map(|entry| (batch.device, entry.offset, entry.nonce))
+        })
+        .collect();
 
-        let done = completed.fetch_add(1, Ordering::Relaxed) + 1;
-        if done % PROGRESS_INTERVAL == 0 {
-            report_progress(request, offset, done, telemetry, started);
+    // The first `cpu_workers` engines scan their share; the rest are kept for
+    // the next lease (a GPU-only deployment keeps one for derivation).
+    let mut cpu_pool = engines;
+    let remaining = cpu_pool.split_off(cpu_workers);
+    let telemetry_ref = &telemetry;
+    let cpu_results: Vec<(Engine, Vec<Candidate>, Option<String>)> = std::thread::scope(|scope| {
+        let mut handles = Vec::new();
+        for (worker, engine) in cpu_pool.into_iter().enumerate() {
+            let (start, end) = cpu_range(worker);
+            handles.push(scope.spawn(move || {
+                cpu_scan_worker(engine, request, worker, start, end, started, telemetry_ref)
+            }));
+        }
+        handles
+            .into_iter()
+            .map(|handle| handle.join().expect("nonce scan worker panicked"))
+            .collect()
+    });
+    let mut engines = remaining;
+    let mut candidates = Vec::new();
+    let mut error = None;
+    for (engine, mut found, worker_error) in cpu_results {
+        engines.push(engine);
+        candidates.append(&mut found);
+        if error.is_none() {
+            error = worker_error;
         }
     }
 
-    ScanWorkerResult {
-        engine,
-        best,
+    if !batches.is_empty() {
+        let lease_id = request.lease_id.to_string();
+        let progress = Some(Arc::new(move |event: gpu_scan::DeviceProgress| {
+            println!(
+                "{}",
+                serde_json::json!({
+                    "event": "gpu_progress",
+                    "lease_id": lease_id,
+                    "device": event.device,
+                    "walks": event.walks,
+                    "done": event.done,
+                    "elapsed_ms": event.elapsed_ms as u64,
+                })
+            );
+        })
+            as Arc<dyn Fn(gpu_scan::DeviceProgress) + Send + Sync>);
+        match gpu_scan::execute(batches, progress) {
+            Ok(outcomes) => {
+                for outcome in outcomes {
+                    if !outcome.valid {
+                        continue;
+                    }
+                    candidates.push(Candidate {
+                        scored: Scored {
+                            error: outcome.error,
+                            shift: outcome.shift,
+                            ticks: outcome.ticks,
+                            ann: outcome.ann,
+                            valid: true,
+                        },
+                        offset: outcome.offset,
+                        nonce: outcome.nonce,
+                        source: CandidateSource::Gpu(outcome.device),
+                    });
+                }
+            }
+            Err(gpu_error) => {
+                if !request.allow_gpu_fallback {
+                    return ScanResult {
+                        engines,
+                        candidates,
+                        error: Some(format!("GPU scan failed: {gpu_error}")),
+                    };
+                }
+                report_status(
+                    request.lease_id,
+                    "gpu_fallback",
+                    &format!("GPU scan failed; re-running its nonces on CPU: {gpu_error}"),
+                );
+                if let Some(engine) = engines.first_mut() {
+                    for (_, offset, nonce) in gpu_offsets {
+                        if !scoring::is_canonical_nonce(&nonce, request.anchor.is_some()) {
+                            continue;
+                        }
+                        match score_nonce(
+                            engine,
+                            request.pubkey,
+                            &nonce,
+                            request.anchor,
+                            request.parent.as_ref(),
+                            request.shift_limit,
+                        ) {
+                            Ok(scored) if scored.valid => {
+                                candidates.push(Candidate {
+                                    scored,
+                                    offset,
+                                    nonce,
+                                    source: CandidateSource::Cpu,
+                                });
+                            }
+                            Ok(_) => {}
+                            Err(fallback_error) => {
+                                error = Some(format!(
+                                    "bpp9000 walk failed at offset {offset}: {fallback_error}"
+                                ));
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    ScanResult {
+        engines,
+        candidates,
         error,
     }
 }
 
-fn offer_best(telemetry: &Mutex<Option<(u32, u32, u64)>>, candidate: &(Scored, u64, [u8; 32])) {
-    let (scored, offset, _) = candidate;
+fn cpu_scan_worker(
+    mut engine: Engine,
+    request: &ScanRequest<'_>,
+    worker: usize,
+    start: u64,
+    end: u64,
+    started: Instant,
+    telemetry: &Mutex<Option<(u32, u32, u64)>>,
+) -> (Engine, Vec<Candidate>, Option<String>) {
+    let mut found = Vec::new();
+    let mut walks = 0u64;
+    for offset in start..end {
+        let nonce = nonce_at(&request.base_nonce, offset);
+        if scoring::is_canonical_nonce(&nonce, request.anchor.is_some()) {
+            match score_nonce(
+                &mut engine,
+                request.pubkey,
+                &nonce,
+                request.anchor,
+                request.parent.as_ref(),
+                request.shift_limit,
+            ) {
+                Ok(scored) => {
+                    if scored.valid {
+                        offer_best(telemetry, scored.shift, scored.error, offset);
+                        found.push(Candidate {
+                            scored,
+                            offset,
+                            nonce,
+                            source: CandidateSource::Cpu,
+                        });
+                    }
+                }
+                Err(error) => {
+                    return (
+                        engine,
+                        found,
+                        Some(format!("bpp9000 walk failed at offset {offset}: {error}")),
+                    );
+                }
+            }
+        }
+        walks += 1;
+        if walks % PROGRESS_INTERVAL == 0 {
+            report_progress(
+                request.lease_id,
+                "cpu",
+                Some(worker),
+                offset,
+                walks,
+                telemetry,
+                started,
+            );
+        }
+    }
+    (engine, found, None)
+}
+
+fn offer_best(telemetry: &Mutex<Option<(u32, u32, u64)>>, shift: u32, error: u32, offset: u64) {
     let mut guard = telemetry
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let better = guard.as_ref().is_none_or(|(shift, error, current)| {
-        scored.shift > *shift
-            || (scored.shift == *shift
-                && (scored.error < *error || (scored.error == *error && *offset < *current)))
-    });
+    let better = guard
+        .as_ref()
+        .is_none_or(|(current_shift, current_error, current_offset)| {
+            shift > *current_shift
+                || (shift == *current_shift
+                    && (error < *current_error
+                        || (error == *current_error && offset < *current_offset)))
+        });
     if better {
-        *guard = Some((scored.shift, scored.error, *offset));
+        *guard = Some((shift, error, offset));
     }
 }
 
 fn report_progress(
-    request: &ScanRequest<'_>,
+    lease_id: &str,
+    device: &str,
+    worker: Option<usize>,
     offset: u64,
     walks: u64,
     telemetry: &Mutex<Option<(u32, u32, u64)>>,
@@ -871,22 +1196,25 @@ fn report_progress(
     let best = *telemetry
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let event = progress_event(
-        request.lease_id,
-        offset,
-        request.workers,
-        walks,
-        best,
-        started.elapsed(),
+    println!(
+        "{}",
+        progress_payload(
+            lease_id,
+            device,
+            worker,
+            offset,
+            walks,
+            best,
+            started.elapsed()
+        )
     );
-    println!("{event}");
 }
 
-/// Structured scan progress: one line per `PROGRESS_INTERVAL` nonces.
-fn progress_event(
+fn progress_payload(
     lease_id: &str,
+    device: &str,
+    worker: Option<usize>,
     offset: u64,
-    workers: usize,
     walks: u64,
     best: Option<(u32, u32, u64)>,
     elapsed: Duration,
@@ -900,8 +1228,9 @@ fn progress_event(
     serde_json::json!({
         "event": "scan_progress",
         "lease_id": lease_id,
+        "device": device,
+        "worker": worker,
         "offset": offset,
-        "workers": workers,
         "walks": walks,
         "best_shift": best.map(|(shift, _, _)| shift),
         "best_error": best.map(|(_, error, _)| error),
@@ -1050,7 +1379,7 @@ async fn sleep_or_shutdown(shutdown: &mut watch::Receiver<bool>, duration: Durat
 mod tests {
     use super::{
         ENGINE_RSS_MIB, MIB, MIN_FREE_MIB, check_threads_memory, decode_targets,
-        once_failure_message, progress_event, required_memory_bytes,
+        once_failure_message, progress_payload, required_memory_bytes,
     };
     use crate::scoring;
     use std::time::Duration;
@@ -1092,25 +1421,35 @@ mod tests {
 
     #[test]
     fn progress_event_carries_the_scan_telemetry() {
-        let event = progress_event(
+        let event = progress_payload(
             "lease-1",
+            "gpu",
+            Some(0),
             191,
-            4,
             256,
             Some((7, 1234, 191)),
             Duration::from_secs(8),
         );
         assert_eq!(event["event"], "scan_progress");
         assert_eq!(event["lease_id"], "lease-1");
+        assert_eq!(event["device"], "gpu");
+        assert_eq!(event["worker"], 0);
         assert_eq!(event["offset"], 191);
-        assert_eq!(event["workers"], 4);
         assert_eq!(event["walks"], 256);
         assert_eq!(event["best_shift"], 7);
         assert_eq!(event["best_error"], 1234);
         assert_eq!(event["elapsed_ms"], 8000);
         assert_eq!(event["walks_per_sec"], 32.0);
 
-        let empty = progress_event("lease-1", 63, 1, 64, None, Duration::from_secs(1));
+        let empty = progress_payload(
+            "lease-1",
+            "cpu",
+            Some(1),
+            63,
+            64,
+            None,
+            Duration::from_secs(1),
+        );
         assert!(empty["best_shift"].is_null());
         assert!(empty["best_error"].is_null());
         assert_eq!(empty["walks_per_sec"], 64.0);
