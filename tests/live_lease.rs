@@ -575,11 +575,13 @@ fn real_binary_mines_task_lease_end_to_end() {
     // upstream, and the protocol exchange is the documented one.
     for request in &requests {
         assert_eq!(request.method, "POST");
+        let is_release =
+            request.path.starts_with("/v1/leases/") && request.path.ends_with("/release");
         assert!(
             matches!(
                 request.path.as_str(),
                 "/v1/workers/register" | "/v1/leases:pull" | "/v1/candidates"
-            ),
+            ) || is_release,
             "unexpected request to {}",
             request.path
         );

@@ -247,9 +247,9 @@ jobs:
           sudo dpkg -i /tmp/cuda-keyring.deb
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends cuda-nvcc-12-6 cuda-cudart-dev-12-6
-          echo "CUDA_PATH=/usr/local/cuda-12.6" >> "$GITHUB_ENV"
-          echo "/usr/local/cuda-12.6/bin" >> "$GITHUB_PATH"
-          /usr/local/cuda-12.6/bin/nvcc --version
+          echo "CUDA_PATH=/usr/local/cuda-12.4" >> "$GITHUB_ENV"
+          echo "/usr/local/cuda-12.4/bin" >> "$GITHUB_PATH"
+          /usr/local/cuda-12.4/bin/nvcc --version
 
       - name: Build release with CUDA
         if: steps.cuda.outputs.present == 'true'
@@ -414,14 +414,14 @@ jobs:
           sudo dpkg -i /tmp/cuda-keyring.deb
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends cuda-nvcc-12-6 cuda-cudart-dev-12-6
-          echo "CUDA_PATH=/usr/local/cuda-12.6" >> "$GITHUB_ENV"
-          echo "/usr/local/cuda-12.6/bin" >> "$GITHUB_PATH"
+          echo "CUDA_PATH=/usr/local/cuda-12.4" >> "$GITHUB_ENV"
+          echo "/usr/local/cuda-12.4/bin" >> "$GITHUB_PATH"
           {
             echo "CC_x86_64_pc_windows_gnu=x86_64-w64-mingw32-gcc-posix"
             echo "CXX_x86_64_pc_windows_gnu=x86_64-w64-mingw32-g++-posix"
             echo "CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER=x86_64-w64-mingw32-gcc-posix"
           } >> "$GITHUB_ENV"
-          /usr/local/cuda-12.6/bin/nvcc --version
+          /usr/local/cuda-12.4/bin/nvcc --version
           x86_64-w64-mingw32-g++-posix --version | head -1
 
       - name: Build release with CUDA (PTX)
