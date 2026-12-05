@@ -171,6 +171,8 @@ async fn registers_pulls_and_submits_against_documented_contract() {
             &lease.task_hash,
         ),
         payload_hash: demo_payload_hash(&lease.lease_id, lease.nonce_start),
+        nonce_hex: None,
+        child_ann_hash: None,
     };
     let outcome = api
         .submit_candidate("test-token", &candidate)

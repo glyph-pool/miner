@@ -275,6 +275,8 @@ impl Miner {
                 nonce,
                 score,
                 payload_hash,
+                nonce_hex: None,
+                child_ann_hash: None,
             };
             metrics.submitted += 1;
             match self.submit(candidate, reauth_used).await? {
@@ -321,46 +323,6 @@ impl Miner {
                 return Ok(());
             }
         };
-        let targets = match hex::decode(task.targets.trim()) {
-            Ok(targets) => targets,
-            Err(err) => {
-                report_not_configured(&lease.lease_id, &format!("invalid targets: {err}"));
-                return Ok(());
-            }
-        };
-        if targets.len() < scoring::SEQUENCE_LENGTH {
-            report_not_configured(
-                &lease.lease_id,
-                &format!(
-                    "targets shorter than the {} samples required",
-                    scoring::SEQUENCE_LENGTH
-                ),
-            );
-            return Ok(());
-        }
-        let anchor = if task.anchor.is_empty() {
-            None
-        } else {
-            match parse_hex32(&task.anchor) {
-                Ok(anchor) => Some(anchor),
-                Err(err) => {
-                    report_not_configured(&lease.lease_id, &format!("invalid anchor: {err}"));
-                    return Ok(());
-                }
-            }
-        };
-        if !scoring::is_canonical_nonce(&nonce, anchor.is_some()) {
-            report_not_configured(&lease.lease_id, "nonce is not canonical");
-            return Ok(());
-        }
-        if anchor.is_some() {
-            report_not_configured(
-                &lease.lease_id,
-                "ant child lease needs a parent network, which the lease does not carry",
-            );
-            return Ok(());
-        }
-
         let (
             Some(advance_threshold),
             Some(population),
@@ -385,6 +347,42 @@ impl Miner {
             solution_threshold,
             shift_limit,
         };
+        let targets = match decode_targets(task.targets.trim()) {
+            Ok(targets) => targets,
+            Err(err) => {
+                report_not_configured(&lease.lease_id, &format!("invalid targets: {err}"));
+                return Ok(());
+            }
+        };
+        // The provider task is WINDOW_WIDTH + shiftLimit bytes, not the full
+        // 8928-byte standalone sequence. A full task file is also accepted.
+        let required = scoring::WINDOW_WIDTH + shift_limit as usize;
+        if targets.len() < required {
+            report_not_configured(
+                &lease.lease_id,
+                &format!(
+                    "targets length {} is shorter than WINDOW_WIDTH+shift_limit ({required})",
+                    targets.len()
+                ),
+            );
+            return Ok(());
+        }
+        let targets = &targets[..required];
+        let anchor = if task.anchor.is_empty() {
+            None
+        } else {
+            match parse_hex32(&task.anchor) {
+                Ok(anchor) => Some(anchor),
+                Err(err) => {
+                    report_not_configured(&lease.lease_id, &format!("invalid anchor: {err}"));
+                    return Ok(());
+                }
+            }
+        };
+        if !scoring::is_canonical_nonce(&nonce, anchor.is_some()) {
+            report_not_configured(&lease.lease_id, "nonce is not canonical");
+            return Ok(());
+        }
 
         let engine = match &mut self.engine {
             Some((current_seed, current_config, engine))
@@ -394,27 +392,66 @@ impl Miner {
             }
             slot => {
                 info!("building bpp9000 pool for lease task");
-                let engine = Engine::from_targets(seed, &targets, EngineKind::Auto, engine_config)
+                let engine = Engine::from_targets(seed, targets, EngineKind::Auto, engine_config)
                     .context("failed to initialise the bpp9000 scorer")?;
                 *slot = Some((seed, engine_config, engine));
                 &mut slot.as_mut().expect("engine was just stored").2
             }
         };
-        let scored = engine
-            .score(&pubkey, &nonce)
-            .context("bpp9000 walk failed")?;
+        let scored = match anchor {
+            Some(anchor) => {
+                // Phase 1A leases are virtual-root children. A parent ANN may
+                // be supplied later; absent it, derive the identity root.
+                let (parent, parent_shift) = match task.parent_ann.as_deref() {
+                    Some(hex) => {
+                        let bytes = match hex::decode(hex.trim()) {
+                            Ok(bytes) if bytes.len() == scoring::ANN_BYTES => bytes,
+                            _ => {
+                                report_not_configured(
+                                    &lease.lease_id,
+                                    "parent_ann must be 34816 bytes of hex",
+                                );
+                                return Ok(());
+                            }
+                        };
+                        (bytes, task.parent_shift.unwrap_or(0))
+                    }
+                    None => (engine.root_ann(&pubkey), 0),
+                };
+                engine
+                    .score_from_parent(&parent, parent_shift, &pubkey, &nonce, &anchor, shift_limit)
+                    .context("bpp9000 ant walk failed")?
+            }
+            None => engine
+                .score(&pubkey, &nonce)
+                .context("bpp9000 standalone walk failed")?,
+        };
         if !scored.valid {
             report_not_configured(&lease.lease_id, "walk timed out or nonce was refused");
             return Ok(());
         }
+        if scored.shift == 0 && scored.error > solution_threshold {
+            report_not_configured(
+                &lease.lease_id,
+                &format!(
+                    "candidate is below the frame-0 floor: error {} > {}",
+                    scored.error, solution_threshold
+                ),
+            );
+            return Ok(());
+        }
 
-        let payload_hash = hex::encode(scoring::ann_digest(&scored.ann));
+        let digest = scoring::ann_digest(&scored.ann);
+        let payload_hash = hex::encode(digest);
+        let child_ann_hash = hex::encode(&digest[..4]);
         let candidate = CandidateRequest {
             lease_id: lease.lease_id.clone(),
             worker_id: self.worker_id.clone(),
             nonce: lease.nonce_start,
             score: u64::from(scored.error),
             payload_hash,
+            nonce_hex: Some(task.nonce.clone()),
+            child_ann_hash: Some(child_ann_hash),
         };
         metrics.submitted += 1;
         match self.submit(candidate, reauth_used).await? {
@@ -449,6 +486,18 @@ impl Miner {
     }
 }
 
+fn decode_targets(raw: &str) -> Result<Vec<u8>> {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        bail!("empty targets");
+    }
+    // Provider task-data is a 0/1 bitstring; scheduler leases use hex bytes.
+    if raw.len() > 1000 && raw.bytes().all(|b| b == b'0' || b == b'1') {
+        return Ok(raw.bytes().map(|b| b - b'0').collect());
+    }
+    hex::decode(raw).context("targets are neither a bitstring nor hex")
+}
+
 fn report_not_configured(lease_id: &str, reason: &str) {
     println!(
         "{}",
@@ -465,5 +514,23 @@ async fn sleep_or_shutdown(shutdown: &mut watch::Receiver<bool>, duration: Durat
     tokio::select! {
         _ = tokio::time::sleep(duration) => false,
         _ = shutdown.changed() => *shutdown.borrow(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::decode_targets;
+
+    #[test]
+    fn targets_accept_provider_bitstring_and_scheduler_hex() {
+        let bits = "0101".repeat(250); // 1000 chars: long enough for bitstring path
+        let decoded = decode_targets(&bits).unwrap();
+        assert_eq!(decoded.len(), 1000);
+        assert_eq!(decoded[0], 0);
+        assert_eq!(decoded[1], 1);
+
+        let hex = "00ff10";
+        let decoded = decode_targets(hex).unwrap();
+        assert_eq!(decoded, vec![0x00, 0xff, 0x10]);
     }
 }

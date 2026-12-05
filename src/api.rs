@@ -54,6 +54,12 @@ pub struct LeaseTask {
     /// Highest frame whose targets are loaded.
     #[serde(default)]
     pub shift_limit: Option<u32>,
+    /// Optional parent ANN hex. Absent means derive the identity root (root child).
+    #[serde(default)]
+    pub parent_ann: Option<String>,
+    /// Parent shift for the parent ANN; default 0.
+    #[serde(default)]
+    pub parent_shift: Option<u32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -88,6 +94,12 @@ pub struct CandidateRequest {
     pub nonce: u64,
     pub score: u64,
     pub payload_hash: String,
+    /// Full lease nonce, so the verifier can bind evidence without guessing.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub nonce_hex: Option<String>,
+    /// First 32 bits of K12(ANN), reference `childAnnHash`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub child_ann_hash: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -381,6 +393,8 @@ mod tests {
             nonce: 5,
             score: 217_500,
             payload_hash: "00".repeat(32),
+            nonce_hex: None,
+            child_ann_hash: None,
         };
         let value: serde_json::Value = serde_json::to_value(&candidate).unwrap();
         assert!(
