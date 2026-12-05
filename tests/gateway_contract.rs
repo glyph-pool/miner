@@ -121,7 +121,12 @@ async fn registers_pulls_and_submits_against_documented_contract() {
         assert_eq!(json["lease_id"], "lease-1");
         assert_eq!(json["worker_id"], "w_1");
         assert_eq!(json["nonce"], 5);
-        assert!(json["score"].as_f64().unwrap() >= 0.0);
+        assert!(
+            json["score"].is_u64(),
+            "candidate score must be a JSON integer: {json}"
+        );
+        let score = json["score"].as_u64().unwrap();
+        assert!((1..=1_000_000).contains(&score));
         assert_eq!(json["payload_hash"], demo_payload_hash("lease-1", 5));
         assert!(json.get("task_hash").is_none());
         respond(

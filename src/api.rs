@@ -55,7 +55,7 @@ pub struct CandidateRequest {
     pub lease_id: String,
     pub worker_id: String,
     pub nonce: u64,
-    pub score: f64,
+    pub score: u64,
     pub payload_hash: String,
 }
 
@@ -340,6 +340,25 @@ mod tests {
 
         let legacy: CandidateResponse = serde_json::from_str(r#"{"accepted":true}"#).unwrap();
         assert!(legacy.is_accepted());
+    }
+
+    #[test]
+    fn candidate_serializes_score_as_u64() {
+        let candidate = super::CandidateRequest {
+            lease_id: "l_1".to_string(),
+            worker_id: "w_1".to_string(),
+            nonce: 5,
+            score: 217_500,
+            payload_hash: "00".repeat(32),
+        };
+        let value: serde_json::Value = serde_json::to_value(&candidate).unwrap();
+        assert!(
+            value["score"].is_u64(),
+            "score must serialize as u64: {value}"
+        );
+        assert_eq!(value["score"].as_u64(), Some(217_500));
+        assert!(value["nonce"].is_u64());
+        assert_eq!(value["nonce"].as_u64(), Some(5));
     }
 
     #[test]

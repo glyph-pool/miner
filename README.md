@@ -5,10 +5,11 @@ pool gateway, pulls leases, derives a placeholder score for each nonce in the
 leased range, and submits candidates.
 
 > **Not a real miner.** The score function is `demo_score`: a deterministic
-> SHA-256 hash of `lease_id|nonce|task_hash` mapped into `[0, 1)`. The bpp9000
-> scorer and its FFI are **not implemented**. This client produces meaningless
-> scores and must not be pointed at a production pool for rewards, or used to
-> claim shares/seats. It exists to exercise the worker protocol end to end.
+> SHA-256 hash of `lease_id|nonce|task_hash` mapped to an integer in
+> `1..=1_000_000`. The bpp9000 scorer and its FFI are **not implemented**. This
+> client produces meaningless scores and must not be pointed at a production
+> pool for rewards, or used to claim shares/seats. It exists to exercise the
+> worker protocol end to end.
 
 ## Build
 
@@ -101,7 +102,7 @@ capped at 1024. Candidate nonces are `nonce_start + i` for
 curl -sS -X POST http://127.0.0.1:8080/v1/candidates \
   -H 'authorization: Bearer wt_secret' \
   -H 'content-type: application/json' \
-  -d '{"lease_id":"l_1","worker_id":"w_1","nonce":0,"score":0.42,"payload_hash":"<64 hex>"}'
+  -d '{"lease_id":"l_1","worker_id":"w_1","nonce":0,"score":217500,"payload_hash":"<64 hex>"}'
 # => 200 {"candidate_id":"c_1","status":"accepted","reason":null}
 # => 200 {"candidate_id":"c_2","status":"rejected","reason":"bar_not_met"}
 ```
@@ -114,12 +115,11 @@ and `pending`; an empty `2xx` body also counts as accepted. The demo sends
 
 ```
 demo_score(lease_id, nonce, task_hash) =
-    u64be(sha256("lease_id|nonce|task_hash")[0..8]) >> 11
-    / 2^53
+    u64be(sha256("lease_id|nonce|task_hash")[0..8]) % 1_000_000 + 1
 ```
 
-Deterministic, finite, and in `[0, 1)`. The payload hash is likewise a
-placeholder. Again: this is **not** bpp9000.
+Deterministic and bounded to `1..=1_000_000` (serialized as a JSON integer).
+The payload hash is likewise a placeholder. Again: this is **not** bpp9000.
 
 ## Metrics
 
