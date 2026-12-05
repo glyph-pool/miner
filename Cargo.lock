@@ -346,6 +346,7 @@ name = "glyph-pool-miner"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "cc",
  "clap",
  "hex",
  "reqwest",

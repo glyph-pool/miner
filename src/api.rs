@@ -27,6 +27,35 @@ struct LeasePullRequest<'a> {
     max_leases: usize,
 }
 
+/// Optional task payload a lease may carry. Without it the miner cannot run
+/// bpp9000 for real and must report `not_configured` rather than invent a score.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct LeaseTask {
+    /// 32-byte epoch mining seed, hex.
+    pub mining_seed: String,
+    /// 32-byte identity public key, hex.
+    pub public_key: String,
+    /// 32-byte canonical nonce for this candidate, hex.
+    pub nonce: String,
+    /// 32-byte ant anchor digest, hex (optional for standalone).
+    #[serde(default)]
+    pub anchor: String,
+    /// Target sequence, one byte per target, hex.
+    pub targets: String,
+    /// Epoch gate: frame error that still advances the shift.
+    #[serde(default)]
+    pub advance_threshold: Option<u32>,
+    /// Epoch neuron count.
+    #[serde(default)]
+    pub population_threshold: Option<u32>,
+    /// Epoch frame-0 floor.
+    #[serde(default)]
+    pub solution_threshold: Option<u32>,
+    /// Highest frame whose targets are loaded.
+    #[serde(default)]
+    pub shift_limit: Option<u32>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct Lease {
     pub lease_id: String,
@@ -44,6 +73,8 @@ pub struct Lease {
     pub task_hash: String,
     #[serde(default)]
     pub expires_at_tick: u64,
+    #[serde(default)]
+    pub task: Option<Box<LeaseTask>>,
 }
 
 fn default_nonce_count() -> u64 {

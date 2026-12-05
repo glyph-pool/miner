@@ -1,0 +1,19 @@
+fn main() {
+    println!("cargo:rerun-if-changed=native");
+
+    cc::Build::new()
+        .cpp(true)
+        .std("c++20")
+        .opt_level(3)
+        .file("native/bpp9000.cpp")
+        .file("native/avx2.cpp")
+        .file("native/abi.cpp")
+        .compile("glyph_pool_native");
+
+    let target = std::env::var("TARGET").unwrap_or_default();
+    if target.contains("linux") || target.contains("freebsd") {
+        println!("cargo:rustc-link-lib=dylib=stdc++");
+    } else if target.contains("apple") {
+        println!("cargo:rustc-link-lib=dylib=c++");
+    }
+}

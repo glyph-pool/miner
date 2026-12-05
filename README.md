@@ -1,15 +1,20 @@
 # glyph-pool-miner
 
-Worker client scaffold for the Glyph Pool Qubic mining pool. It registers with a
-pool gateway, pulls leases, derives a placeholder score for each nonce in the
-leased range, and submits candidates.
+Worker client for the Glyph Pool Qubic mining pool. It registers with a pool
+gateway, pulls leases, runs the bpp9000 walk through a native kernel, and submits
+candidates.
 
-> **Not a real miner.** The score function is `demo_score`: a deterministic
-> SHA-256 hash of `lease_id|nonce|task_hash` mapped to an integer in
-> `1..=1_000_000`. The bpp9000 scorer and its FFI are **not implemented**. This
-> client produces meaningless scores and must not be pointed at a production
-> pool for rewards, or used to claim shares/seats. It exists to exercise the
-> worker protocol end to end.
+The scorer is a C++20 library (`native/`) built from Rust with `cc`: a scalar
+oracle plus an AVX2 tick kernel with runtime dispatch. There is no AVX-512 or
+GPU engine in this milestone, and none is advertised on the CLI. It implements
+the reference walk (root ANN derivation, mutation seeds, 1000 steps,
+explore/exploit, rollback, `advanceShift`, parent-beats-parent gate) at the
+production parameters (`P=1024`, `T=8928`, `W=8760`, shift cap 168). The
+`random2` pool and the K12 permutation are the only vendored upstream pieces;
+see `native/NOTICE.md`.
+
+Without `--demo`, a lease that carries no task data is reported as
+`not_configured`; no score is invented.
 
 ## Build
 
@@ -18,7 +23,14 @@ cargo build --release
 # binary: target/release/glyph-pool-miner
 ```
 
-Requires Rust 1.85+ (edition 2024). TLS is rustls; no OpenSSL needed.
+Requires Rust 1.85+ (edition 2024) and a C++20 compiler (`c++`/`g++` on PATH).
+The native library links the host C++ runtime; no external service or GPU
+runtime is needed. TLS is rustls; no OpenSSL needed.
+
+The scorer keeps a 512 MiB `random2` pool per engine, built once per mining
+seed; plan for roughly 0.6 GiB RSS per active worker. The CLI runs one engine
+per process (`bench` reports `pool_mib` and peak RSS). `--threads` is a hint and
+does not multiply the pool; run more processes instead of raising it.
 
 ## Run
 
@@ -36,12 +48,25 @@ Against a local platform gateway:
 polls: after `204 No Content` it backs off from 2 s up to 30 s, and on work it
 polls again immediately (100 ms pacing).
 
+Add `--demo` to run the old SHA-256 demo scorer against the protocol:
+
+```sh
+./target/release/glyph-pool-miner --gateway http://127.0.0.1:8080 --demo --once
+```
+
+Without task data in the lease the client prints one line and submits nothing:
+
+```json
+{"status":"not_configured","lease_id":"l_1","reason":"lease carries no task data (mining_seed, public_key, nonce, targets)"}
+```
+
 | Flag | Env | Default | Meaning |
 |---|---|---|---|
 | `--gateway URL` | `GLYPH_POOL_GATEWAY` | `https://pool.glyphq.org/api` | Gateway base URL |
 | `--name NAME` | — | `$HOSTNAME` | Worker name sent at registration |
 | `--threads N` | — | `1` | Local worker parallelism hint; the demo currently submits nonces sequentially |
 | `--once` | — | off | One lease cycle, then exit |
+| `--demo` | — | off | Use the SHA-256 demo scorer instead of the bpp9000 kernel |
 
 | Env | Meaning |
 |---|---|
@@ -93,8 +118,25 @@ curl -sS -X POST http://127.0.0.1:8080/v1/leases:pull \
 ```
 
 The client requests one lease per cycle. `nonce_count` defaults to `1` and is
-capped at 1024. Candidate nonces are `nonce_start + i` for
-`i in 0..nonce_count`. `epoch` and `anchor_tick` are echoed into metrics.
+capped at 1024. `epoch` and `anchor_tick` are echoed into metrics.
+
+A lease may carry the task payload the kernel needs:
+
+```json
+"task": {
+  "mining_seed": "<64 hex>",
+  "public_key": "<64 hex>",
+  "nonce": "<64 hex>",
+  "anchor": "<64 hex, optional>",
+  "targets": "<8928 bytes as hex>",
+  "shift_limit": 168
+}
+```
+
+`mining_seed` must match the epoch, `nonce` must be canonical (algo 1, L 1-10,
+mode 2), and `targets` must hold at least 8928 samples. An ant-child lease also
+needs a parent network, which the current schema does not carry; those leases
+report `not_configured` rather than guess.
 
 ### Submit candidate
 
@@ -113,13 +155,78 @@ and `pending`; an empty `2xx` body also counts as accepted. The demo sends
 
 ### Score
 
+The bpp9000 walk is defined by the reference `score_bpp9000.h`: a 1024-neuron
+ternary network, three neighbours per neuron, a 27-entry LUT per neuron, and
+1000 mutation steps of `L` wiring changes, exploring for `K` steps and then
+exploiting, with one-step rollback. `advanceShift` slides the graded 8760-hour
+frame while the error stays at or below 3504, up to shift 168. A submitted
+candidate carries `score = error` (a JSON integer) and
+`payload_hash = hex(K12(best_ANN))`.
+
+With `--demo`, the client instead uses:
+
 ```
 demo_score(lease_id, nonce, task_hash) =
     u64be(sha256("lease_id|nonce|task_hash")[0..8]) % 1_000_000 + 1
 ```
 
-Deterministic and bounded to `1..=1_000_000` (serialized as a JSON integer).
-The payload hash is likewise a placeholder. Again: this is **not** bpp9000.
+That is deterministic placeholder data for the protocol only, never bpp9000.
+
+## Reference vectors
+
+`selfcheck` replays the upstream golden CSVs and fails on any mismatch:
+
+```sh
+# one standalone row (default)
+./target/release/glyph-pool-miner selfcheck
+
+# every standalone row, one engine
+./target/release/glyph-pool-miner selfcheck --all --engine scalar
+
+# one ant chain, every depth, including the child ANN digest
+./target/release/glyph-pool-miner selfcheck \
+  --vectors ../research/src/core/test/data/gt_ant_production.csv --chain 11 --engine avx2
+```
+
+Pass `--testdata DIR` (or `GLYPH_POOL_TESTDATA`) when the vectors are not in the
+research tree. The Qiner copies of `gt_production.csv`/`gt_ant_production.csv`
+predate the canonical nonce rules; the core test data (`shift`, `childAnnHash`,
+canonical nonces) is the current vector set. Run the full corpus with:
+
+```sh
+./target/release/glyph-pool-miner selfcheck --all --rows 10000
+./target/release/glyph-pool-miner selfcheck --all --rows 10000 \
+  --vectors ../research/src/core/test/data/gt_ant_production.csv
+```
+
+Ant rows also gate on `childAnnHash`, the first four bytes of `K12(best_ANN)`
+read as a little-endian `u32` (the CSV stores that value's hex). A walk that
+reaches the right `(shift, error)` with different network bytes fails.
+
+Every gate the kernel applies is a runtime parameter: `--advance-threshold`,
+`--population`, `--solution-threshold` and `--shift-limit`. The defaults are the
+reference production values (`3504`, `1024`, `4350`, `168`). The kernel refuses
+to start when the population does not match its compiled layout or the
+thresholds are inconsistent, rather than silently substituting a default. The
+same values must arrive with a live lease (see the `task` object above).
+
+Both commands hash the vector file and report coverage, duration and checksum:
+
+```json
+{"check":"selfcheck","dataset":"standalone","vectors_sha256":"...","rows":97,"checked":97,"mismatches":0,"ok":true,"wall_ms":...}
+```
+
+`bench` measures walks/sec, ns per neuron tick and peak RSS:
+
+```sh
+./target/release/glyph-pool-miner bench --engine both --walks 1 --row 0
+```
+
+It prints one JSON line per engine. None of these numbers is a promise: run it
+on the target host. On the reference host (Ryzen 5 6600HS, Zen 3) the AVX2
+gather kernel measured slower than the scalar oracle (14.1 s vs 11.3 s per
+walk, 1275 vs 1017 ns/tick, ~531 MiB peak RSS for one engine), so `auto`
+selects the scalar oracle; pass `--engine avx2` to exercise the vector kernel.
 
 ## Metrics
 
@@ -140,7 +247,7 @@ server is started.
 
 ```ini
 [Unit]
-Description=Glyph Pool worker (demo scorer)
+Description=Glyph Pool worker
 After=network-online.target
 Wants=network-online.target
 
@@ -176,8 +283,9 @@ with the service user as owner.
   deployments; env tokens are not persisted.
 - If a token leaks, revoke it at the gateway. Deleting `miner.json` forces a
   fresh registration on the next start.
-- The demo client only wastes its own CPU and can submit junk candidates. Do not
-  give it production credentials while `demo_score` is in place.
+- `--demo` submits placeholder scores; never give it production credentials.
+- A lease task payload is public mining data, but the gateway bearer token is
+  not.
 
 ## Tests
 
@@ -188,7 +296,9 @@ cargo test --all-targets
 cargo build --release
 ```
 
-Coverage includes deterministic/bounded scoring, config round-trip and file
-permissions, request/response deserialization, and an in-process mock gateway
-that pins the three HTTP shapes above. It does not prove scoring correctness,
-because there is no real scorer yet.
+Coverage includes the canonical-nonce predicate, integer score serialization,
+K12 root ANN digest vectors, config round-trip and file permissions,
+request/response deserialization, and an in-process mock gateway that pins the
+HTTP shapes above. `tests/golden.rs` replays one standalone row and one ant
+chain depth against the reference CSVs (skipped when the vectors are absent);
+`selfcheck` replays the full set.

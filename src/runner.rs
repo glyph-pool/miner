@@ -1,6 +1,9 @@
-use crate::api::{Api, CandidateRequest, DEFAULT_GATEWAY, Lease, PullResult, SubmitOutcome};
+use crate::api::{
+    Api, CandidateRequest, DEFAULT_GATEWAY, Lease, LeaseTask, PullResult, SubmitOutcome,
+};
 use crate::config::{self, StoredConfig};
 use crate::score::{demo_payload_hash, demo_score};
+use crate::scoring::{self, Engine, EngineConfig, EngineKind, parse_hex32};
 use anyhow::{Context, Result, bail};
 use serde::Serialize;
 use std::path::PathBuf;
@@ -19,6 +22,8 @@ pub struct Options {
     pub name: String,
     pub threads: usize,
     pub once: bool,
+    /// Use the SHA-256 demo scorer. Without it a lease must carry task data.
+    pub demo: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -39,6 +44,8 @@ struct Miner {
     threads: usize,
     worker_id: String,
     token: String,
+    demo: bool,
+    engine: Option<([u8; 32], EngineConfig, Engine)>,
 }
 
 pub async fn run(options: Options) -> Result<()> {
@@ -72,6 +79,8 @@ pub async fn run(options: Options) -> Result<()> {
         threads: options.threads,
         worker_id,
         token,
+        demo: options.demo,
+        engine: None,
     };
 
     if miner.token.is_empty() {
@@ -218,6 +227,22 @@ impl Miner {
         metrics: &mut CycleMetrics,
         reauth_used: &mut bool,
     ) -> Result<()> {
+        if !self.demo {
+            return match lease.task.as_ref() {
+                Some(task) => {
+                    self.process_live_task(lease, task, metrics, reauth_used)
+                        .await
+                }
+                None => {
+                    report_not_configured(
+                        &lease.lease_id,
+                        "lease carries no task data (mining_seed, public_key, nonce, targets)",
+                    );
+                    Ok(())
+                }
+            };
+        }
+
         let count = lease.nonce_count.clamp(1, MAX_NONCES_PER_LEASE);
         if !lease.task_hash.is_empty() && hex::decode(&lease.task_hash).is_err() {
             warn!(
@@ -260,6 +285,145 @@ impl Miner {
         Ok(())
     }
 
+    /// Score a lease that carries task data. No score is ever invented: an
+    /// incomplete or non-canonical payload reports `not_configured`.
+    async fn process_live_task(
+        &mut self,
+        lease: &Lease,
+        task: &LeaseTask,
+        metrics: &mut CycleMetrics,
+        reauth_used: &mut bool,
+    ) -> Result<()> {
+        let seed = match parse_hex32(&task.mining_seed) {
+            Ok(seed) => seed,
+            Err(err) => {
+                report_not_configured(&lease.lease_id, &format!("invalid mining_seed: {err}"));
+                return Ok(());
+            }
+        };
+        let pubkey = match parse_hex32(&task.public_key) {
+            Ok(pubkey) => pubkey,
+            Err(err) => {
+                report_not_configured(&lease.lease_id, &format!("invalid public_key: {err}"));
+                return Ok(());
+            }
+        };
+        let nonce = match parse_hex32(&task.nonce) {
+            Ok(nonce) => nonce,
+            Err(err) => {
+                report_not_configured(&lease.lease_id, &format!("invalid nonce: {err}"));
+                return Ok(());
+            }
+        };
+        let targets = match hex::decode(task.targets.trim()) {
+            Ok(targets) => targets,
+            Err(err) => {
+                report_not_configured(&lease.lease_id, &format!("invalid targets: {err}"));
+                return Ok(());
+            }
+        };
+        if targets.len() < scoring::SEQUENCE_LENGTH {
+            report_not_configured(
+                &lease.lease_id,
+                &format!(
+                    "targets shorter than the {} samples required",
+                    scoring::SEQUENCE_LENGTH
+                ),
+            );
+            return Ok(());
+        }
+        let anchor = if task.anchor.is_empty() {
+            None
+        } else {
+            match parse_hex32(&task.anchor) {
+                Ok(anchor) => Some(anchor),
+                Err(err) => {
+                    report_not_configured(&lease.lease_id, &format!("invalid anchor: {err}"));
+                    return Ok(());
+                }
+            }
+        };
+        if !scoring::is_canonical_nonce(&nonce, anchor.is_some()) {
+            report_not_configured(&lease.lease_id, "nonce is not canonical");
+            return Ok(());
+        }
+        if anchor.is_some() {
+            report_not_configured(
+                &lease.lease_id,
+                "ant child lease needs a parent network, which the lease does not carry",
+            );
+            return Ok(());
+        }
+
+        let (
+            Some(advance_threshold),
+            Some(population),
+            Some(solution_threshold),
+            Some(shift_limit),
+        ) = (
+            task.advance_threshold,
+            task.population_threshold,
+            task.solution_threshold,
+            task.shift_limit,
+        )
+        else {
+            report_not_configured(
+                &lease.lease_id,
+                "lease does not declare advance_threshold, population_threshold, solution_threshold and shift_limit",
+            );
+            return Ok(());
+        };
+        let engine_config = EngineConfig {
+            advance_threshold,
+            population,
+            solution_threshold,
+            shift_limit,
+        };
+
+        let engine = match &mut self.engine {
+            Some((current_seed, current_config, engine))
+                if *current_seed == seed && *current_config == engine_config =>
+            {
+                engine
+            }
+            slot => {
+                info!("building bpp9000 pool for lease task");
+                let engine = Engine::from_targets(seed, &targets, EngineKind::Auto, engine_config)
+                    .context("failed to initialise the bpp9000 scorer")?;
+                *slot = Some((seed, engine_config, engine));
+                &mut slot.as_mut().expect("engine was just stored").2
+            }
+        };
+        let scored = engine
+            .score(&pubkey, &nonce)
+            .context("bpp9000 walk failed")?;
+        if !scored.valid {
+            report_not_configured(&lease.lease_id, "walk timed out or nonce was refused");
+            return Ok(());
+        }
+
+        let payload_hash = hex::encode(scoring::ann_digest(&scored.ann));
+        let candidate = CandidateRequest {
+            lease_id: lease.lease_id.clone(),
+            worker_id: self.worker_id.clone(),
+            nonce: lease.nonce_start,
+            score: u64::from(scored.error),
+            payload_hash,
+        };
+        metrics.submitted += 1;
+        match self.submit(candidate, reauth_used).await? {
+            SubmitOutcome::Accepted => metrics.accepted += 1,
+            SubmitOutcome::Rejected(reason) => {
+                metrics.rejected += 1;
+                debug!(lease_id = %lease.lease_id, reason = %reason, "candidate rejected");
+            }
+            SubmitOutcome::Unauthorized => {
+                bail!("gateway rejected credentials while submitting")
+            }
+        }
+        Ok(())
+    }
+
     async fn submit(
         &mut self,
         candidate: CandidateRequest,
@@ -277,6 +441,17 @@ impl Miner {
         }
         Ok(result)
     }
+}
+
+fn report_not_configured(lease_id: &str, reason: &str) {
+    println!(
+        "{}",
+        serde_json::json!({
+            "status": "not_configured",
+            "lease_id": lease_id,
+            "reason": reason,
+        })
+    );
 }
 
 /// Sleep unless a shutdown signal arrives first. Returns `true` when shutting down.
