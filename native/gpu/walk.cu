@@ -237,13 +237,9 @@ __device__ Rating compute_from_current(unsigned int shift_limit, unsigned int l,
             // Branch and bound: in exploit steps a frame that already has more
             // failures than `cur` (and than the advance threshold) cannot be
             // better. Explore steps stay exact so the search can cross valleys.
-            s_limit = if step < k {
-                GPU_INVALID_ERROR - 1u
-            } else {
-                const unsigned int bar = cur.error > advance_threshold ? cur.error
-                                                                        : advance_threshold;
-                bar
-            };
+            s_limit = (step < k)
+                          ? (GPU_INVALID_ERROR - 1u)
+                          : (cur.error > advance_threshold ? cur.error : advance_threshold);
         }
         __syncthreads();
         const Rating r =
