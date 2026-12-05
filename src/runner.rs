@@ -3,7 +3,7 @@ use crate::api::{
 };
 use crate::config::{self, StoredConfig};
 use crate::score::{demo_payload_hash, demo_score};
-use crate::scoring::{self, Engine, EngineConfig, EngineKind, parse_hex32};
+use crate::scoring::{self, Engine, EngineConfig, EngineKind, Scored, parse_hex32};
 use anyhow::{Context, Result, bail};
 use serde::Serialize;
 use std::path::PathBuf;
@@ -46,7 +46,7 @@ struct Miner {
     token: String,
     demo: bool,
     not_configured: bool,
-    engine: Option<([u8; 32], EngineConfig, Engine)>,
+    engine: Option<([u8; 32], EngineConfig, Vec<u8>, Engine)>,
 }
 
 pub async fn run(options: Options) -> Result<()> {
@@ -385,8 +385,10 @@ impl Miner {
         }
 
         let engine = match &mut self.engine {
-            Some((current_seed, current_config, engine))
-                if *current_seed == seed && *current_config == engine_config =>
+            Some((current_seed, current_config, current_targets, engine))
+                if *current_seed == seed
+                    && *current_config == engine_config
+                    && current_targets.as_slice() == targets =>
             {
                 engine
             }
@@ -394,48 +396,78 @@ impl Miner {
                 info!("building bpp9000 pool for lease task");
                 let engine = Engine::from_targets(seed, targets, EngineKind::Auto, engine_config)
                     .context("failed to initialise the bpp9000 scorer")?;
-                *slot = Some((seed, engine_config, engine));
-                &mut slot.as_mut().expect("engine was just stored").2
+                *slot = Some((seed, engine_config, targets.to_vec(), engine));
+                let stored = slot.as_mut().expect("engine was just stored");
+                &mut stored.3
             }
         };
-        let scored = match anchor {
-            Some(anchor) => {
-                // Phase 1A leases are virtual-root children. A parent ANN may
-                // be supplied later; absent it, derive the identity root.
-                let (parent, parent_shift) = match task.parent_ann.as_deref() {
-                    Some(hex) => {
-                        let bytes = match hex::decode(hex.trim()) {
-                            Ok(bytes) if bytes.len() == scoring::ANN_BYTES => bytes,
-                            _ => {
-                                report_not_configured(
-                                    &lease.lease_id,
-                                    "parent_ann must be 34816 bytes of hex",
-                                );
-                                return Ok(());
-                            }
-                        };
-                        (bytes, task.parent_shift.unwrap_or(0))
-                    }
-                    None => (engine.root_ann(&pubkey), 0),
-                };
-                engine
-                    .score_from_parent(&parent, parent_shift, &pubkey, &nonce, &anchor, shift_limit)
-                    .context("bpp9000 ant walk failed")?
-            }
-            None => engine
-                .score(&pubkey, &nonce)
-                .context("bpp9000 standalone walk failed")?,
+
+        // The lease authorises offsets [0, nonce_count). The base nonce's
+        // final eight bytes are zero; each candidate sets them to its offset.
+        let count = lease.nonce_count.clamp(1, MAX_NONCES_PER_LEASE);
+        let parent = match anchor {
+            Some(_) => match task.parent_ann.as_deref() {
+                Some(encoded) => {
+                    let bytes = match hex::decode(encoded.trim()) {
+                        Ok(bytes) if bytes.len() == scoring::ANN_BYTES => bytes,
+                        _ => {
+                            report_not_configured(
+                                &lease.lease_id,
+                                "parent_ann must be 34816 bytes of hex",
+                            );
+                            return Ok(());
+                        }
+                    };
+                    Some((bytes, task.parent_shift.unwrap_or(0)))
+                }
+                None => Some((engine.root_ann(&pubkey), 0)),
+            },
+            None => None,
         };
-        if !scored.valid {
-            report_not_configured(&lease.lease_id, "walk timed out or nonce was refused");
-            return Ok(());
+
+        let mut best: Option<(Scored, u64, [u8; 32])> = None;
+        for offset in 0..count {
+            let mut nonce = nonce;
+            nonce[24..].copy_from_slice(&offset.to_be_bytes());
+            if !scoring::is_canonical_nonce(&nonce, anchor.is_some()) {
+                continue;
+            }
+            let scored = match (&anchor, &parent) {
+                (Some(anchor), Some((parent, parent_shift))) => engine
+                    .score_from_parent(parent, *parent_shift, &pubkey, &nonce, anchor, shift_limit)
+                    .context("bpp9000 ant walk failed")?,
+                (None, _) => engine
+                    .score(&pubkey, &nonce)
+                    .context("bpp9000 standalone walk failed")?,
+                _ => unreachable!("a parent is prepared for every anchored lease"),
+            };
+            if !scored.valid {
+                continue;
+            }
+            let better = best.as_ref().is_none_or(|(current, _, _)| {
+                scored.shift > current.shift
+                    || (scored.shift == current.shift && scored.error < current.error)
+            });
+            if better {
+                best = Some((scored, offset, nonce));
+            }
         }
-        if scored.shift == 0 && scored.error > solution_threshold {
-            report_not_configured(
+
+        let Some((scored, offset, nonce)) = best else {
+            report_status(
                 &lease.lease_id,
+                "no_admissible",
+                "all authorised nonces were refused or timed out",
+            );
+            return Ok(());
+        };
+        if scored.shift == 0 && scored.error > solution_threshold {
+            report_status(
+                &lease.lease_id,
+                "no_admissible",
                 &format!(
-                    "candidate is below the frame-0 floor: error {} > {}",
-                    scored.error, solution_threshold
+                    "best of {} nonces is below the frame-0 floor: error {} > {}",
+                    count, scored.error, solution_threshold
                 ),
             );
             return Ok(());
@@ -453,10 +485,10 @@ impl Miner {
         let candidate = CandidateRequest {
             lease_id: lease.lease_id.clone(),
             worker_id: self.worker_id.clone(),
-            nonce: lease.nonce_start,
+            nonce: offset,
             score: u64::from(scored.error),
             payload_hash,
-            nonce_hex: Some(task.nonce.clone()),
+            nonce_hex: Some(hex::encode(nonce)),
             child_ann_hash: Some(child_ann_hash),
         };
         metrics.submitted += 1;
@@ -512,10 +544,14 @@ fn decode_targets(raw: &str) -> Result<Vec<u8>> {
 }
 
 fn report_not_configured(lease_id: &str, reason: &str) {
+    report_status(lease_id, "not_configured", reason);
+}
+
+fn report_status(lease_id: &str, status: &str, reason: &str) {
     println!(
         "{}",
         serde_json::json!({
-            "status": "not_configured",
+            "status": status,
             "lease_id": lease_id,
             "reason": reason,
         })
