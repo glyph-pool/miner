@@ -86,9 +86,11 @@ enum class EngineKind : int {
     Auto = 0,
     Scalar = 1,
     Avx2 = 2,
+    Avx512 = 3,
 };
 
 bool avx2_available();
+bool avx512_available();
 
 // K12 one-shot digest.
 void k12_digest(const uint8_t* data, std::size_t len, uint8_t* out, std::size_t out_len);
@@ -172,6 +174,9 @@ public:
     // as 2-bit fields into one u64 per neuron.
     uint32_t avx_slot[3][NEURON_COUNT];
     uint64_t avx_packed_lut[NEURON_COUNT];
+    // AVX-512 caches: 32-bit LUT entries avoid variable 64-bit shifts.
+    uint32_t avx512_slot[3][NEURON_COUNT];
+    uint32_t avx512_lut[LUT_CELLS];
 
     uint64_t ticks_ = 0;
 
@@ -197,9 +202,10 @@ private:
 };
 
 // Frame kernels: run the reference score() loop (synchronous ticks, control
-// emit gate, graded frame) and return the failure count. Both increment
+// emit gate, graded frame) and return the failure count. All increment
 // engine.ticks_ once per neuron update.
 unsigned score_frame_scalar(Engine& engine);
 unsigned score_frame_avx2(Engine& engine);
+unsigned score_frame_avx512(Engine& engine);
 
 }  // namespace gp

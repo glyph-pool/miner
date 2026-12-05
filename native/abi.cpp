@@ -27,6 +27,7 @@ struct gpm_engine {
 };
 
 int gpm_avx2_available(void) { return gp::avx2_available() ? 1 : 0; }
+int gpm_avx512_available(void) { return gp::avx512_available() ? 1 : 0; }
 
 gpm_engine* gpm_engine_new(const uint8_t* seed, const char* task_path, int engine_kind,
                            const gpm_config* raw_config, char* error, size_t error_len) {
@@ -51,6 +52,8 @@ gpm_engine* gpm_engine_new(const uint8_t* seed, const char* task_path, int engin
             kind = gp::EngineKind::Scalar;
         } else if (engine_kind == 2) {
             kind = gp::EngineKind::Avx2;
+        } else if (engine_kind == 3) {
+            kind = gp::EngineKind::Avx512;
         } else if (engine_kind != 0) {
             if (error != nullptr && error_len > 0) {
                 std::snprintf(error, error_len, "unknown engine kind %d", engine_kind);
@@ -81,6 +84,9 @@ gpm_engine* gpm_engine_new(const uint8_t* seed, const char* task_path, int engin
 void gpm_engine_free(gpm_engine* handle) { delete handle; }
 
 int gpm_engine_kind(const gpm_engine* handle) {
+    if (handle->eng->kind() == gp::EngineKind::Avx512) {
+        return 3;
+    }
     return handle->eng->kind() == gp::EngineKind::Avx2 ? 2 : 1;
 }
 

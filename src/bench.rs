@@ -1,6 +1,6 @@
 //! `bench`: measure the scalar oracle against the AVX2 kernel.
 
-use crate::scoring::{Engine, EngineConfig, EngineKind, avx2_available};
+use crate::scoring::{Engine, EngineConfig, EngineKind, avx2_available, avx512_available};
 use crate::vectors::{self, Dataset};
 use anyhow::{Context, Result, bail};
 use serde_json::json;
@@ -38,9 +38,11 @@ pub fn run(options: &Options) -> Result<bool> {
 
     let kinds: Vec<EngineKind> = match options.engine.as_str() {
         "both" => vec![EngineKind::Scalar, EngineKind::Avx2],
+        "all" => vec![EngineKind::Scalar, EngineKind::Avx2, EngineKind::Avx512],
         "auto" => vec![EngineKind::Auto],
         "scalar" => vec![EngineKind::Scalar],
         "avx2" => vec![EngineKind::Avx2],
+        "avx512" => vec![EngineKind::Avx512],
         other => bail!("unknown engine '{other}' (auto|scalar|avx2|both)"),
     };
 
@@ -50,6 +52,10 @@ pub fn run(options: &Options) -> Result<bool> {
                 "{}",
                 json!({"engine": "avx2", "skipped": "cpu does not support avx2"})
             );
+            continue;
+        }
+        if kind == EngineKind::Avx512 && !avx512_available() {
+            eprintln!("avx512 unavailable; skipping");
             continue;
         }
         let init_started = Instant::now();

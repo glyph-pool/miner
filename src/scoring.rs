@@ -76,6 +76,7 @@ struct RawResult {
 
 unsafe extern "C" {
     fn gpm_avx2_available() -> c_int;
+    fn gpm_avx512_available() -> c_int;
     fn gpm_engine_new(
         seed: *const u8,
         task_path: *const c_char,
@@ -127,6 +128,7 @@ pub enum EngineKind {
     Auto,
     Scalar,
     Avx2,
+    Avx512,
 }
 
 impl EngineKind {
@@ -135,6 +137,7 @@ impl EngineKind {
             EngineKind::Auto => 0,
             EngineKind::Scalar => 1,
             EngineKind::Avx2 => 2,
+            EngineKind::Avx512 => 3,
         }
     }
 
@@ -143,6 +146,7 @@ impl EngineKind {
             EngineKind::Auto => "auto",
             EngineKind::Scalar => "scalar",
             EngineKind::Avx2 => "avx2",
+            EngineKind::Avx512 => "avx512",
         }
     }
 }
@@ -155,7 +159,10 @@ impl FromStr for EngineKind {
             "auto" => Ok(EngineKind::Auto),
             "scalar" => Ok(EngineKind::Scalar),
             "avx2" => Ok(EngineKind::Avx2),
-            other => Err(format!("unknown engine '{other}' (auto|scalar|avx2)")),
+            "avx512" => Ok(EngineKind::Avx512),
+            other => Err(format!(
+                "unknown engine '{other}' (auto|scalar|avx2|avx512)"
+            )),
         }
     }
 }
@@ -163,6 +170,11 @@ impl FromStr for EngineKind {
 pub fn avx2_available() -> bool {
     // SAFETY: pure CPU feature probe.
     unsafe { gpm_avx2_available() != 0 }
+}
+
+pub fn avx512_available() -> bool {
+    // SAFETY: pure CPU feature probe.
+    unsafe { gpm_avx512_available() != 0 }
 }
 
 /// One completed walk result.
@@ -274,6 +286,7 @@ impl Engine {
     pub fn kind(&self) -> EngineKind {
         // SAFETY: handle is live for the lifetime of the wrapper.
         match unsafe { gpm_engine_kind(self.handle) } {
+            3 => EngineKind::Avx512,
             2 => EngineKind::Avx2,
             _ => EngineKind::Scalar,
         }

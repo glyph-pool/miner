@@ -7,6 +7,7 @@ fn main() {
         .opt_level(3)
         .file("native/bpp9000.cpp")
         .file("native/avx2.cpp")
+        .file("native/avx512.cpp")
         .file("native/abi.cpp")
         .compile("glyph_pool_native");
 

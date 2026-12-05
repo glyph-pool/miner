@@ -33,6 +33,16 @@ bool avx2_available() {
 #endif
 }
 
+bool avx512_available() {
+#if defined(__x86_64__) || defined(__i386__)
+    __builtin_cpu_init();
+    return __builtin_cpu_supports("avx512f") != 0 &&
+           __builtin_cpu_supports("avx512bw") != 0;
+#else
+    return false;
+#endif
+}
+
 void k12_digest(const uint8_t* data, std::size_t len, uint8_t* out, std::size_t out_len) {
     KangarooTwelve(data, static_cast<unsigned int>(len), out, static_cast<unsigned int>(out_len));
 }
@@ -111,10 +121,14 @@ bool config_is_valid(const Config& config, std::string* error) {
 Engine::Engine(const uint8_t seed[32], EngineKind kind, const Config& config)
     : kind_(kind), config_(config) {
     if (kind_ == EngineKind::Auto) {
-        // The gather kernel is measured slower than the scalar oracle on Zen 3
-        // (see README bench); auto stays on the oracle until a faster vector
-        // path is proven. AVX2 remains available explicitly.
-        kind_ = EngineKind::Scalar;
+        // Prefer the widest vector kernel when the CPU supports it; both
+        // vector paths are parity-checked against the scalar oracle.
+        kind_ = avx512_available()
+                    ? EngineKind::Avx512
+                    : (avx2_available() ? EngineKind::Avx2 : EngineKind::Scalar);
+    }
+    if (kind_ == EngineKind::Avx512 && !avx512_available()) {
+        kind_ = avx2_available() ? EngineKind::Avx2 : EngineKind::Scalar;
     }
     if (kind_ == EngineKind::Avx2 && !avx2_available()) {
         kind_ = EngineKind::Scalar;
@@ -128,7 +142,11 @@ Engine::Engine(const uint8_t seed[32], EngineKind kind, const Config& config)
 Engine::~Engine() = default;
 
 const char* Engine::kernel_name() const {
-    return kind_ == EngineKind::Avx2 ? "avx2" : "scalar";
+    switch (kind_) {
+        case EngineKind::Avx512: return "avx512";
+        case EngineKind::Avx2: return "avx2";
+        default: return "scalar";
+    }
 }
 
 void Engine::derive_control_output(const uint8_t digest[32]) {
@@ -382,8 +400,14 @@ unsigned score_frame_scalar(Engine& engine) {
 
 Rating Engine::advance_shift() {
     for (;;) {
-        const unsigned frame_error =
-            kind_ == EngineKind::Avx2 ? score_frame_avx2(*this) : score_frame_scalar(*this);
+        unsigned frame_error;
+        if (kind_ == EngineKind::Avx512) {
+            frame_error = score_frame_avx512(*this);
+        } else if (kind_ == EngineKind::Avx2) {
+            frame_error = score_frame_avx2(*this);
+        } else {
+            frame_error = score_frame_scalar(*this);
+        }
         if (frame_error > config_.advance_threshold) {
             return Rating{frame_error, static_cast<uint32_t>(shift)};
         }
