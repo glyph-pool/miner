@@ -654,6 +654,10 @@ impl Miner {
                 .then(a.scored.error.cmp(&b.scored.error))
                 .then(a.offset.cmp(&b.offset))
         });
+        // Scalar replay is expensive. Search has already produced every
+        // candidate; only the strongest few can improve the tree, and a lease
+        // must finish while its anchor is fresh.
+        admissible.truncate(3);
 
         if admissible.is_empty() {
             let best = scan.candidates.iter().max_by(|a, b| {
@@ -728,10 +732,14 @@ impl Miner {
             metrics.candidates += 1;
             metrics.submitted += 1;
             match self.submit(request, reauth_used).await? {
-                SubmitOutcome::Accepted => metrics.accepted += 1,
+                SubmitOutcome::Accepted => {
+                    metrics.accepted += 1;
+                    break;
+                }
                 SubmitOutcome::Duplicate => {
                     metrics.accepted += 1;
                     debug!(lease_id = %lease.lease_id, "gateway already holds this candidate");
+                    break;
                 }
                 SubmitOutcome::Rejected(reason) => {
                     metrics.rejected += 1;

@@ -347,13 +347,19 @@ async fn main() -> anyhow::Result<()> {
             Ok(())
         }
         Some(Command::GpuSearch(args)) => {
-            let task = match (args.task, &args.testdata) {
-                (Some(task), _) => task,
-                (None, Some(dir)) => dir.join("bpp9000.task"),
-                (None, None) => match vectors::testdata_dir() {
-                    Some(dir) => dir.join("bpp9000.task"),
-                    None => anyhow::bail!("no task file: pass --task or --testdata"),
-                },
+            // A lease export already carries its task data; the standalone
+            // `--task` path is only needed when scoring raw nonces.
+            let task = if args.lease.is_empty() {
+                match (args.task, &args.testdata) {
+                    (Some(task), _) => task,
+                    (None, Some(dir)) => dir.join("bpp9000.task"),
+                    (None, None) => match vectors::testdata_dir() {
+                        Some(dir) => dir.join("bpp9000.task"),
+                        None => anyhow::bail!("no task file: pass --task or --testdata"),
+                    },
+                }
+            } else {
+                std::path::PathBuf::from("bpp9000.task")
             };
             if args.lease.is_empty() && (args.seed.is_none() || args.pubkey.is_none()) {
                 anyhow::bail!("--seed and --pubkey are required unless --lease is given");
