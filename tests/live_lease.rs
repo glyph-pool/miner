@@ -133,7 +133,14 @@ struct Run {
 
 fn run_miner(gateway: &str, state_dir: &Path, timeout: Duration) -> Run {
     let mut child = Command::new(env!("CARGO_BIN_EXE_glyph-pool-miner"))
-        .args(["--once", "--gateway", gateway, "--name", "e2e"])
+        .args([
+            "--once",
+            "--gateway",
+            gateway,
+            "--name",
+            "e2e",
+            "--websocket=false",
+        ])
         .env("GLYPH_POOL_STATE_DIR", state_dir)
         .env_remove("GLYPH_POOL_TOKEN")
         .env_remove("GLYPH_POOL_WORKER_ID")
