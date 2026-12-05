@@ -5,7 +5,10 @@
 //! submit exactly one candidate bound to the lease nonce. A second case proves
 //! a live lease without task data fails closed instead of submitting.
 
+use glyph_pool_miner::api::CandidateRequest;
+use glyph_pool_miner::wal::PendingCandidates;
 use serde_json::{Value, json};
+use std::collections::VecDeque;
 use std::io::{Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::path::Path;
@@ -51,6 +54,12 @@ struct MockGateway {
 
 impl MockGateway {
     fn start(lease_response: Value) -> Self {
+        Self::start_with_candidate_replies(lease_response, Vec::new())
+    }
+
+    /// Serve candidate submissions from `replies` in order, then fall back to
+    /// an accepted verdict. Each reply is `(status line, body)`.
+    fn start_with_candidate_replies(lease_response: Value, replies: Vec<(&str, Value)>) -> Self {
         let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind mock gateway");
         listener
             .set_nonblocking(true)
@@ -58,9 +67,14 @@ impl MockGateway {
         let address = listener.local_addr().expect("mock address");
         let requests = Arc::new(Mutex::new(Vec::new()));
         let stop = Arc::new(AtomicBool::new(false));
+        let replies: VecDeque<(String, Value)> = replies
+            .into_iter()
+            .map(|(status, body)| (status.to_string(), body))
+            .collect();
 
         let thread_requests = Arc::clone(&requests);
         let thread_stop = Arc::clone(&stop);
+        let thread_replies = Arc::new(Mutex::new(replies));
         let handle = thread::spawn(move || {
             while !thread_stop.load(Ordering::SeqCst) {
                 match listener.accept() {
@@ -71,25 +85,35 @@ impl MockGateway {
                         let Some(request) = read_request(&mut stream) else {
                             continue;
                         };
-                        let response = match request.path.as_str() {
-                            "/v1/workers/register" => json!({
-                                "worker_id": WORKER_ID,
-                                "token": TOKEN,
-                            }),
-                            "/v1/leases:pull" => lease_response.clone(),
-                            "/v1/candidates" => json!({
-                                "candidate_id": "c_e2e",
-                                "status": "accepted",
-                            }),
-                            _ => json!({"error": "unexpected path"}),
-                        };
-                        let (status, body) = if request.path.starts_with("/v1/") {
-                            ("200 OK", response)
-                        } else {
-                            ("404 Not Found", response)
+                        let (status, body) = match request.path.as_str() {
+                            "/v1/workers/register" => (
+                                "200 OK".to_string(),
+                                json!({
+                                    "worker_id": WORKER_ID,
+                                    "token": TOKEN,
+                                }),
+                            ),
+                            "/v1/leases:pull" => ("200 OK".to_string(), lease_response.clone()),
+                            "/v1/candidates" => thread_replies
+                                .lock()
+                                .unwrap()
+                                .pop_front()
+                                .unwrap_or_else(|| {
+                                    (
+                                        "200 OK".to_string(),
+                                        json!({
+                                            "candidate_id": "c_e2e",
+                                            "status": "accepted",
+                                        }),
+                                    )
+                                }),
+                            _ => (
+                                "404 Not Found".to_string(),
+                                json!({"error": "unexpected path"}),
+                            ),
                         };
                         thread_requests.lock().unwrap().push(request);
-                        write_json(&mut stream, status, &body);
+                        write_json(&mut stream, &status, &body);
                     }
                     Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
                         thread::sleep(Duration::from_millis(5));
@@ -132,15 +156,34 @@ struct Run {
 }
 
 fn run_miner(gateway: &str, state_dir: &Path, timeout: Duration) -> Run {
-    let mut child = Command::new(env!("CARGO_BIN_EXE_glyph-pool-miner"))
-        .args([
-            "--once",
-            "--gateway",
-            gateway,
-            "--name",
-            "e2e",
-            "--websocket=false",
-        ])
+    run_miner_with(gateway, state_dir, timeout, false, false, 1)
+}
+
+fn run_miner_with(
+    gateway: &str,
+    state_dir: &Path,
+    timeout: Duration,
+    demo: bool,
+    websocket: bool,
+    threads: u16,
+) -> Run {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_glyph-pool-miner"));
+    command.args([
+        "--once",
+        "--gateway",
+        gateway,
+        "--name",
+        "e2e",
+        "--threads",
+        &threads.to_string(),
+    ]);
+    if demo {
+        command.arg("--demo");
+    }
+    if !websocket {
+        command.arg("--websocket=false");
+    }
+    let mut child = command
         .env("GLYPH_POOL_STATE_DIR", state_dir)
         .env_remove("GLYPH_POOL_TOKEN")
         .env_remove("GLYPH_POOL_WORKER_ID")
@@ -236,6 +279,271 @@ fn empty_lease() -> Value {
     })
 }
 
+fn demo_lease() -> Value {
+    json!({
+        "lease": {
+            "lease_id": "lease-e2e-demo",
+            "identity": "ID-e2e",
+            "epoch": 228,
+            "anchor_tick": 1000,
+            "nonce_start": 0,
+            "nonce_count": 1,
+            "task_hash": "ab".repeat(32),
+            "expires_at_tick": 1010,
+        },
+    })
+}
+
+/// The reference fixture scores 6534 at shift 0. A floor of 6000 therefore
+/// leaves every nonce inadmissible while the walk itself succeeds.
+fn no_admissible_lease(nonce: &str) -> Value {
+    let mut lease = task_lease(nonce);
+    let task = lease["lease"]["task"].as_object_mut().expect("task object");
+    task.insert("targets".to_string(), json!("0".repeat(8761)));
+    task.insert("solution_threshold".to_string(), json!(6000));
+    task.insert("shift_limit".to_string(), json!(1));
+    lease["lease"]["lease_id"] = json!("lease-e2e-no-admissible");
+    lease
+}
+
+#[test]
+fn pending_candidate_is_replayed_before_pulling_new_work() {
+    let gateway = MockGateway::start(demo_lease());
+    let state_dir = tempfile::tempdir().expect("state dir");
+    let candidate = CandidateRequest {
+        lease_id: "lease-from-crash".to_string(),
+        worker_id: WORKER_ID.to_string(),
+        nonce: 3,
+        score: 777,
+        payload_hash: "42".repeat(32),
+        nonce_hex: None,
+        child_ann_hash: None,
+    };
+    let wal = PendingCandidates::open(state_dir.path()).expect("open WAL");
+    wal.record(&candidate).expect("seed pending candidate");
+
+    let run = run_miner_with(
+        &gateway.url(),
+        state_dir.path(),
+        FAIL_CLOSED_TIMEOUT,
+        true,
+        false,
+        1,
+    );
+    let requests = gateway.stop();
+
+    assert!(
+        run.status.success(),
+        "WAL replay must not fail the run\nstdout:\n{}\nstderr:\n{}",
+        run.stdout,
+        run.stderr
+    );
+    let first_candidate = requests
+        .iter()
+        .position(|request| request.path == "/v1/candidates")
+        .expect("a candidate was submitted");
+    let first_pull = requests
+        .iter()
+        .position(|request| request.path == "/v1/leases:pull")
+        .expect("a lease was pulled");
+    assert!(
+        first_candidate < first_pull,
+        "the WAL candidate must be replayed before new work is pulled"
+    );
+
+    let candidates = by_path(&requests, "/v1/candidates");
+    assert_eq!(candidates.len(), 2, "replay plus the new lease candidate");
+    let replayed: Value =
+        serde_json::from_slice(&candidates[0].body).expect("replayed candidate JSON");
+    assert_eq!(replayed["lease_id"], "lease-from-crash");
+    assert_eq!(replayed["nonce"], 3);
+    assert_eq!(replayed["score"], 777);
+    assert!(
+        wal.pending().expect("read WAL").is_empty(),
+        "the delivered candidate is cleared from the WAL"
+    );
+
+    let metrics: Value = run
+        .stdout
+        .lines()
+        .find(|line| line.contains("\"submitted\""))
+        .map(|line| serde_json::from_str(line).expect("metrics are JSON"))
+        .expect("no metrics line in stdout");
+    assert_eq!(metrics["candidates"].as_u64(), Some(1));
+    assert_eq!(metrics["submitted"].as_u64(), Some(1));
+}
+
+fn crashed_candidate() -> CandidateRequest {
+    CandidateRequest {
+        lease_id: "lease-from-crash".to_string(),
+        worker_id: WORKER_ID.to_string(),
+        nonce: 3,
+        score: 777,
+        payload_hash: "42".repeat(32),
+        nonce_hex: None,
+        child_ann_hash: None,
+    }
+}
+
+fn seed_pending(state_dir: &Path) -> PendingCandidates {
+    let wal = PendingCandidates::open(state_dir).expect("open WAL");
+    wal.record(&crashed_candidate()).expect("seed WAL");
+    wal
+}
+
+#[test]
+fn duplicate_replay_clears_the_pending_candidate() {
+    let gateway = MockGateway::start_with_candidate_replies(
+        demo_lease(),
+        vec![(
+            "200 OK",
+            json!({
+                "candidate_id": "c_duplicate",
+                "status": "rejected",
+                "reason": "duplicate_candidate",
+            }),
+        )],
+    );
+    let state_dir = tempfile::tempdir().expect("state dir");
+    let wal = seed_pending(state_dir.path());
+
+    let run = run_miner_with(
+        &gateway.url(),
+        state_dir.path(),
+        FAIL_CLOSED_TIMEOUT,
+        true,
+        false,
+        1,
+    );
+    let requests = gateway.stop();
+
+    assert!(
+        run.status.success(),
+        "a duplicate verdict is terminal success\nstdout:\n{}\nstderr:\n{}",
+        run.stdout,
+        run.stderr
+    );
+    assert!(
+        wal.pending().expect("read WAL").is_empty(),
+        "the duplicate candidate is cleared from the WAL"
+    );
+    let retry: Value = run
+        .stdout
+        .lines()
+        .find(|line| line.contains("\"pending_retry\""))
+        .map(|line| serde_json::from_str(line).expect("retry summary is JSON"))
+        .expect("no pending_retry event");
+    assert_eq!(retry["duplicate"].as_u64(), Some(1));
+    assert_eq!(retry["retained"].as_u64(), Some(0));
+    assert_eq!(count_path(&requests, "/v1/candidates"), 2);
+}
+
+#[test]
+fn pending_replay_reregisters_after_a_401() {
+    let gateway = MockGateway::start_with_candidate_replies(
+        demo_lease(),
+        vec![
+            ("401 Unauthorized", json!({"error": "unauthorized"})),
+            (
+                "200 OK",
+                json!({"candidate_id": "c_retry", "status": "accepted"}),
+            ),
+        ],
+    );
+    let state_dir = tempfile::tempdir().expect("state dir");
+    let wal = seed_pending(state_dir.path());
+
+    let run = run_miner_with(
+        &gateway.url(),
+        state_dir.path(),
+        FAIL_CLOSED_TIMEOUT,
+        true,
+        false,
+        1,
+    );
+    let requests = gateway.stop();
+
+    assert!(
+        run.status.success(),
+        "the replayed candidate succeeds after re-registration\nstdout:\n{}\nstderr:\n{}",
+        run.stdout,
+        run.stderr
+    );
+    assert_eq!(
+        count_path(&requests, "/v1/workers/register"),
+        2,
+        "the initial registration plus one after the 401"
+    );
+    assert_eq!(
+        count_path(&requests, "/v1/candidates"),
+        3,
+        "WAL replay (401), replayed retry, then the new lease candidate"
+    );
+    assert!(
+        wal.pending().expect("read WAL").is_empty(),
+        "the accepted replay is cleared from the WAL"
+    );
+    let retry: Value = run
+        .stdout
+        .lines()
+        .find(|line| line.contains("\"pending_retry\""))
+        .map(|line| serde_json::from_str(line).expect("retry summary is JSON"))
+        .expect("no pending_retry event");
+    assert_eq!(retry["accepted"].as_u64(), Some(1));
+    assert_eq!(retry["retained"].as_u64(), Some(0));
+}
+
+#[test]
+fn falls_back_to_http_when_the_websocket_is_unreachable() {
+    let gateway = MockGateway::start(demo_lease());
+    let state_dir = tempfile::tempdir().expect("state dir");
+    let run = run_miner_with(
+        &gateway.url(),
+        state_dir.path(),
+        FAIL_CLOSED_TIMEOUT,
+        true,
+        true,
+        1,
+    );
+    let requests = gateway.stop();
+
+    assert!(
+        run.status.success(),
+        "HTTP fallback must complete the cycle\nstdout:\n{}\nstderr:\n{}",
+        run.stdout,
+        run.stderr
+    );
+    assert!(
+        run.stderr.contains("falling back to HTTP"),
+        "expected one fallback warning\nstderr:\n{}",
+        run.stderr
+    );
+    assert!(
+        run.stderr.matches("falling back to HTTP").count() == 1,
+        "the fallback warning must be logged exactly once\nstderr:\n{}",
+        run.stderr
+    );
+    let attempted_ws = requests.iter().any(|request| request.path == "/ws/miner");
+    assert!(attempted_ws, "the miner must try the WS path first");
+    assert_eq!(
+        count_path(&requests, "/v1/leases:pull"),
+        1,
+        "the lease is pulled over HTTP after the WS failure"
+    );
+    assert_eq!(
+        count_path(&requests, "/v1/candidates"),
+        1,
+        "the candidate is submitted over HTTP"
+    );
+    let metrics: Value = run
+        .stdout
+        .lines()
+        .find(|line| line.contains("\"submitted\""))
+        .map(|line| serde_json::from_str(line).expect("metrics are JSON"))
+        .expect("no metrics line in stdout");
+    assert_eq!(metrics["accepted"].as_u64(), Some(1));
+}
+
 #[test]
 fn real_binary_mines_task_lease_end_to_end() {
     let nonce = lease_nonce();
@@ -328,6 +636,84 @@ fn real_binary_mines_task_lease_end_to_end() {
     assert_eq!(metrics["leases"].as_u64(), Some(1));
     assert_eq!(metrics["submitted"].as_u64(), Some(1));
     assert_eq!(metrics["accepted"].as_u64(), Some(1));
+}
+
+/// A completed scan that finds no admissible nonce is a successful cycle.
+#[test]
+fn no_admissible_scan_exits_zero() {
+    let nonce = lease_nonce();
+    let gateway = MockGateway::start(no_admissible_lease(&nonce));
+    let state_dir = tempfile::tempdir().expect("state dir");
+    let run = run_miner(&gateway.url(), state_dir.path(), WALK_TIMEOUT);
+    let requests = gateway.stop();
+
+    assert!(
+        !run.timed_out,
+        "miner exceeded {WALK_TIMEOUT:?}\nstderr:\n{}",
+        run.stderr
+    );
+    assert!(
+        run.status.success(),
+        "no admissible candidate must still exit 0\nstdout:\n{}\nstderr:\n{}",
+        run.stdout,
+        run.stderr
+    );
+    assert!(
+        run.stdout.contains("\"status\":\"no_admissible\""),
+        "expected a no_admissible status line:\n{}",
+        run.stdout
+    );
+    assert_eq!(
+        count_path(&requests, "/v1/candidates"),
+        0,
+        "no candidate is submitted below the floor"
+    );
+    let metrics: Value = run
+        .stdout
+        .lines()
+        .find(|line| line.contains("\"submitted\""))
+        .map(|line| serde_json::from_str(line).expect("metrics are JSON"))
+        .expect("no metrics line in stdout");
+    assert_eq!(metrics["candidates"].as_u64(), Some(0));
+    assert_eq!(metrics["submitted"].as_u64(), Some(0));
+}
+
+/// Two real engines must produce the exact same deterministic candidate as
+/// one worker. Ignored by default: each engine reserves a 512 MiB pool.
+#[test]
+#[ignore = "allocates two 512 MiB bpp9000 engines; run with --ignored on a 2 GiB+ host"]
+fn two_workers_produce_the_same_candidate() {
+    let nonce = lease_nonce();
+    let gateway = MockGateway::start(task_lease(&nonce));
+    let state_dir = tempfile::tempdir().expect("state dir");
+    let run = run_miner_with(
+        &gateway.url(),
+        state_dir.path(),
+        WALK_TIMEOUT,
+        false,
+        false,
+        2,
+    );
+    let requests = gateway.stop();
+
+    assert!(
+        !run.timed_out,
+        "miner exceeded {WALK_TIMEOUT:?}\nstderr:\n{}",
+        run.stderr
+    );
+    assert!(
+        run.status.success(),
+        "miner exited {:?}\nstdout:\n{}\nstderr:\n{}",
+        run.status,
+        run.stdout,
+        run.stderr
+    );
+    let candidates = by_path(&requests, "/v1/candidates");
+    assert_eq!(candidates.len(), 1, "exactly one best candidate submitted");
+    let candidate: Value = serde_json::from_slice(&candidates[0].body).expect("candidate is JSON");
+    assert_eq!(candidate["score"].as_u64(), Some(6534));
+    assert_eq!(candidate["child_ann_hash"].as_str(), Some("12b72029"));
+    assert_eq!(candidate["nonce_hex"].as_str(), Some(nonce.as_str()));
 }
 
 #[test]

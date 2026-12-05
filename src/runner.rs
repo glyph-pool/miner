@@ -4,9 +4,12 @@ use crate::api::{
 use crate::config::{self, StoredConfig};
 use crate::score::{demo_payload_hash, demo_score};
 use crate::scoring::{self, Engine, EngineConfig, EngineKind, Scored, parse_hex32};
+use crate::wal::PendingCandidates;
 use anyhow::{Context, Result, bail};
 use serde::Serialize;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::watch;
 use tracing::{debug, info, warn};
@@ -16,6 +19,18 @@ use tracing::{debug, info, warn};
 const MAX_NONCES_PER_LEASE: u64 = 1024;
 const INITIAL_POLL_BACKOFF: Duration = Duration::from_secs(2);
 const MAX_POLL_BACKOFF: Duration = Duration::from_secs(30);
+
+/// Report one structured progress event per this many completed nonces.
+const PROGRESS_INTERVAL: u64 = 64;
+
+/// The native engine keeps a 512 MiB `random2` pool. Budget ~0.6 GiB of RSS
+/// per worker: the pool plus one working network and AVX scratch.
+const ENGINE_POOL_MIB: u64 = 512;
+const ENGINE_RSS_MIB: u64 = 640;
+/// Keep this much headroom free so building the next engine cannot OOM the rig.
+const MIN_FREE_MIB: u64 = 512;
+
+const MIB: u64 = 1024 * 1024;
 
 pub struct Options {
     pub gateway: Option<String>,
@@ -32,10 +47,19 @@ struct CycleMetrics {
     epoch: u64,
     tick: u64,
     leases: usize,
+    /// Admissible candidates produced by this cycle before submission.
+    candidates: u64,
     submitted: u64,
     accepted: u64,
     rejected: u64,
     latency_ms: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct EngineKey {
+    seed: [u8; 32],
+    config: EngineConfig,
+    targets: Vec<u8>,
 }
 
 struct Miner {
@@ -47,12 +71,21 @@ struct Miner {
     token: String,
     demo: bool,
     not_configured: bool,
-    engine: Option<([u8; 32], EngineConfig, Vec<u8>, Engine)>,
+    engines: Vec<Engine>,
+    engine_key: Option<EngineKey>,
+    wal: PendingCandidates,
+    /// A startup replay left at least one candidate undelivered.
+    startup_retry_failed: bool,
 }
 
 pub async fn run(options: Options) -> Result<()> {
-    let config_path = config::default_config_path()?;
+    let threads = options.threads.max(1);
+    check_worker_memory(threads)?;
+
+    let state_dir = config::state_dir()?;
+    let config_path = state_dir.join("miner.json");
     let stored = config::load(&config_path)?;
+    let wal = PendingCandidates::open(&state_dir)?;
 
     let gateway = options
         .gateway
@@ -78,12 +111,15 @@ pub async fn run(options: Options) -> Result<()> {
         api,
         config_path,
         name: options.name,
-        threads: options.threads,
+        threads,
         worker_id,
         token,
         demo: options.demo,
         not_configured: false,
-        engine: None,
+        engines: Vec::new(),
+        engine_key: None,
+        wal,
+        startup_retry_failed: false,
     };
 
     if miner.token.is_empty() {
@@ -91,6 +127,11 @@ pub async fn run(options: Options) -> Result<()> {
     } else {
         info!(gateway = %miner.api.gateway(), worker_id = %miner.worker_id, "reusing stored token");
     }
+
+    // Replay durable candidates from a previous process before asking for new
+    // work. A failure leaves the WAL intact for the next attempt.
+    miner.startup_retry_failed = !miner.retry_pending().await;
+
     info!(
         gateway = %miner.api.gateway(),
         worker_id = %miner.worker_id,
@@ -130,10 +171,79 @@ impl Miner {
         Ok(())
     }
 
+    /// Submit every candidate left in the WAL by an earlier process exactly
+    /// once. Returns `true` when nothing is left pending.
+    async fn retry_pending(&mut self) -> bool {
+        let pending = match self.wal.pending() {
+            Ok(pending) => pending,
+            Err(error) => {
+                warn!(error = %error, "failed to read pending candidates");
+                return false;
+            }
+        };
+        if pending.is_empty() {
+            return true;
+        }
+
+        let total = pending.len();
+        let mut accepted = 0usize;
+        let mut duplicates = 0usize;
+        let mut rejected = 0usize;
+        let mut retained = 0usize;
+
+        for (path, entry) in pending {
+            let mut reauth_used = false;
+            match self.submit(entry.candidate, &mut reauth_used).await {
+                Ok(SubmitOutcome::Accepted) => {
+                    accepted += 1;
+                    let _ = self.wal.clear_path(&path);
+                }
+                Ok(SubmitOutcome::Duplicate) => {
+                    duplicates += 1;
+                    let _ = self.wal.clear_path(&path);
+                }
+                Ok(SubmitOutcome::Rejected(reason)) => {
+                    rejected += 1;
+                    debug!(path = %path.display(), reason = %reason, "pending candidate terminally rejected");
+                    let _ = self.wal.clear_path(&path);
+                }
+                Ok(SubmitOutcome::Unauthorized) => {
+                    retained += 1;
+                    warn!(
+                        path = %path.display(),
+                        "pending candidate retained: gateway rejected credentials"
+                    );
+                }
+                Err(error) => {
+                    retained += 1;
+                    warn!(
+                        path = %path.display(),
+                        error = %error,
+                        "pending candidate retained after a transient failure"
+                    );
+                }
+            }
+        }
+
+        println!(
+            "{}",
+            serde_json::json!({
+                "event": "pending_retry",
+                "pending": total,
+                "accepted": accepted,
+                "duplicate": duplicates,
+                "rejected": rejected,
+                "retained": retained,
+            })
+        );
+        retained == 0
+    }
+
     async fn run_loop(&mut self, once: bool, mut shutdown: watch::Receiver<bool>) -> Result<()> {
         let mut backoff = INITIAL_POLL_BACKOFF;
         let mut epoch = 0u64;
         let mut tick = 0u64;
+        let mut work_failure: Option<String> = None;
 
         loop {
             if *shutdown.borrow() {
@@ -145,6 +255,7 @@ impl Miner {
                 epoch,
                 tick,
                 leases: 0,
+                candidates: 0,
                 submitted: 0,
                 accepted: 0,
                 rejected: 0,
@@ -170,14 +281,18 @@ impl Miner {
                             .await
                         {
                             warn!(lease_id = %lease.lease_id, error = %err, "lease processing failed");
+                            work_failure
+                                .get_or_insert_with(|| format!("lease {}: {err}", lease.lease_id));
                         }
                     }
                 }
                 Ok(PullResult::Unauthorized) => {
                     warn!("gateway rejected credentials");
+                    work_failure.get_or_insert_with(|| "gateway rejected credentials".to_string());
                 }
                 Err(err) => {
                     warn!(error = %err, "lease pull failed");
+                    work_failure.get_or_insert_with(|| format!("lease pull failed: {err}"));
                 }
             }
 
@@ -202,8 +317,13 @@ impl Miner {
         }
 
         info!("worker stopped");
-        if once && self.not_configured {
-            bail!("not_configured: live lease has no task data; refusing to fabricate a score");
+        if let Some(message) = once_failure_message(
+            once,
+            self.not_configured,
+            work_failure.as_deref(),
+            self.startup_retry_failed,
+        ) {
+            bail!("{message}");
         }
         Ok(())
     }
@@ -240,8 +360,7 @@ impl Miner {
                         .await
                 }
                 None => {
-                    self.not_configured = true;
-                    report_not_configured(
+                    self.report_not_configured(
                         &lease.lease_id,
                         "lease carries no task data (mining_seed, public_key, nonce, targets)",
                     );
@@ -279,9 +398,14 @@ impl Miner {
                 nonce_hex: None,
                 child_ann_hash: None,
             };
+            metrics.candidates += 1;
             metrics.submitted += 1;
             match self.submit(candidate, reauth_used).await? {
                 SubmitOutcome::Accepted => metrics.accepted += 1,
+                SubmitOutcome::Duplicate => {
+                    metrics.accepted += 1;
+                    debug!(lease_id = %lease.lease_id, nonce, "gateway already holds this candidate");
+                }
                 SubmitOutcome::Rejected(reason) => {
                     metrics.rejected += 1;
                     debug!(lease_id = %lease.lease_id, nonce, reason = %reason, "candidate rejected");
@@ -306,21 +430,21 @@ impl Miner {
         let seed = match parse_hex32(&task.mining_seed) {
             Ok(seed) => seed,
             Err(err) => {
-                report_not_configured(&lease.lease_id, &format!("invalid mining_seed: {err}"));
+                self.report_not_configured(&lease.lease_id, &format!("invalid mining_seed: {err}"));
                 return Ok(());
             }
         };
         let pubkey = match parse_hex32(&task.public_key) {
             Ok(pubkey) => pubkey,
             Err(err) => {
-                report_not_configured(&lease.lease_id, &format!("invalid public_key: {err}"));
+                self.report_not_configured(&lease.lease_id, &format!("invalid public_key: {err}"));
                 return Ok(());
             }
         };
         let nonce = match parse_hex32(&task.nonce) {
             Ok(nonce) => nonce,
             Err(err) => {
-                report_not_configured(&lease.lease_id, &format!("invalid nonce: {err}"));
+                self.report_not_configured(&lease.lease_id, &format!("invalid nonce: {err}"));
                 return Ok(());
             }
         };
@@ -336,7 +460,7 @@ impl Miner {
             task.shift_limit,
         )
         else {
-            report_not_configured(
+            self.report_not_configured(
                 &lease.lease_id,
                 "lease does not declare advance_threshold, population_threshold, solution_threshold and shift_limit",
             );
@@ -351,7 +475,7 @@ impl Miner {
         let targets = match decode_targets(task.targets.trim()) {
             Ok(targets) => targets,
             Err(err) => {
-                report_not_configured(&lease.lease_id, &format!("invalid targets: {err}"));
+                self.report_not_configured(&lease.lease_id, &format!("invalid targets: {err}"));
                 return Ok(());
             }
         };
@@ -359,7 +483,7 @@ impl Miner {
         // 8928-byte standalone sequence. A full task file is also accepted.
         let required = scoring::WINDOW_WIDTH + shift_limit as usize;
         if targets.len() < required {
-            report_not_configured(
+            self.report_not_configured(
                 &lease.lease_id,
                 &format!(
                     "targets length {} is shorter than WINDOW_WIDTH+shift_limit ({required})",
@@ -375,33 +499,37 @@ impl Miner {
             match parse_hex32(&task.anchor) {
                 Ok(anchor) => Some(anchor),
                 Err(err) => {
-                    report_not_configured(&lease.lease_id, &format!("invalid anchor: {err}"));
+                    self.report_not_configured(&lease.lease_id, &format!("invalid anchor: {err}"));
                     return Ok(());
                 }
             }
         };
         if !scoring::is_canonical_nonce(&nonce, anchor.is_some()) {
-            report_not_configured(&lease.lease_id, "nonce is not canonical");
+            self.report_not_configured(&lease.lease_id, "nonce is not canonical");
             return Ok(());
         }
 
-        let engine = match &mut self.engine {
-            Some((current_seed, current_config, current_targets, engine))
-                if *current_seed == seed
-                    && *current_config == engine_config
-                    && current_targets.as_slice() == targets =>
-            {
-                engine
-            }
-            slot => {
-                info!("building bpp9000 pool for lease task");
-                let engine = Engine::from_targets(seed, targets, EngineKind::Auto, engine_config)
-                    .context("failed to initialise the bpp9000 scorer")?;
-                *slot = Some((seed, engine_config, targets.to_vec(), engine));
-                let stored = slot.as_mut().expect("engine was just stored");
-                &mut stored.3
-            }
+        let key = EngineKey {
+            seed,
+            config: engine_config,
+            targets: targets.to_vec(),
         };
+        if self.engine_key.as_ref() != Some(&key) || self.engines.len() != self.threads {
+            info!(
+                workers = self.threads,
+                pool_mib = ENGINE_POOL_MIB,
+                "building bpp9000 engine pool for lease task"
+            );
+            self.engine_key = None;
+            self.engines.clear();
+            for index in 0..self.threads {
+                let engine =
+                    Engine::from_targets(seed, targets, EngineKind::Auto, engine_config)
+                        .with_context(|| format!("failed to initialise bpp9000 worker {index}"))?;
+                self.engines.push(engine);
+            }
+            self.engine_key = Some(key);
+        }
 
         // The lease authorises offsets [0, nonce_count). The base nonce's
         // final eight bytes are zero; each candidate sets them to its offset.
@@ -412,49 +540,46 @@ impl Miner {
                     let bytes = match hex::decode(encoded.trim()) {
                         Ok(bytes) if bytes.len() == scoring::ANN_BYTES => bytes,
                         _ => {
-                            report_not_configured(
+                            self.report_not_configured(
                                 &lease.lease_id,
                                 "parent_ann must be 34816 bytes of hex",
                             );
                             return Ok(());
                         }
                     };
-                    Some((bytes, task.parent_shift.unwrap_or(0)))
+                    Some((Arc::new(bytes), task.parent_shift.unwrap_or(0)))
                 }
-                None => Some((engine.root_ann(&pubkey), 0)),
+                None => {
+                    let engine = self
+                        .engines
+                        .first_mut()
+                        .expect("the engine pool is non-empty");
+                    Some((Arc::new(engine.root_ann(&pubkey)), 0))
+                }
             },
             None => None,
         };
 
-        let mut best: Option<(Scored, u64, [u8; 32])> = None;
-        for offset in 0..count {
-            let mut nonce = nonce;
-            nonce[24..].copy_from_slice(&offset.to_be_bytes());
-            if !scoring::is_canonical_nonce(&nonce, anchor.is_some()) {
-                continue;
-            }
-            let scored = match (&anchor, &parent) {
-                (Some(anchor), Some((parent, parent_shift))) => engine
-                    .score_from_parent(parent, *parent_shift, &pubkey, &nonce, anchor, shift_limit)
-                    .context("bpp9000 ant walk failed")?,
-                (None, _) => engine
-                    .score(&pubkey, &nonce)
-                    .context("bpp9000 standalone walk failed")?,
-                _ => unreachable!("a parent is prepared for every anchored lease"),
-            };
-            if !scored.valid {
-                continue;
-            }
-            let better = best.as_ref().is_none_or(|(current, _, _)| {
-                scored.shift > current.shift
-                    || (scored.shift == current.shift && scored.error < current.error)
-            });
-            if better {
-                best = Some((scored, offset, nonce));
-            }
+        let engines = std::mem::take(&mut self.engines);
+        let scan = run_scan(
+            &ScanRequest {
+                lease_id: &lease.lease_id,
+                pubkey,
+                base_nonce: nonce,
+                anchor,
+                parent,
+                count,
+                shift_limit,
+                workers: engines.len(),
+            },
+            engines,
+        );
+        self.engines = scan.engines;
+        if let Some(error) = scan.error {
+            bail!("{error}");
         }
 
-        let Some((scored, offset, nonce)) = best else {
+        let Some((scored, offset, nonce)) = scan.best else {
             report_status(
                 &lease.lease_id,
                 "no_admissible",
@@ -492,9 +617,14 @@ impl Miner {
             nonce_hex: Some(hex::encode(nonce)),
             child_ann_hash: Some(child_ann_hash),
         };
+        metrics.candidates += 1;
         metrics.submitted += 1;
         match self.submit(candidate, reauth_used).await? {
             SubmitOutcome::Accepted => metrics.accepted += 1,
+            SubmitOutcome::Duplicate => {
+                metrics.accepted += 1;
+                debug!(lease_id = %lease.lease_id, "gateway already holds this candidate");
+            }
             SubmitOutcome::Rejected(reason) => {
                 metrics.rejected += 1;
                 debug!(lease_id = %lease.lease_id, reason = %reason, "candidate rejected");
@@ -506,12 +636,43 @@ impl Miner {
         Ok(())
     }
 
+    /// Persist the candidate before the POST and clear it only once the
+    /// gateway reaches a terminal verdict.
     async fn submit(
         &mut self,
         candidate: CandidateRequest,
         reauth_used: &mut bool,
     ) -> Result<SubmitOutcome> {
-        let result = self.api.submit_candidate(&self.token, &candidate).await?;
+        self.wal
+            .record(&candidate)
+            .context("failed to record the pending candidate before submission")?;
+        let outcome = self.post_candidate(&candidate, reauth_used).await;
+        match &outcome {
+            Ok(SubmitOutcome::Accepted)
+            | Ok(SubmitOutcome::Duplicate)
+            | Ok(SubmitOutcome::Rejected(_)) => {
+                if let Err(error) = self.wal.clear(&candidate) {
+                    warn!(
+                        lease_id = %candidate.lease_id,
+                        nonce = candidate.nonce,
+                        error = %error,
+                        "failed to clear delivered candidate from the WAL"
+                    );
+                }
+            }
+            Ok(SubmitOutcome::Unauthorized) | Err(_) => {
+                // Keep the durable record for the next startup replay.
+            }
+        }
+        outcome
+    }
+
+    async fn post_candidate(
+        &mut self,
+        candidate: &CandidateRequest,
+        reauth_used: &mut bool,
+    ) -> Result<SubmitOutcome> {
+        let result = self.api.submit_candidate(&self.token, candidate).await?;
         if result == SubmitOutcome::Unauthorized {
             if *reauth_used {
                 return Ok(SubmitOutcome::Unauthorized);
@@ -519,10 +680,234 @@ impl Miner {
             *reauth_used = true;
             warn!("gateway rejected credentials; re-registering once");
             self.register().await?;
-            return self.api.submit_candidate(&self.token, &candidate).await;
+            return self.api.submit_candidate(&self.token, candidate).await;
         }
         Ok(result)
     }
+
+    fn report_not_configured(&mut self, lease_id: &str, reason: &str) {
+        self.not_configured = true;
+        report_status(lease_id, "not_configured", reason);
+    }
+}
+
+/// A nonce scan over one lease, shared by the worker threads.
+struct ScanRequest<'a> {
+    lease_id: &'a str,
+    pubkey: [u8; 32],
+    base_nonce: [u8; 32],
+    anchor: Option<[u8; 32]>,
+    parent: Option<(Arc<Vec<u8>>, u32)>,
+    count: u64,
+    shift_limit: u32,
+    workers: usize,
+}
+
+struct ScanWorkerResult {
+    engine: Engine,
+    best: Option<(Scored, u64, [u8; 32])>,
+    error: Option<String>,
+}
+
+struct ScanResult {
+    engines: Vec<Engine>,
+    best: Option<(Scored, u64, [u8; 32])>,
+    error: Option<String>,
+}
+
+fn better_candidate(
+    candidate: &(Scored, u64, [u8; 32]),
+    current: Option<&(Scored, u64, [u8; 32])>,
+) -> bool {
+    match current {
+        None => true,
+        Some((scored, offset, _)) => {
+            let (candidate_scored, candidate_offset, _) = candidate;
+            candidate_scored.shift > scored.shift
+                || (candidate_scored.shift == scored.shift
+                    && (candidate_scored.error < scored.error
+                        || (candidate_scored.error == scored.error && *candidate_offset < *offset)))
+        }
+    }
+}
+
+/// Walk `[0, count)` with one engine per worker. Work is claimed from a shared
+/// counter, and each worker returns its engine so the pool can be reused.
+fn run_scan(request: &ScanRequest<'_>, engines: Vec<Engine>) -> ScanResult {
+    if engines.is_empty() {
+        return ScanResult {
+            engines,
+            best: None,
+            error: Some("no bpp9000 engine was configured".to_string()),
+        };
+    }
+
+    let next = AtomicU64::new(0);
+    let completed = AtomicU64::new(0);
+    let telemetry: Mutex<Option<(u32, u32, u64)>> = Mutex::new(None);
+    let started = Instant::now();
+
+    let results: Vec<ScanWorkerResult> =
+        std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(engines.len());
+            for engine in engines {
+                let next = &next;
+                let completed = &completed;
+                let telemetry = &telemetry;
+                handles.push(scope.spawn(move || {
+                    scan_worker(engine, request, next, completed, telemetry, started)
+                }));
+            }
+            handles
+                .into_iter()
+                .map(|handle| handle.join().expect("nonce scan worker panicked"))
+                .collect()
+        });
+
+    let mut best: Option<(Scored, u64, [u8; 32])> = None;
+    let mut error = None;
+    let mut engines = Vec::with_capacity(results.len());
+    for result in results {
+        if error.is_none() {
+            error = result.error;
+        }
+        if let Some(candidate) = result.best {
+            if better_candidate(&candidate, best.as_ref()) {
+                best = Some(candidate);
+            }
+        }
+        engines.push(result.engine);
+    }
+    ScanResult {
+        engines,
+        best,
+        error,
+    }
+}
+
+fn scan_worker(
+    mut engine: Engine,
+    request: &ScanRequest<'_>,
+    next: &AtomicU64,
+    completed: &AtomicU64,
+    telemetry: &Mutex<Option<(u32, u32, u64)>>,
+    started: Instant,
+) -> ScanWorkerResult {
+    let mut best: Option<(Scored, u64, [u8; 32])> = None;
+    let mut error = None;
+
+    loop {
+        let offset = next.fetch_add(1, Ordering::Relaxed);
+        if offset >= request.count {
+            break;
+        }
+
+        let mut nonce = request.base_nonce;
+        nonce[24..].copy_from_slice(&offset.to_be_bytes());
+        if scoring::is_canonical_nonce(&nonce, request.anchor.is_some()) {
+            let scored = match (&request.anchor, &request.parent) {
+                (Some(anchor), Some((parent, parent_shift))) => engine.score_from_parent(
+                    parent.as_slice(),
+                    *parent_shift,
+                    &request.pubkey,
+                    &nonce,
+                    anchor,
+                    request.shift_limit,
+                ),
+                (None, _) => engine.score(&request.pubkey, &nonce),
+                _ => unreachable!("a parent is prepared for every anchored lease"),
+            };
+            match scored {
+                Ok(scored) if scored.valid => {
+                    let candidate = (scored, offset, nonce);
+                    if better_candidate(&candidate, best.as_ref()) {
+                        offer_best(telemetry, &candidate);
+                        best = Some(candidate);
+                    }
+                }
+                Ok(_) => {}
+                Err(err) => {
+                    error = Some(format!("bpp9000 walk failed at offset {offset}: {err}"));
+                    break;
+                }
+            }
+        }
+
+        let done = completed.fetch_add(1, Ordering::Relaxed) + 1;
+        if done % PROGRESS_INTERVAL == 0 {
+            report_progress(request, offset, done, telemetry, started);
+        }
+    }
+
+    ScanWorkerResult {
+        engine,
+        best,
+        error,
+    }
+}
+
+fn offer_best(telemetry: &Mutex<Option<(u32, u32, u64)>>, candidate: &(Scored, u64, [u8; 32])) {
+    let (scored, offset, _) = candidate;
+    let mut guard = telemetry
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let better = guard.as_ref().is_none_or(|(shift, error, current)| {
+        scored.shift > *shift
+            || (scored.shift == *shift
+                && (scored.error < *error || (scored.error == *error && *offset < *current)))
+    });
+    if better {
+        *guard = Some((scored.shift, scored.error, *offset));
+    }
+}
+
+fn report_progress(
+    request: &ScanRequest<'_>,
+    offset: u64,
+    walks: u64,
+    telemetry: &Mutex<Option<(u32, u32, u64)>>,
+    started: Instant,
+) {
+    let best = *telemetry
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let event = progress_event(
+        request.lease_id,
+        offset,
+        request.workers,
+        walks,
+        best,
+        started.elapsed(),
+    );
+    println!("{event}");
+}
+
+/// Structured scan progress: one line per `PROGRESS_INTERVAL` nonces.
+fn progress_event(
+    lease_id: &str,
+    offset: u64,
+    workers: usize,
+    walks: u64,
+    best: Option<(u32, u32, u64)>,
+    elapsed: Duration,
+) -> serde_json::Value {
+    let seconds = elapsed.as_secs_f64();
+    let walks_per_sec = if seconds > 0.0 {
+        ((walks as f64 / seconds) * 100.0).round() / 100.0
+    } else {
+        0.0
+    };
+    serde_json::json!({
+        "event": "scan_progress",
+        "lease_id": lease_id,
+        "offset": offset,
+        "workers": workers,
+        "walks": walks,
+        "best_shift": best.map(|(shift, _, _)| shift),
+        "best_error": best.map(|(_, error, _)| error),
+        "elapsed_ms": elapsed.as_millis() as u64,
+        "walks_per_sec": walks_per_sec,
+    })
 }
 
 fn decode_targets(raw: &str) -> Result<Vec<u8>> {
@@ -544,10 +929,6 @@ fn decode_targets(raw: &str) -> Result<Vec<u8>> {
     hex::decode(raw).context("targets are neither a bitstring nor hex")
 }
 
-fn report_not_configured(lease_id: &str, reason: &str) {
-    report_status(lease_id, "not_configured", reason);
-}
-
 fn report_status(lease_id: &str, status: &str, reason: &str) {
     println!(
         "{}",
@@ -557,6 +938,104 @@ fn report_status(lease_id: &str, status: &str, reason: &str) {
             "reason": reason,
         })
     );
+}
+
+/// `--once` may only fail for configuration or work failures. A scan that
+/// produced no admissible candidate is a normal, successful cycle.
+fn once_failure_message(
+    once: bool,
+    not_configured: bool,
+    work_failure: Option<&str>,
+    pending_retained: bool,
+) -> Option<String> {
+    if !once {
+        return None;
+    }
+    if not_configured {
+        return Some(
+            "not_configured: the lease has no usable task data; refusing to fabricate a score"
+                .to_string(),
+        );
+    }
+    if pending_retained {
+        return Some(
+            "a candidate from a previous run is still pending and could not be delivered"
+                .to_string(),
+        );
+    }
+    work_failure.map(|reason| format!("work failure: {reason}"))
+}
+
+/// Reject an impossible worker count before a single pool is allocated.
+fn check_worker_memory(threads: usize) -> Result<()> {
+    check_threads_memory(threads, available_memory_bytes())
+}
+
+fn check_threads_memory(threads: usize, available: Option<u64>) -> Result<()> {
+    if threads <= 1 {
+        return Ok(());
+    }
+    let required = required_memory_bytes(threads);
+    let Some(available) = available else {
+        bail!(
+            "--threads {threads} needs roughly {} MiB but available memory could not be determined; use --threads 1",
+            required / MIB
+        );
+    };
+    if available < required {
+        bail!(
+            "--threads {threads} is not safe on this host: each worker owns a {ENGINE_POOL_MIB} MiB engine pool (~{ENGINE_RSS_MIB} MiB RSS), so {threads} workers need about {} MiB plus {} MiB headroom; only {} MiB is available. Use --threads 1 (or a lower count) and run more processes on larger hosts",
+            threads as u64 * ENGINE_RSS_MIB,
+            MIN_FREE_MIB,
+            available / MIB
+        );
+    }
+    Ok(())
+}
+
+fn required_memory_bytes(threads: usize) -> u64 {
+    threads as u64 * ENGINE_RSS_MIB * MIB + MIN_FREE_MIB * MIB
+}
+
+/// Best-effort memory available to this process: `/proc/meminfo` and, when
+/// present, the cgroup limit. `None` on platforms where neither is readable.
+fn available_memory_bytes() -> Option<u64> {
+    let mut limits = Vec::new();
+
+    if let Ok(meminfo) = std::fs::read_to_string("/proc/meminfo") {
+        for line in meminfo.lines() {
+            if let Some(rest) = line.strip_prefix("MemAvailable:") {
+                if let Some(value) = rest.split_whitespace().next() {
+                    if let Ok(kib) = value.parse::<u64>() {
+                        limits.push(kib * 1024);
+                    }
+                }
+            }
+        }
+    }
+
+    // cgroup v2.
+    if let Some(max) = read_limit("/sys/fs/cgroup/memory.max") {
+        if let Some(current) = read_limit("/sys/fs/cgroup/memory.current") {
+            limits.push(max.saturating_sub(current));
+        }
+    }
+    // cgroup v1.
+    if let Some(max) = read_limit("/sys/fs/cgroup/memory/memory.limit_in_bytes") {
+        if let Some(current) = read_limit("/sys/fs/cgroup/memory/memory.usage_in_bytes") {
+            limits.push(max.saturating_sub(current));
+        }
+    }
+
+    limits.into_iter().min()
+}
+
+fn read_limit(path: &str) -> Option<u64> {
+    std::fs::read_to_string(path)
+        .ok()?
+        .trim()
+        .parse::<u64>()
+        .ok()
 }
 
 /// Sleep unless a shutdown signal arrives first. Returns `true` when shutting down.
@@ -569,8 +1048,12 @@ async fn sleep_or_shutdown(shutdown: &mut watch::Receiver<bool>, duration: Durat
 
 #[cfg(test)]
 mod tests {
-    use super::decode_targets;
+    use super::{
+        ENGINE_RSS_MIB, MIB, MIN_FREE_MIB, check_threads_memory, decode_targets,
+        once_failure_message, progress_event, required_memory_bytes,
+    };
     use crate::scoring;
+    use std::time::Duration;
 
     #[test]
     fn child_ann_hash_is_reference_little_endian() {
@@ -605,5 +1088,76 @@ mod tests {
         let scheduler_hex = hex::encode(&target_bytes);
         let decoded = decode_targets(&scheduler_hex).unwrap();
         assert_eq!(decoded, target_bytes);
+    }
+
+    #[test]
+    fn progress_event_carries_the_scan_telemetry() {
+        let event = progress_event(
+            "lease-1",
+            191,
+            4,
+            256,
+            Some((7, 1234, 191)),
+            Duration::from_secs(8),
+        );
+        assert_eq!(event["event"], "scan_progress");
+        assert_eq!(event["lease_id"], "lease-1");
+        assert_eq!(event["offset"], 191);
+        assert_eq!(event["workers"], 4);
+        assert_eq!(event["walks"], 256);
+        assert_eq!(event["best_shift"], 7);
+        assert_eq!(event["best_error"], 1234);
+        assert_eq!(event["elapsed_ms"], 8000);
+        assert_eq!(event["walks_per_sec"], 32.0);
+
+        let empty = progress_event("lease-1", 63, 1, 64, None, Duration::from_secs(1));
+        assert!(empty["best_shift"].is_null());
+        assert!(empty["best_error"].is_null());
+        assert_eq!(empty["walks_per_sec"], 64.0);
+    }
+
+    #[test]
+    fn once_exits_zero_only_for_normal_outcomes() {
+        // No lease, or a lease with no admissible candidate: success.
+        assert!(once_failure_message(true, false, None, false).is_none());
+        assert!(once_failure_message(false, true, Some("boom"), true).is_none());
+
+        assert!(
+            once_failure_message(true, true, None, false)
+                .unwrap()
+                .starts_with("not_configured")
+        );
+        assert!(
+            once_failure_message(true, false, Some("lease pull failed"), false)
+                .unwrap()
+                .starts_with("work failure")
+        );
+        assert!(
+            once_failure_message(true, false, None, true)
+                .unwrap()
+                .contains("pending")
+        );
+        // not_configured wins over a coincident work failure.
+        assert!(
+            once_failure_message(true, true, Some("boom"), true)
+                .unwrap()
+                .starts_with("not_configured")
+        );
+    }
+
+    #[test]
+    fn worker_memory_is_one_pool_plus_headroom_per_thread() {
+        assert_eq!(
+            required_memory_bytes(2),
+            2 * ENGINE_RSS_MIB * MIB + MIN_FREE_MIB * MIB
+        );
+        // A single worker never needs a preflight read.
+        assert!(check_threads_memory(1, None).is_ok());
+        // Multiple workers require a determinable, sufficient budget.
+        assert!(check_threads_memory(2, None).is_err());
+        let enough = required_memory_bytes(2);
+        assert!(check_threads_memory(2, Some(enough)).is_ok());
+        assert!(check_threads_memory(2, Some(enough - 1)).is_err());
+        assert!(check_threads_memory(3, Some(required_memory_bytes(2))).is_err());
     }
 }

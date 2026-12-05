@@ -1,6 +1,7 @@
 use anyhow::{Context, Result, anyhow, bail};
 use reqwest::{Client, RequestBuilder, Response, StatusCode};
 use serde::{Deserialize, Serialize};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use tokio::sync::Mutex;
 use tracing::warn;
@@ -90,7 +91,7 @@ fn default_nonce_count() -> u64 {
     1
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CandidateRequest {
     pub lease_id: String,
     pub worker_id: String,
@@ -131,6 +132,35 @@ impl CandidateResponse {
             None => true,
         }
     }
+
+    /// The gateway rejects a replayed `(lease_id, nonce)` with
+    /// `duplicate_candidate`; that is a terminal, successful delivery.
+    pub fn is_duplicate(&self) -> bool {
+        if let Some(reason) = &self.reason {
+            return is_duplicate_reason(reason);
+        }
+        match &self.status {
+            Some(StatusField::Word(word)) => is_duplicate_reason(word),
+            _ => false,
+        }
+    }
+
+    fn into_outcome(self) -> SubmitOutcome {
+        if self.is_accepted() {
+            SubmitOutcome::Accepted
+        } else if self.is_duplicate() {
+            SubmitOutcome::Duplicate
+        } else {
+            SubmitOutcome::Rejected(self.reason.unwrap_or_else(|| "rejected".to_string()))
+        }
+    }
+}
+
+fn is_duplicate_reason(reason: &str) -> bool {
+    let reason = reason.to_ascii_lowercase();
+    reason.contains("duplicate")
+        || reason.contains("already_accepted")
+        || reason.contains("already_exists")
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -150,6 +180,8 @@ pub enum PullResult {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SubmitOutcome {
     Accepted,
+    /// The gateway already holds this `(lease_id, nonce)`; replaying is safe.
+    Duplicate,
     Rejected(String),
     Unauthorized,
 }
@@ -158,7 +190,9 @@ pub enum SubmitOutcome {
 pub struct Api {
     client: Client,
     gateway: String,
-    websocket: bool,
+    /// Cleared permanently (for this process) after the first WebSocket
+    /// handshake or request failure, so the worker falls back to HTTP.
+    websocket: AtomicBool,
     ws: Mutex<Option<WsClient>>,
 }
 
@@ -181,13 +215,29 @@ impl Api {
         Ok(Self {
             client,
             gateway,
-            websocket,
+            websocket: AtomicBool::new(websocket),
             ws: Mutex::new(None),
         })
     }
 
     pub fn gateway(&self) -> &str {
         &self.gateway
+    }
+
+    /// Whether this process is still using the WebSocket transport.
+    pub fn websocket_enabled(&self) -> bool {
+        self.websocket.load(Ordering::Relaxed)
+    }
+
+    /// Disable WebSocket for the rest of the process and log exactly once.
+    fn disable_websocket(&self, error: &anyhow::Error) {
+        if self.websocket.swap(false, Ordering::Relaxed) {
+            warn!(
+                gateway = %self.gateway,
+                error = %error,
+                "websocket transport failed; falling back to HTTP for this process"
+            );
+        }
     }
 
     fn url(&self, path: &str) -> String {
@@ -211,15 +261,14 @@ impl Api {
                 return Err(error);
             }
         };
-        let response: CandidateResponse =
-            serde_json::from_value(value).context("invalid verdict frame")?;
-        if response.is_accepted() {
-            Ok(SubmitOutcome::Accepted)
-        } else {
-            Ok(SubmitOutcome::Rejected(
-                response.reason.unwrap_or_else(|| "rejected".to_owned()),
-            ))
-        }
+        let response: CandidateResponse = match serde_json::from_value(value) {
+            Ok(response) => response,
+            Err(error) => {
+                *guard = None;
+                return Err(error).context("invalid verdict frame");
+            }
+        };
+        Ok(response.into_outcome())
     }
 
     /// Send a request, retrying 5xx/429 responses and transport errors with
@@ -284,9 +333,21 @@ impl Api {
         worker_id: &str,
         max_leases: usize,
     ) -> Result<PullResult> {
-        if self.websocket {
-            return self.ws_pull(token, max_leases).await;
+        if self.websocket_enabled() {
+            match self.ws_pull(token, max_leases).await {
+                Ok(result) => return Ok(result),
+                Err(error) => self.disable_websocket(&error),
+            }
         }
+        self.http_pull(token, worker_id, max_leases).await
+    }
+
+    async fn http_pull(
+        &self,
+        token: &str,
+        worker_id: &str,
+        max_leases: usize,
+    ) -> Result<PullResult> {
         let url = self.url("/v1/leases:pull");
         let body = LeasePullRequest {
             worker_id,
@@ -343,9 +404,20 @@ impl Api {
         token: &str,
         candidate: &CandidateRequest,
     ) -> Result<SubmitOutcome> {
-        if self.websocket {
-            return self.ws_submit(token, candidate).await;
+        if self.websocket_enabled() {
+            match self.ws_submit(token, candidate).await {
+                Ok(outcome) => return Ok(outcome),
+                Err(error) => self.disable_websocket(&error),
+            }
         }
+        self.http_submit(token, candidate).await
+    }
+
+    async fn http_submit(
+        &self,
+        token: &str,
+        candidate: &CandidateRequest,
+    ) -> Result<SubmitOutcome> {
         let url = self.url("/v1/candidates");
         let response = self
             .send_with_retry(|| self.client.post(&url).bearer_auth(token).json(candidate))
@@ -353,6 +425,29 @@ impl Api {
         let status = response.status();
         if status == StatusCode::UNAUTHORIZED {
             return Ok(SubmitOutcome::Unauthorized);
+        }
+        if status == StatusCode::CONFLICT {
+            // A proxy or a future gateway may answer a replay with 409.
+            let detail = response.text().await.unwrap_or_default();
+            if detail.trim().is_empty() || is_duplicate_reason(&detail) {
+                return Ok(SubmitOutcome::Duplicate);
+            }
+            return Ok(SubmitOutcome::Rejected(format!(
+                "HTTP {status}: {}",
+                truncate(&detail)
+            )));
+        }
+        // Other client errors are terminal for this payload (bad shape, lease
+        // gone, worker mismatch); 408/429 stay retryable and surface as errors.
+        if status.is_client_error()
+            && status != StatusCode::REQUEST_TIMEOUT
+            && status != StatusCode::TOO_MANY_REQUESTS
+        {
+            let detail = response.text().await.unwrap_or_default();
+            return Ok(SubmitOutcome::Rejected(format!(
+                "HTTP {status}: {}",
+                truncate(&detail)
+            )));
         }
         if !status.is_success() {
             let detail = response.text().await.unwrap_or_default();
@@ -370,13 +465,7 @@ impl Api {
         }
         let parsed: CandidateResponse =
             serde_json::from_str(&body).context("invalid candidate response body")?;
-        if parsed.is_accepted() {
-            Ok(SubmitOutcome::Accepted)
-        } else {
-            Ok(SubmitOutcome::Rejected(
-                parsed.reason.unwrap_or_else(|| "rejected".to_string()),
-            ))
-        }
+        Ok(parsed.into_outcome())
     }
 }
 
@@ -460,6 +549,29 @@ mod tests {
 
         let legacy: CandidateResponse = serde_json::from_str(r#"{"accepted":true}"#).unwrap();
         assert!(legacy.is_accepted());
+    }
+
+    #[test]
+    fn duplicate_candidate_is_a_terminal_success() {
+        let duplicate: CandidateResponse = serde_json::from_str(
+            r#"{"candidate_id":"c_9","status":"rejected","reason":"duplicate_candidate"}"#,
+        )
+        .unwrap();
+        assert!(!duplicate.is_accepted());
+        assert!(duplicate.is_duplicate());
+        assert_eq!(duplicate.into_outcome(), super::SubmitOutcome::Duplicate);
+
+        let accepted: CandidateResponse = serde_json::from_str(r#"{"status":"accepted"}"#).unwrap();
+        assert!(!accepted.is_duplicate());
+        assert_eq!(accepted.into_outcome(), super::SubmitOutcome::Accepted);
+
+        let rejected: CandidateResponse =
+            serde_json::from_str(r#"{"status":"rejected","reason":"bar_not_met"}"#).unwrap();
+        assert!(!rejected.is_duplicate());
+        assert_eq!(
+            rejected.into_outcome(),
+            super::SubmitOutcome::Rejected("bar_not_met".to_string())
+        );
     }
 
     #[test]

@@ -28,9 +28,23 @@ The native library links the host C++ runtime; no external service or GPU
 runtime is needed. TLS is rustls; no OpenSSL needed.
 
 The scorer keeps a 512 MiB `random2` pool per engine, built once per mining
-seed; plan for roughly 0.6 GiB RSS per active worker. The CLI runs one engine
-per process (`bench` reports `pool_mib` and peak RSS). `--threads` is a hint and
-does not multiply the pool; run more processes instead of raising it.
+seed. `--threads N` runs N nonce-walk workers, each with its own engine, so
+plan for roughly 0.6 GiB RSS per worker (pool, working network and AVX scratch).
+The default is one worker. The miner refuses a worker count it cannot fit:
+before allocating anything it requires
+`N * 640 MiB + 512 MiB` of available memory (`MemAvailable`, further clamped by
+the cgroup limit when readable) and exits with a clear error otherwise. On a
+platform where neither source is readable, only `--threads 1` is accepted. On
+this reference host (Ryzen 5 6600HS, 13.6 GiB RAM) the live budget was
+~2.9 GiB, so at most three workers fit alongside a desktop session;
+`--threads 1` is the safe default. `--threads` has no effect on `--demo`, whose
+SHA-256 scorer is cheap and submits sequentially.
+
+`--threads 2` therefore really walks two nonces at a time. Workers claim
+offsets from a shared counter, so a long scan stays balanced; the best
+admissible candidate is chosen deterministically by `(highest shift, lowest
+error, lowest offset)`. The first engine build per lease reports the worker
+count and pool size on stderr.
 
 ## Run
 
@@ -46,7 +60,27 @@ Against a local platform gateway:
 
 `--once` performs a single lease pull cycle and exits. Without it the client
 polls: after `204 No Content` it backs off from 2 s up to 30 s, and on work it
-polls again immediately (100 ms pacing).
+polls again immediately (100 ms pacing). A `--once` run exits `0` for "no lease"
+and for a completed scan that produced no admissible candidate; it exits
+non-zero for unusable task data (`not_configured`), transport or engine work
+failures, and an undeliverable candidate replayed from the WAL.
+
+### Transport
+
+Registration always uses HTTP. Lease pulls and candidate submissions use the
+authenticated WebSocket first by default:
+
+```
+https://pool.glyphq.org/api  ->  wss://pool.glyphq.org/api/ws/miner
+```
+
+If the WSS handshake (bounded at 10 s) or a WebSocket request fails, the miner
+logs exactly one `websocket transport failed; falling back to HTTP for this
+process` warning and serves that process's remaining pulls and submissions over
+HTTP. It does not retry WebSocket until restart. `--websocket=false` selects
+HTTP immediately.
+Falling back after a partially delivered candidate is safe: the WAL is replayed
+and the gateway's `duplicate_candidate` reply is treated as delivered.
 
 Add `--demo` to run the old SHA-256 demo scorer against the protocol:
 
@@ -64,7 +98,7 @@ Without task data in the lease the client prints one line and submits nothing:
 |---|---|---|---|
 | `--gateway URL` | `GLYPH_POOL_GATEWAY` | `https://pool.glyphq.org/api` | Gateway base URL |
 | `--name NAME` | — | `$HOSTNAME` | Worker name sent at registration |
-| `--threads N` | — | `1` | Local worker parallelism hint; the demo currently submits nonces sequentially |
+| `--threads N` | — | `1` | Live nonce-walk workers; one 512 MiB engine each, rejected when memory is insufficient |
 | `--once` | — | off | One lease cycle, then exit |
 | `--demo` | — | off | Use the SHA-256 demo scorer instead of the bpp9000 kernel |
 
@@ -91,6 +125,14 @@ $HOME/.config/glyph-pool/miner.json
 `miner.json` is written `0600` via an atomic rename. Restarts reuse the stored
 token. A `401` triggers exactly one re-registration and retry per cycle; `5xx`
 and `429` responses retry with exponential backoff.
+
+The same state directory holds `pending-candidates/` (`0700`, entries `0600`).
+A candidate is written there, atomically, before its POST and removed only on
+acceptance or a terminal rejection. On startup the miner replays every pending
+entry once, before pulling new work, and treats the gateway's
+`duplicate_candidate` answer as delivered. This makes a crash between scoring
+and submission recoverable without inventing a second candidate id; the
+gateway stays idempotent on `(lease_id, nonce)`.
 
 ## Gateway contract (v1 demo)
 
@@ -230,16 +272,31 @@ selects the scalar oracle; pass `--engine avx2` to exercise the vector kernel.
 
 ## Metrics
 
-One JSON line per cycle is printed to stdout:
+One JSON line per cycle is printed to stdout after the cycle:
 
 ```json
-{"epoch":228,"tick":1000,"leases":1,"submitted":8,"accepted":8,"rejected":0,"latency_ms":37}
+{"epoch":228,"tick":1000,"leases":1,"candidates":1,"submitted":1,"accepted":1,"rejected":0,"latency_ms":1180}
 ```
 
-`submitted` counts candidate attempts, `accepted`/`rejected` count gateway
-answers, and `latency_ms` is the wall time of the whole pull+submit cycle.
-Operational logs (registration, retries, shutdown) go to stderr. No Prometheus
-server is started.
+`candidates` counts admissible candidates the scan produced, `submitted` counts
+candidate POST attempts, `accepted`/`rejected` count terminal gateway answers
+(a `duplicate_candidate` replay counts as accepted), and `latency_ms` is the
+wall time of the whole pull+score+submit cycle.
+
+Long scans also print a progress line every 64 nonces (not per worker), so a
+1024-nonce lease yields at most 16 of them:
+
+```json
+{"event":"scan_progress","lease_id":"l_1","offset":127,"workers":1,"walks":128,"best_shift":3,"best_error":4210,"elapsed_ms":1180,"walks_per_sec":108.47}
+```
+
+`offset` is the nonce just completed, `best_shift`/`best_error` are the best
+walk seen so far (null before the first valid walk), and `walks_per_sec` is the
+aggregate scan rate. A startup WAL replay prints one
+`{"event":"pending_retry",...}` line. Per-lease outcomes (`no_admissible`,
+`not_configured`) remain one-line JSON status objects. Operational logs
+(registration, retries, shutdown) go to stderr; no Prometheus server is
+started.
 
 ## systemd
 
@@ -297,8 +354,12 @@ cargo build --release
 ```
 
 Coverage includes the canonical-nonce predicate, integer score serialization,
-K12 root ANN digest vectors, config round-trip and file permissions,
-request/response deserialization, and an in-process mock gateway that pins the
-HTTP shapes above. `tests/golden.rs` replays one standalone row and one ant
-chain depth against the reference CSVs (skipped when the vectors are absent);
-`selfcheck` replays the full set.
+K12 root ANN digest vectors, config round-trip and file permissions, WAL
+round-trip/clear/corruption handling, progress-event formatting, `--once` exit
+classification, worker-memory preflight, request/response deserialization, and
+an in-process mock gateway that pins the HTTP shapes above. The live-binary
+suite also proves WAL replay happens before a lease pull, duplicate and `401`
+replays are terminal, an unreachable WebSocket falls back to HTTP exactly once,
+and a scan with no admissible nonce still exits `0`. `tests/golden.rs` replays
+one standalone row and one ant chain depth against the reference CSVs (skipped
+when the vectors are absent); `selfcheck` replays the full set.

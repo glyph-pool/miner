@@ -17,6 +17,10 @@ use tracing::debug;
 
 type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
+/// A blocked (not refused) handshake must still fail fast enough to fall back
+/// to HTTP instead of stalling the miner.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+
 pub struct WsClient {
     socket: Socket,
 }
@@ -34,8 +38,9 @@ impl WsClient {
                 .parse()
                 .context("invalid bearer header")?,
         );
-        let (socket, _) = connect_async(request)
+        let (socket, _) = tokio::time::timeout(CONNECT_TIMEOUT, connect_async(request))
             .await
+            .map_err(|_| anyhow::anyhow!("websocket connect timed out"))?
             .context("websocket connect failed")?;
         Ok(Self { socket })
     }
@@ -130,6 +135,22 @@ mod tests {
         assert_eq!(
             websocket_url("http://127.0.0.1:8080/").unwrap().as_str(),
             "ws://127.0.0.1:8080/ws/miner"
+        );
+    }
+
+    #[test]
+    fn public_gateway_uses_the_authenticated_ws_path() {
+        assert_eq!(
+            websocket_url("https://pool.glyphq.org/api")
+                .unwrap()
+                .as_str(),
+            "wss://pool.glyphq.org/api/ws/miner"
+        );
+        assert_eq!(
+            websocket_url("https://pool.glyphq.org/api/")
+                .unwrap()
+                .as_str(),
+            "wss://pool.glyphq.org/api/ws/miner"
         );
     }
 }

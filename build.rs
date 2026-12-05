@@ -13,7 +13,11 @@ fn main() {
 
     let target = std::env::var("TARGET").unwrap_or_default();
     if target.contains("linux") || target.contains("freebsd") {
-        println!("cargo:rustc-link-lib=dylib=stdc++");
+        // Keep release binaries portable across older distros (HiveOS) by
+        // statically linking the C++ runtime; glibc remains the ABI floor.
+        println!("cargo:rustc-link-lib=stdc++");
+        println!("cargo:rustc-link-arg=-static-libstdc++");
+        println!("cargo:rustc-link-arg=-static-libgcc");
     } else if target.contains("apple") {
         println!("cargo:rustc-link-lib=dylib=c++");
     } else if target.contains("windows") {
