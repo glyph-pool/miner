@@ -90,12 +90,14 @@ jobs:
           tar -xzf artifacts/glyph-pool-miner-*-linux-x86_64.tar.gz -C dist/glyphminer
           cp packaging/hiveos/glyphminer/h-* packaging/hiveos/install.sh dist/glyphminer/
           tar -C dist -czf "glyphminer-${RELEASE_TAG}-hiveos.tar.gz" glyphminer
-          sha256sum "glyphminer-${RELEASE_TAG}-hiveos.tar.gz" > SHA256SUMS.hiveos
+          cp "glyphminer-${RELEASE_TAG}-hiveos.tar.gz" "glyphminer-hiveos.tar.gz"
+          sha256sum "glyphminer-${RELEASE_TAG}-hiveos.tar.gz" "glyphminer-hiveos.tar.gz" > SHA256SUMS.hiveos
       - uses: actions/upload-artifact@v4
         with:
           name: hiveos
           path: |
             glyphminer-*-hiveos.tar.gz
+            glyphminer-hiveos.tar.gz
             SHA256SUMS.hiveos
 
   publish:
