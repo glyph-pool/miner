@@ -470,6 +470,18 @@ impl Miner {
         metrics: &mut CycleMetrics,
         reauth_used: &mut bool,
     ) -> Result<()> {
+        if let Some(plan) = task.search_plan.as_ref() {
+            info!(
+                lease_id = %lease.lease_id,
+                phase = %plan.phase,
+                arm_l = plan.arm_l,
+                arm_k = plan.arm_k,
+                attempts = plan.attempts,
+                reroot = plan.reroot,
+                reason = %plan.reason,
+                "pool search plan"
+            );
+        }
         let seed = match parse_hex32(&task.mining_seed) {
             Ok(seed) => seed,
             Err(err) => {

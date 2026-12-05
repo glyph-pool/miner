@@ -64,6 +64,25 @@ pub struct LeaseTask {
     /// Parent shift for the parent ANN; default 0.
     #[serde(default)]
     pub parent_shift: Option<u32>,
+    /// Pool-broadcast search direction. Workers execute this plan; they do not
+    /// choose a root, parent, anchor or L/K arm themselves.
+    #[serde(default)]
+    pub search_plan: Option<SearchPlan>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct SearchPlan {
+    pub phase: String,
+    #[serde(default)]
+    pub arm_l: u32,
+    #[serde(default)]
+    pub arm_k: u32,
+    #[serde(default)]
+    pub attempts: u32,
+    #[serde(default)]
+    pub reroot: bool,
+    #[serde(default)]
+    pub reason: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
