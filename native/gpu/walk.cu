@@ -17,7 +17,7 @@
 
 namespace {
 
-constexpr unsigned kThreads = GPU_NEURON_COUNT;
+constexpr unsigned kThreads = 512;
 
 // Working network. The 27-entry LUT of neuron n is packed as 2-bit fields in
 // lut[n] (slot s occupies bits 2s..2s+1); every value is 0..2 like the reference.
@@ -125,17 +125,25 @@ __device__ void mutate(unsigned int mode, unsigned long long seed_value) {
 __device__ unsigned int score_frame(const unsigned char* targets, unsigned int control,
                                     unsigned int output, unsigned int max_failures) {
     const unsigned tid = threadIdx.x;
-    // One thread per neuron: the whole block is a single barrier group, and a
-    // neuron's LUT/wiring stay in registers for every tick of the frame.
-    const unsigned n = tid;
-    s_neuron_a[n] = s_cur.initial[n];
+    // A frame never mutates the network, so each thread caches its two neurons'
+    // wiring, LUT and start trit in registers. The inner 8760-tick loop then
+    // touches shared memory only for the neighbour trits and the double buffer.
+    const unsigned n0 = tid;
+    const unsigned n1 = tid + kThreads;
+    s_neuron_a[n0] = s_cur.initial[n0];
+    s_neuron_a[n1] = s_cur.initial[n1];
     __syncthreads();
 
-    const unsigned base = 3u * n;
-    const unsigned short w0 = s_cur.wiring[base];
-    const unsigned short w1 = s_cur.wiring[base + 1];
-    const unsigned short w2 = s_cur.wiring[base + 2];
-    const unsigned long long lut = s_cur.lut[n];
+    const unsigned b0 = 3u * n0;
+    const unsigned b1 = 3u * n1;
+    const unsigned short w00 = s_cur.wiring[b0];
+    const unsigned short w01 = s_cur.wiring[b0 + 1];
+    const unsigned short w02 = s_cur.wiring[b0 + 2];
+    const unsigned short w10 = s_cur.wiring[b1];
+    const unsigned short w11 = s_cur.wiring[b1 + 1];
+    const unsigned short w12 = s_cur.wiring[b1 + 2];
+    const unsigned long long l0 = s_cur.lut[n0];
+    const unsigned long long l1 = s_cur.lut[n1];
 
     unsigned char* prev = s_neuron_a;
     unsigned char* next = s_neuron_b;
@@ -152,8 +160,10 @@ __device__ unsigned int score_frame(const unsigned char* targets, unsigned int c
             }
             return GPU_INVALID_ERROR;
         }
-        const unsigned slot = prev[w0] + 3u * prev[w1] + 9u * prev[w2];
-        next[n] = static_cast<unsigned char>((lut >> (2u * slot)) & 3u);
+        const unsigned slot0 = prev[w00] + 3u * prev[w01] + 9u * prev[w02];
+        const unsigned slot1 = prev[w10] + 3u * prev[w11] + 9u * prev[w12];
+        next[n0] = static_cast<unsigned char>((l0 >> (2u * slot0)) & 3u);
+        next[n1] = static_cast<unsigned char>((l1 >> (2u * slot1)) & 3u);
         __syncthreads();
         if (next[control] != GPU_TRIT_UNKNOWN) {
             if (counter >= shift && next[output] != targets[counter]) {
@@ -283,7 +293,7 @@ __device__ Rating compute_from_current(unsigned int shift_limit, unsigned int l,
 //   job_seeds   count * 10000 u64
 //   out_ann     count * 34816
 //   out_fields  count * 4 u32 { error, shift, valid, ticks }
-extern "C" __global__ void walk_kernel(const unsigned char* __restrict__ jobs_ann,
+extern "C" __global__ void __launch_bounds__(512, 2) walk_kernel(const unsigned char* __restrict__ jobs_ann,
                                        const unsigned int* __restrict__ job_fields,
                                        const unsigned long long* __restrict__ job_seeds,
                                        unsigned char* __restrict__ out_ann,
