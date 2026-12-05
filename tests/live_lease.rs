@@ -107,6 +107,11 @@ impl MockGateway {
                                         }),
                                     )
                                 }),
+                            path if path.starts_with("/v1/leases/")
+                                && path.ends_with("/release") =>
+                            {
+                                ("200 OK".to_string(), json!({"status": "released"}))
+                            }
                             _ => (
                                 "404 Not Found".to_string(),
                                 json!({"error": "unexpected path"}),
@@ -167,6 +172,18 @@ fn run_miner_with(
     websocket: bool,
     threads: u16,
 ) -> Run {
+    run_miner_with_env(gateway, state_dir, timeout, demo, websocket, threads, &[])
+}
+
+fn run_miner_with_env(
+    gateway: &str,
+    state_dir: &Path,
+    timeout: Duration,
+    demo: bool,
+    websocket: bool,
+    threads: u16,
+    env: &[(&str, &str)],
+) -> Run {
     let mut command = Command::new(env!("CARGO_BIN_EXE_glyph-pool-miner"));
     command.args([
         "--once",
@@ -183,15 +200,21 @@ fn run_miner_with(
     if !websocket {
         command.arg("--websocket=false");
     }
-    let mut child = command
+    command
         .env("GLYPH_POOL_STATE_DIR", state_dir)
         .env_remove("GLYPH_POOL_TOKEN")
         .env_remove("GLYPH_POOL_WORKER_ID")
         .env_remove("GLYPH_POOL_GATEWAY")
+        // Smart-exit thresholds must not leak from the developer shell.
+        .env_remove("GLYPH_POOL_EARLY_EXIT_FRACTION")
+        .env_remove("GLYPH_POOL_REROOT_PROBE")
+        .env_remove("GLYPH_POOL_LOCAL_ORACLE")
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn glyph-pool-miner");
+        .stderr(Stdio::piped());
+    for (key, value) in env {
+        command.env(key, value);
+    }
+    let mut child = command.spawn().expect("spawn glyph-pool-miner");
 
     let deadline = Instant::now() + timeout;
     let mut timed_out = false;
@@ -303,6 +326,36 @@ fn no_admissible_lease(nonce: &str) -> Value {
     task.insert("solution_threshold".to_string(), json!(6000));
     task.insert("shift_limit".to_string(), json!(1));
     lease["lease"]["lease_id"] = json!("lease-e2e-no-admissible");
+    lease
+}
+
+/// A canonical plan for the fixture nonce: algo 1, L 2, mode 2, K 0.
+fn plan(phase: &str, attempts: u32, reroot: bool) -> Value {
+    json!({
+        "phase": phase,
+        "arm_l": 2,
+        "arm_k": 0,
+        "attempts": attempts,
+        "reroot": reroot,
+        "reason": "e2e_plateau",
+    })
+}
+
+/// Parent lease whose children sit exactly at the parent shift cap, so no walk
+/// can advance past the parent and the smart exit must fire.
+fn parent_probe_lease(plan: Value, nonce_count: u64) -> Value {
+    let nonce = lease_nonce();
+    let mut lease = task_lease(&nonce);
+    let task = lease["lease"]["task"].as_object_mut().expect("task object");
+    task.insert("targets".to_string(), json!("1".repeat(TARGET_BITS)));
+    task.insert("parent_ann".to_string(), json!("00".repeat(34_816)));
+    task.insert("parent_shift".to_string(), json!(68));
+    task.insert("shift_limit".to_string(), json!(68));
+    task.insert("advance_threshold".to_string(), json!(1));
+    task.insert("solution_threshold".to_string(), json!(2));
+    task.insert("search_plan".to_string(), plan);
+    lease["lease"]["lease_id"] = json!("lease-e2e-parent");
+    lease["lease"]["nonce_count"] = json!(nonce_count);
     lease
 }
 
@@ -587,6 +640,11 @@ fn real_binary_mines_task_lease_end_to_end() {
         );
     }
     assert_eq!(count_path(&requests, "/v1/workers/register"), 1);
+    assert_eq!(
+        release_count(&requests),
+        1,
+        "a completed scan releases the lease exactly once"
+    );
     let pulls: Vec<&Recorded> = by_path(&requests, "/v1/leases:pull");
     assert_eq!(pulls.len(), 1, "exactly one lease pull");
     assert_eq!(
@@ -670,6 +728,11 @@ fn no_admissible_scan_exits_zero() {
         0,
         "no candidate is submitted below the floor"
     );
+    assert_eq!(
+        release_count(&requests),
+        1,
+        "a lease with no admissible candidate is released exactly once"
+    );
     let metrics: Value = run
         .stdout
         .lines()
@@ -747,6 +810,11 @@ fn task_less_live_lease_fails_closed() {
         "must not submit a candidate without task data"
     );
     assert_eq!(count_path(&requests, "/v1/leases:pull"), 1);
+    assert_eq!(
+        release_count(&requests),
+        1,
+        "a not_configured lease is released instead of being held until its TTL"
+    );
 }
 
 fn by_path<'a>(requests: &'a [Recorded], path: &str) -> Vec<&'a Recorded> {
@@ -827,4 +895,152 @@ fn write_json(stream: &mut TcpStream, status: &str, body: &Value) {
     );
     let _ = stream.write_all(response.as_bytes());
     let _ = stream.shutdown(Shutdown::Both);
+}
+
+fn release_count(requests: &[Recorded]) -> usize {
+    requests
+        .iter()
+        .filter(|request| {
+            request.path.starts_with("/v1/leases/") && request.path.ends_with("/release")
+        })
+        .count()
+}
+
+fn find_event(stdout: &str, event: &str) -> Option<Value> {
+    stdout.lines().find_map(|line| {
+        let value: Value = serde_json::from_str(line).ok()?;
+        (value["event"] == event).then_some(value)
+    })
+}
+
+/// A parent lease with no candidate that can beat it must stop at the
+/// configured fraction, report the per-attempt metrics and release once.
+#[test]
+fn parent_lease_exits_early_and_releases_once() {
+    let gateway = MockGateway::start(parent_probe_lease(plan("tune", 3, false), 2));
+    let state_dir = tempfile::tempdir().expect("state dir");
+    let run = run_miner_with_env(
+        &gateway.url(),
+        state_dir.path(),
+        WALK_TIMEOUT,
+        false,
+        false,
+        1,
+        &[("GLYPH_POOL_EARLY_EXIT_FRACTION", "0.5")],
+    );
+    let requests = gateway.stop();
+
+    assert!(
+        !run.timed_out,
+        "miner exceeded {WALK_TIMEOUT:?}\nstderr:\n{}",
+        run.stderr
+    );
+    assert!(
+        run.status.success(),
+        "an early abort is a normal cycle\nstdout:\n{}\nstderr:\n{}",
+        run.stdout,
+        run.stderr
+    );
+    assert_eq!(
+        release_count(&requests),
+        1,
+        "the aborted lease is released exactly once"
+    );
+    let attempt = find_event(&run.stdout, "lease_attempt")
+        .unwrap_or_else(|| panic!("no lease_attempt event:\n{}", run.stdout));
+    assert_eq!(attempt["phase"], "tune");
+    assert_eq!(attempt["arm_l"].as_u64(), Some(2));
+    assert_eq!(attempt["arm_k"].as_u64(), Some(0));
+    assert_eq!(attempt["exit"], "early_exit");
+    assert_eq!(attempt["walks"].as_u64(), Some(1), "{attempt}");
+    assert_eq!(attempt["remaining"].as_u64(), Some(1), "{attempt}");
+    assert!(attempt["best_error"].is_u64(), "{attempt}");
+}
+
+/// A reroot lease only probes: one nonce, then release, leaving the remaining
+/// range to the pool's next task.
+#[test]
+fn reroot_probe_releases_without_stale_work() {
+    let gateway = MockGateway::start(parent_probe_lease(plan("reroot", 6, true), 4));
+    let state_dir = tempfile::tempdir().expect("state dir");
+    let run = run_miner_with_env(
+        &gateway.url(),
+        state_dir.path(),
+        WALK_TIMEOUT,
+        false,
+        false,
+        1,
+        &[
+            ("GLYPH_POOL_EARLY_EXIT_FRACTION", "0.9"),
+            ("GLYPH_POOL_REROOT_PROBE", "1"),
+        ],
+    );
+    let requests = gateway.stop();
+
+    assert!(
+        !run.timed_out,
+        "miner exceeded {WALK_TIMEOUT:?}\nstderr:\n{}",
+        run.stderr
+    );
+    assert!(
+        run.status.success(),
+        "a failed reroot probe is a normal cycle\nstdout:\n{}\nstderr:\n{}",
+        run.stdout,
+        run.stderr
+    );
+    assert_eq!(release_count(&requests), 1, "reroot releases exactly once");
+    let attempt = find_event(&run.stdout, "lease_attempt")
+        .unwrap_or_else(|| panic!("no lease_attempt event:\n{}", run.stdout));
+    assert_eq!(attempt["phase"], "reroot");
+    assert_eq!(attempt["reroot"], true);
+    assert_eq!(attempt["exit"], "reroot_probe");
+    assert_eq!(attempt["walks"].as_u64(), Some(1), "{attempt}");
+    assert_eq!(attempt["remaining"].as_u64(), Some(3), "{attempt}");
+}
+
+/// A submission error is not a reason to hold the lease: every terminal path
+/// releases, and `--once` reports the work failure.
+#[test]
+fn submission_error_still_releases_the_lease() {
+    let gateway = MockGateway::start_with_candidate_replies(
+        demo_lease(),
+        vec![
+            ("500 Internal Server Error", json!({"error": "boom"})),
+            ("500 Internal Server Error", json!({"error": "boom"})),
+            ("500 Internal Server Error", json!({"error": "boom"})),
+        ],
+    );
+    let state_dir = tempfile::tempdir().expect("state dir");
+    let run = run_miner_with_env(
+        &gateway.url(),
+        state_dir.path(),
+        FAIL_CLOSED_TIMEOUT,
+        true,
+        false,
+        1,
+        &[],
+    );
+    let requests = gateway.stop();
+
+    assert!(
+        !run.timed_out,
+        "miner exceeded {FAIL_CLOSED_TIMEOUT:?}\nstderr:\n{}",
+        run.stderr
+    );
+    assert!(
+        !run.status.success(),
+        "a failed submission is a work failure\nstdout:\n{}\nstderr:\n{}",
+        run.stdout,
+        run.stderr
+    );
+    assert_eq!(
+        release_count(&requests),
+        1,
+        "the lease is released even when submission fails"
+    );
+    assert_eq!(
+        count_path(&requests, "/v1/candidates"),
+        3,
+        "the retrying submission still made three attempts"
+    );
 }

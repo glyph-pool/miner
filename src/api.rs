@@ -85,6 +85,21 @@ pub struct SearchPlan {
     pub reason: String,
 }
 
+impl SearchPlan {
+    /// The only phases the worker executes.
+    pub const PHASES: [&'static str; 4] = ["root", "descend", "tune", "reroot"];
+
+    /// True when the broadcast phase is one this worker implements.
+    pub fn phase_supported(&self) -> bool {
+        Self::PHASES.contains(&self.phase.as_str())
+    }
+
+    /// `reroot` is requested either explicitly or by the phase name.
+    pub fn is_reroot(&self) -> bool {
+        self.reroot || self.phase == "reroot"
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct Lease {
     pub lease_id: String,
@@ -428,6 +443,7 @@ impl Api {
         if response.status().is_success()
             || response.status() == StatusCode::NOT_FOUND
             || response.status() == StatusCode::CONFLICT
+            || response.status() == StatusCode::GONE
         {
             return Ok(());
         }
@@ -560,6 +576,59 @@ mod tests {
     fn rejects_non_canonical_lease_shapes() {
         assert!(parse_lease(r#"{"leases":[{"lease_id":"l_1"}]}"#).is_err());
         assert!(parse_lease(r#"{"lease_id":"l_1"}"#).is_err());
+    }
+
+    #[test]
+    fn parses_the_broadcast_search_plan() {
+        let body = r#"{"lease":{"lease_id":"l_plan","task":{
+            "mining_seed":"00","public_key":"00","nonce":"00","targets":"00",
+            "search_plan":{"phase":"tune","arm_l":5,"arm_k":128,"attempts":3,
+                           "reroot":false,"reason":"plateau"}
+        }}}"#;
+        let lease = parse_lease(body).unwrap();
+        let task = lease.task.expect("task");
+        let plan = task.search_plan.expect("plan");
+        assert_eq!(plan.phase, "tune");
+        assert_eq!(plan.arm_l, 5);
+        assert_eq!(plan.arm_k, 128);
+        assert_eq!(plan.attempts, 3);
+        assert!(!plan.reroot);
+        assert_eq!(plan.reason, "plateau");
+        assert!(plan.phase_supported());
+        assert!(!plan.is_reroot());
+
+        // A plan without optional fields keeps zero defaults.
+        let minimal = parse_lease(
+            r#"{"lease":{"lease_id":"l_min","task":{
+            "mining_seed":"00","public_key":"00","nonce":"00","targets":"00",
+            "search_plan":{"phase":"root"}}}}"#,
+        )
+        .unwrap();
+        let plan = minimal.task.expect("task").search_plan.expect("plan");
+        assert_eq!(plan.arm_l, 0);
+        assert_eq!(plan.arm_k, 0);
+        assert_eq!(plan.attempts, 0);
+        assert!(plan.phase_supported());
+
+        let reroot = super::SearchPlan {
+            phase: "reroot".to_string(),
+            arm_l: 1,
+            arm_k: 0,
+            attempts: 6,
+            reroot: true,
+            reason: "parent_plateau".to_string(),
+        };
+        assert!(reroot.is_reroot());
+
+        let unknown = super::SearchPlan {
+            phase: "bogus".to_string(),
+            ..reroot.clone()
+        };
+        assert!(!unknown.phase_supported());
+
+        // A lease without a plan must still parse (legacy gateway).
+        let legacy = parse_lease(r#"{"lease":{"lease_id":"l_legacy"}}"#).unwrap();
+        assert!(legacy.task.is_none());
     }
 
     #[test]
