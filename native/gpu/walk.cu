@@ -40,11 +40,7 @@ __shared__ State s_best;
 __shared__ unsigned char s_neuron_a[GPU_NEURON_COUNT];
 __shared__ unsigned char s_neuron_b[GPU_NEURON_COUNT];
 __shared__ unsigned int s_shift;
-__shared__ unsigned int s_ticks;
 __shared__ unsigned int s_total_ticks;
-__shared__ unsigned int s_counter;
-__shared__ unsigned int s_failures;
-__shared__ unsigned int s_timeout;
 __shared__ unsigned int s_rollback;
 __shared__ unsigned int s_snapshot;
 
@@ -119,63 +115,75 @@ __device__ void mutate(unsigned int mode, unsigned long long seed_value) {
 }
 
 // Reference `score_frame_scalar`: one frame starting at the current shift.
-// Returns the failure count, or GPU_INVALID_ERROR when the tick budget is spent.
+//
+// Every thread walks the same output/control stream locally, so the frame needs
+// one block barrier per tick instead of two shared-counter round trips. The
+// caller can bound the failure count for a shift-0 frame: once it is above the
+// epoch threshold the walk can never be admissible, and the full 8760-tick
+// frame is pure waste.
 __device__ unsigned int score_frame(const unsigned char* targets, unsigned int control,
-                                    unsigned int output) {
+                                    unsigned int output, unsigned int max_failures) {
     const unsigned tid = threadIdx.x;
-    for (unsigned n = tid; n < GPU_NEURON_COUNT; n += kThreads) {
-        s_neuron_a[n] = s_cur.initial[n];
-    }
-    if (tid == 0) {
-        s_ticks = 0;
-        s_counter = 0;
-        s_failures = 0;
-        s_timeout = 0;
-    }
+    // A frame never mutates the network, so each thread caches its two neurons'
+    // wiring, LUT and start trit in registers. The inner 8760-tick loop then
+    // touches shared memory only for the neighbour trits and the double buffer.
+    const unsigned n0 = tid;
+    const unsigned n1 = tid + kThreads;
+    s_neuron_a[n0] = s_cur.initial[n0];
+    s_neuron_a[n1] = s_cur.initial[n1];
     __syncthreads();
+
+    const unsigned b0 = 3u * n0;
+    const unsigned b1 = 3u * n1;
+    const unsigned short w00 = s_cur.wiring[b0];
+    const unsigned short w01 = s_cur.wiring[b0 + 1];
+    const unsigned short w02 = s_cur.wiring[b0 + 2];
+    const unsigned short w10 = s_cur.wiring[b1];
+    const unsigned short w11 = s_cur.wiring[b1 + 1];
+    const unsigned short w12 = s_cur.wiring[b1 + 2];
+    const unsigned long long l0 = s_cur.lut[n0];
+    const unsigned long long l1 = s_cur.lut[n1];
 
     unsigned char* prev = s_neuron_a;
     unsigned char* next = s_neuron_b;
-    const unsigned int stop = s_shift + GPU_WINDOW_WIDTH;
-    while (s_counter < stop) {
-        if (tid == 0) {
-            s_ticks += 1;
-            if (s_ticks >= GPU_MAX_TICKS) {
-                s_timeout = 1;
-            }
-        }
-        __syncthreads();
-        if (s_timeout != 0) {
+    const unsigned int shift = s_shift;
+    const unsigned int stop = shift + GPU_WINDOW_WIDTH;
+    unsigned int ticks = 0;
+    unsigned int counter = 0;
+    unsigned int failures = 0;
+    while (counter < stop) {
+        ticks += 1;
+        if (ticks >= GPU_MAX_TICKS) {
             if (tid == 0) {
-                s_total_ticks += s_ticks;
+                s_total_ticks += ticks;
             }
             return GPU_INVALID_ERROR;
         }
-        for (unsigned n = tid; n < GPU_NEURON_COUNT; n += kThreads) {
-            const unsigned base = 3 * n;
-            const unsigned slot = prev[s_cur.wiring[base]] +
-                                  3u * prev[s_cur.wiring[base + 1]] +
-                                  9u * prev[s_cur.wiring[base + 2]];
-            next[n] = lut_at(s_cur.lut, n, slot);
-        }
+        const unsigned slot0 = prev[w00] + 3u * prev[w01] + 9u * prev[w02];
+        const unsigned slot1 = prev[w10] + 3u * prev[w11] + 9u * prev[w12];
+        next[n0] = static_cast<unsigned char>((l0 >> (2u * slot0)) & 3u);
+        next[n1] = static_cast<unsigned char>((l1 >> (2u * slot1)) & 3u);
         __syncthreads();
-        if (tid == 0) {
-            if (next[control] != GPU_TRIT_UNKNOWN) {
-                if (s_counter >= s_shift && next[output] != targets[s_counter]) {
-                    s_failures += 1;
+        if (next[control] != GPU_TRIT_UNKNOWN) {
+            if (counter >= shift && next[output] != targets[counter]) {
+                failures += 1;
+                if (failures > max_failures) {
+                    if (tid == 0) {
+                        s_total_ticks += ticks;
+                    }
+                    return max_failures + 1;
                 }
-                s_counter += 1;
             }
+            counter += 1;
         }
-        __syncthreads();
         unsigned char* swap = prev;
         prev = next;
         next = swap;
     }
     if (tid == 0) {
-        s_total_ticks += s_ticks;
+        s_total_ticks += ticks;
     }
-    return s_failures;
+    return failures;
 }
 
 // Reference `Engine::advance_shift`.
@@ -183,7 +191,10 @@ __device__ Rating advance_shift(unsigned int advance_threshold, unsigned int shi
                                 const unsigned char* targets, unsigned int control,
                                 unsigned int output) {
     for (;;) {
-        const unsigned int failure = score_frame(targets, control, output);
+        // Keep exact ratings for every frame: golden parity and parent-beats
+        // checks need the true error, not a bounded sentinel.
+        const unsigned int failure =
+            score_frame(targets, control, output, GPU_INVALID_ERROR - 1u);
         if (failure > advance_threshold) {
             return Rating{failure, s_shift};
         }
