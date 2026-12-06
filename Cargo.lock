@@ -408,6 +408,7 @@ dependencies = [
 [[package]]
 name = "glyph-pool-protocol"
 version = "0.1.0"
+source = "git+https://github.com/glyph-pool/platform?rev=a7ebc5962a448b9428aa5e02ea054e7fde150a21#a7ebc5962a448b9428aa5e02ea054e7fde150a21"
 dependencies = [
  "prost",
  "serde",
