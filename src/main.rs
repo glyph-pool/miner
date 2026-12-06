@@ -23,9 +23,10 @@ struct Cli {
     /// Worker name shown at registration. Defaults to $HOSTNAME.
     #[arg(long, value_name = "NAME")]
     name: Option<String>,
-    /// Requested worker thread count.
-    #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u16).range(1..))]
-    threads: u16,
+    /// Requested worker thread count. Defaults to physical cores minus one
+    /// when CPU mining is enabled.
+    #[arg(long, value_parser = clap::value_parser!(u16).range(1..))]
+    threads: Option<u16>,
     /// Run exactly one lease pull cycle and exit.
     #[arg(long)]
     once: bool,
@@ -452,7 +453,10 @@ async fn main() -> anyhow::Result<()> {
             runner::run(Options {
                 gateway: cli.gateway,
                 name,
-                threads: usize::from(cli.threads),
+                threads: cli
+                    .threads
+                    .map(usize::from)
+                    .unwrap_or_else(runner::default_cpu_threads),
                 once: cli.once,
                 demo: cli.demo,
                 websocket: cli.websocket,

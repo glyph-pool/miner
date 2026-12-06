@@ -27,23 +27,21 @@ Requires Rust 1.85+ (edition 2024) and a C++20 compiler (`c++`/`g++` on PATH).
 The native library links the host C++ runtime; no external service or GPU
 runtime is needed. TLS is rustls; no OpenSSL needed.
 
-The scorer keeps a 512 MiB `random2` pool per engine, built once per mining
-seed. `--threads N` runs N nonce-walk workers, each with its own engine, so
-plan for roughly 0.6 GiB RSS per worker (pool, working network and AVX scratch).
-The default is one worker. The miner refuses a worker count it cannot fit:
-before allocating anything it requires
-`N * 640 MiB + 512 MiB` of available memory (`MemAvailable`, further clamped by
-the cgroup limit when readable) and exits with a clear error otherwise. On a
-platform where neither source is readable, only `--threads 1` is accepted. On
-this reference host (Ryzen 5 6600HS, 13.6 GiB RAM) the live budget was
-~2.9 GiB, so at most three workers fit alongside a desktop session;
-`--threads 1` is the safe default. `--threads` has no effect on `--demo`, whose
-SHA-256 scorer is cheap and submits sequentially.
+The scorer keeps one immutable 512 MiB `random2` pool per mining seed, shared
+read-only by every engine scoring that seed. `--threads N` runs N nonce-walk
+workers; each additional worker only adds its networks, targets and AVX scratch,
+budgeted at ~64 MiB. `--threads` defaults to physical cores minus one (at least
+1) when CPU mining is enabled. The miner refuses a worker count it cannot fit:
+before allocating anything it requires `512 MiB + N * 64 MiB + 512 MiB` of
+available memory (`MemAvailable`, further clamped by the cgroup limit when
+readable) and exits with a clear error otherwise. On a platform where neither
+source is readable, only `--threads 1` is accepted. `--threads` has no effect on
+`--demo`, whose SHA-256 scorer is cheap and submits sequentially.
 
-`--threads 2` therefore really walks two nonces at a time. With GPUs in the
-plan the range is split by probable throughput (one 3090 is roughly 100 scalar
-cores here), so `--device both` does not leave the GPUs idle behind an even CPU
-share. The best admissible candidate is chosen deterministically by `(highest
+`--threads 2` therefore really walks two nonces at a time. CPU-only mining
+selects the widest exact vector kernel the host supports (AVX-512, then AVX2,
+then scalar). With GPUs in the plan the range is split by probable throughput,
+so `--device both` does not leave the GPUs idle behind an even CPU share. The best admissible candidate is chosen deterministically by `(highest
 shift, lowest error, lowest offset)`. The first engine build per lease reports the worker
 count and pool size on stderr.
 
@@ -160,7 +158,7 @@ Without task data in the lease the client prints one line and submits nothing:
 |---|---|---|---|
 | `--gateway URL` | `GLYPH_POOL_GATEWAY` | `https://pool.glyphq.org/api` | Gateway base URL |
 | `--name NAME` | — | `$HOSTNAME` | Worker name sent at registration |
-| `--threads N` | — | `1` | Live nonce-walk workers; one 512 MiB engine each, rejected when memory is insufficient |
+| `--threads N` | — | physical cores - 1 | Live nonce-walk workers; shared seed pool plus ~64 MiB each, rejected when memory is insufficient |
 | `--once` | — | off | One lease cycle, then exit |
 | `--demo` | — | off | Use the SHA-256 demo scorer instead of the bpp9000 kernel |
 
@@ -206,7 +204,7 @@ except registration.
 ```sh
 curl -sS -X POST http://127.0.0.1:8080/v1/workers/register \
   -H 'content-type: application/json' \
-  -d '{"name":"demo-rig","version":"0.1.0"}'
+  -d '{"name":"demo-rig","version":"0.1.0","device_mode":"both","cpu_threads":8,"gpu_count":1,"engine":"bpp9000","variant":"cuda"}'
 # => 200 {"worker_id":"w_1","token":"wt_secret"}
 ```
 

@@ -18,6 +18,17 @@ pub enum DeviceMode {
     Both,
 }
 
+/// Effective mode a resolved plan reports at registration. `auto` has already
+/// been resolved by the time a worker registers: no GPU means CPU, and a GPU
+/// with CPU scanning means `both`.
+pub fn effective_device_mode(has_gpu: bool, cpu_scan: bool) -> &'static str {
+    match (has_gpu, cpu_scan) {
+        (false, _) => "cpu",
+        (true, true) => "both",
+        (true, false) => "gpu",
+    }
+}
+
 impl DeviceMode {
     pub fn name(self) -> &'static str {
         match self {
@@ -1262,6 +1273,15 @@ mod tests {
     use super::DeviceMode;
     #[cfg(not(feature = "cuda"))]
     use super::resolve_devices;
+
+    #[test]
+    fn resolved_plans_report_an_effective_device_mode() {
+        use super::effective_device_mode;
+        assert_eq!(effective_device_mode(false, true), "cpu");
+        assert_eq!(effective_device_mode(false, false), "cpu");
+        assert_eq!(effective_device_mode(true, true), "both");
+        assert_eq!(effective_device_mode(true, false), "gpu");
+    }
 
     #[test]
     fn device_modes_parse_from_cli_values() {

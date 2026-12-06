@@ -12,10 +12,28 @@ use crate::ws::{BinaryWsClient, WsClient};
 pub const DEFAULT_GATEWAY: &str = "https://pool.glyphq.org/api";
 const RETRY_ATTEMPTS: u32 = 3;
 
+/// Capability reported with registration so the scheduler can size a lease for
+/// this worker instead of handing every client the GPU range.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RegisterCapabilities {
+    /// Effective mode: `cpu`, `gpu` or `both`.
+    pub device_mode: &'static str,
+    /// CPU mining threads; zero for a GPU-only worker.
+    pub cpu_threads: u32,
+    pub gpu_count: u32,
+    pub engine: &'static str,
+    pub variant: &'static str,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct RegisterRequest<'a> {
     pub name: &'a str,
     pub version: &'a str,
+    pub device_mode: &'a str,
+    pub cpu_threads: u32,
+    pub gpu_count: u32,
+    pub engine: &'a str,
+    pub variant: &'a str,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -408,11 +426,20 @@ impl Api {
         unreachable!("retry loop returns on every path")
     }
 
-    pub async fn register(&self, name: &str) -> Result<RegisterResponse> {
+    pub async fn register(
+        &self,
+        name: &str,
+        capabilities: RegisterCapabilities,
+    ) -> Result<RegisterResponse> {
         let url = self.url("/v1/workers/register");
         let body = RegisterRequest {
             name,
             version: env!("CARGO_PKG_VERSION"),
+            device_mode: capabilities.device_mode,
+            cpu_threads: capabilities.cpu_threads,
+            gpu_count: capabilities.gpu_count,
+            engine: capabilities.engine,
+            variant: capabilities.variant,
         };
         let response = self
             .send_with_retry(|| self.client.post(&url).json(&body))

@@ -1,5 +1,6 @@
 use crate::api::{
-    Api, CandidateRequest, DEFAULT_GATEWAY, Lease, LeaseTask, PullResult, SearchPlan, SubmitOutcome,
+    Api, CandidateRequest, DEFAULT_GATEWAY, Lease, LeaseTask, PullResult, RegisterCapabilities,
+    SearchPlan, SubmitOutcome,
 };
 use crate::config::{self, StoredConfig};
 use crate::gpu_cmd::{self, DeviceMode, GpuDescriptor};
@@ -34,10 +35,12 @@ const MAX_POLL_BACKOFF: Duration = Duration::from_secs(30);
 /// Report one structured progress event per this many completed nonces.
 const PROGRESS_INTERVAL: u64 = 64;
 
-/// The native engine keeps a 512 MiB `random2` pool. Budget ~0.6 GiB of RSS
-/// per worker: the pool plus one working network and AVX scratch.
+/// The native engine keeps one immutable 512 MiB `random2` pool per mining
+/// seed, shared read-only by every engine scoring that seed. Each additional
+/// worker only owns its networks, targets and AVX scratch, so the pool is
+/// counted once per process rather than once per thread.
 const ENGINE_POOL_MIB: u64 = 512;
-const ENGINE_RSS_MIB: u64 = 640;
+const ENGINE_WORKER_MIB: u64 = 64;
 /// Keep this much headroom free so building the next engine cannot OOM the rig.
 const MIN_FREE_MIB: u64 = 512;
 
@@ -346,8 +349,33 @@ pub async fn run(options: Options) -> Result<()> {
 }
 
 impl Miner {
+    /// Capability the scheduler uses to size leases. Derived from the resolved
+    /// device plan, not the raw `--device` flag, so `auto` reports what this
+    /// process actually runs.
+    fn registration_capabilities(&self) -> RegisterCapabilities {
+        let has_gpu = !self.devices.gpus.is_empty();
+        RegisterCapabilities {
+            device_mode: gpu_cmd::effective_device_mode(has_gpu, self.cpu_scan),
+            cpu_threads: if self.cpu_scan {
+                self.pool_size.min(u32::MAX as usize) as u32
+            } else {
+                0
+            },
+            gpu_count: self.devices.gpus.len().min(u32::MAX as usize) as u32,
+            engine: "bpp9000",
+            variant: if has_gpu {
+                "cuda"
+            } else {
+                scoring::fastest_cpu_engine().name()
+            },
+        }
+    }
+
     async fn register(&mut self) -> Result<()> {
-        let response = self.api.register(&self.name).await?;
+        let response = self
+            .api
+            .register(&self.name, self.registration_capabilities())
+            .await?;
         self.token = response.token;
         if !response.worker_id.is_empty() {
             self.worker_id = response.worker_id;
@@ -772,14 +800,19 @@ impl Miner {
                 self.engine_key = None;
                 self.engine_targets = None;
                 self.engines.clear();
+                // CPU-only mining uses the widest exact vector kernel; GPU
+                // and mixed workers keep the previous `Auto` (scalar) pool.
+                let engine_kind = if self.cpu_scan && self.devices.gpus.is_empty() {
+                    scoring::fastest_cpu_engine()
+                } else {
+                    EngineKind::Auto
+                };
                 for index in 0..self.pool_size {
-                    let engine =
-                        Engine::from_targets(seed, targets, EngineKind::Auto, engine_config)
-                            .with_context(|| {
-                                format!("failed to initialise bpp9000 worker {index}")
-                            })?;
+                    let engine = Engine::from_targets(seed, targets, engine_kind, engine_config)
+                        .with_context(|| format!("failed to initialise bpp9000 worker {index}"))?;
                     self.engines.push(engine);
                 }
+                info!(engine = engine_kind.name(), "bpp9000 kernel selected");
                 self.engine_key = Some(key);
                 self.engine_targets = Some(targets.to_vec());
             }
@@ -2632,9 +2665,8 @@ fn check_threads_memory(threads: usize, available: Option<u64>) -> Result<()> {
     };
     if available < required {
         bail!(
-            "--threads {threads} is not safe on this host: each worker owns a {ENGINE_POOL_MIB} MiB engine pool (~{ENGINE_RSS_MIB} MiB RSS), so {threads} workers need about {} MiB plus {} MiB headroom; only {} MiB is available. Use --threads 1 (or a lower count) and run more processes on larger hosts",
-            threads as u64 * ENGINE_RSS_MIB,
-            MIN_FREE_MIB,
+            "--threads {threads} is not safe on this host: one {ENGINE_POOL_MIB} MiB seed pool is shared by every worker, each worker needs about {ENGINE_WORKER_MIB} MiB, and {MIN_FREE_MIB} MiB must stay free; {threads} workers need about {} MiB but only {} MiB is available. Use a lower --threads",
+            required / MIB,
             available / MIB
         );
     }
@@ -2642,7 +2674,53 @@ fn check_threads_memory(threads: usize, available: Option<u64>) -> Result<()> {
 }
 
 fn required_memory_bytes(threads: usize) -> u64 {
-    threads as u64 * ENGINE_RSS_MIB * MIB + MIN_FREE_MIB * MIB
+    (ENGINE_POOL_MIB + threads as u64 * ENGINE_WORKER_MIB + MIN_FREE_MIB) * MIB
+}
+
+/// Default CPU worker count: one fewer than the physical core count, so a
+/// fresh CPU miner uses the host without oversubscribing hyperthreads.
+pub fn default_cpu_threads() -> usize {
+    let cores = physical_core_count().unwrap_or_else(|| {
+        std::thread::available_parallelism()
+            .map(|value| value.get())
+            .unwrap_or(1)
+    });
+    cores.saturating_sub(1).max(1)
+}
+
+/// Physical cores from Linux `/proc/cpuinfo`. Falls back to logical CPUs when
+/// the topology fields are absent (for example on some ARM hosts).
+fn physical_core_count() -> Option<usize> {
+    physical_core_count_from(&std::fs::read_to_string("/proc/cpuinfo").ok()?)
+}
+
+fn physical_core_count_from(text: &str) -> Option<usize> {
+    let mut cores = HashSet::new();
+    let mut physical = None;
+    let mut core = None;
+    let mut flush = |physical: &mut Option<u32>, core: &mut Option<u32>| {
+        if let Some(core) = core.take() {
+            cores.insert((physical.take().unwrap_or(0), core));
+        } else {
+            *physical = None;
+        }
+    };
+    for line in text.lines() {
+        if line.trim().is_empty() {
+            flush(&mut physical, &mut core);
+            continue;
+        }
+        let Some((key, value)) = line.split_once(':') else {
+            continue;
+        };
+        match key.trim() {
+            "physical id" => physical = value.trim().parse::<u32>().ok(),
+            "core id" => core = value.trim().parse::<u32>().ok(),
+            _ => {}
+        }
+    }
+    flush(&mut physical, &mut core);
+    (!cores.is_empty()).then_some(cores.len())
 }
 
 /// Best-effort memory available to this process: `/proc/meminfo` and, when
@@ -2698,13 +2776,14 @@ async fn sleep_or_shutdown(shutdown: &mut watch::Receiver<bool>, duration: Durat
 mod tests {
     use super::{
         DEFAULT_CANDIDATES_PER_LEASE, DEFAULT_EARLY_EXIT_FRACTION, DEFAULT_REROOT_PROBE,
-        DEFAULT_SUBMIT_CONCURRENCY, DEFAULT_TICK_MILLIS, ENGINE_RSS_MIB, EarlyExit, EngineAction,
-        EngineKey, MAX_CANDIDATES_PER_LEASE, MAX_SUBMIT_CONCURRENCY, MIB, MIN_FREE_MIB,
-        ReleaseTracker, ResolvedPlan, ScanControl, ScanResult, SubmitJob, Submitter,
+        DEFAULT_SUBMIT_CONCURRENCY, DEFAULT_TICK_MILLIS, ENGINE_POOL_MIB, ENGINE_WORKER_MIB,
+        EarlyExit, EngineAction, EngineKey, MAX_CANDIDATES_PER_LEASE, MAX_SUBMIT_CONCURRENCY, MIB,
+        MIN_FREE_MIB, ReleaseTracker, ResolvedPlan, ScanControl, ScanResult, SubmitJob, Submitter,
         check_threads_memory, decode_targets, early_exit_checkpoint, engine_action, is_admissible,
         lease_submit_deadline, once_failure_message, parse_candidates_per_lease,
         parse_early_exit_fraction, parse_flag, parse_reroot_probe, parse_submit_concurrency,
-        parse_tick_millis, progress_payload, required_memory_bytes, resolve_plan, submission_key,
+        parse_tick_millis, physical_core_count_from, progress_payload, required_memory_bytes,
+        resolve_plan, submission_key,
     };
     use crate::api::{Api, CandidateRequest, SearchPlan};
     use crate::scoring::{self, EngineConfig, strictly_better};
@@ -3117,10 +3196,15 @@ mod tests {
     }
 
     #[test]
-    fn worker_memory_is_one_pool_plus_headroom_per_thread() {
+    fn worker_memory_is_one_shared_pool_plus_a_small_budget_per_thread() {
         assert_eq!(
             required_memory_bytes(2),
-            2 * ENGINE_RSS_MIB * MIB + MIN_FREE_MIB * MIB
+            (ENGINE_POOL_MIB + 2 * ENGINE_WORKER_MIB + MIN_FREE_MIB) * MIB
+        );
+        // Additional threads only add their own small working set, not a pool.
+        assert_eq!(
+            required_memory_bytes(8) - required_memory_bytes(4),
+            4 * ENGINE_WORKER_MIB * MIB
         );
         // A single worker never needs a preflight read.
         assert!(check_threads_memory(1, None).is_ok());
@@ -3130,6 +3214,33 @@ mod tests {
         assert!(check_threads_memory(2, Some(enough)).is_ok());
         assert!(check_threads_memory(2, Some(enough - 1)).is_err());
         assert!(check_threads_memory(3, Some(required_memory_bytes(2))).is_err());
+    }
+
+    #[test]
+    fn physical_cores_ignore_hyperthreads_and_fall_back_cleanly() {
+        let info = "\
+processor\t: 0
+physical id\t: 0
+core id\t\t: 0
+
+processor\t: 1
+physical id\t: 0
+core id\t\t: 0
+
+processor\t: 2
+physical id\t: 0
+core id\t\t: 1
+
+processor\t: 3
+physical id\t: 1
+core id\t\t: 0
+";
+        assert_eq!(physical_core_count_from(info), Some(3));
+        // ARM-style cpuinfo has no topology fields; the caller falls back.
+        assert_eq!(
+            physical_core_count_from("processor\t: 0\n\nprocessor\t: 1\n"),
+            None
+        );
     }
 
     #[test]

@@ -3,7 +3,9 @@
 //! This pins the JSON shapes documented in README.md: registration, lease pull
 //! (including 204), and candidate submission.
 
-use glyph_pool_miner::api::{Api, CandidateRequest, PullResult, SubmitOutcome};
+use glyph_pool_miner::api::{
+    Api, CandidateRequest, PullResult, RegisterCapabilities, SubmitOutcome,
+};
 use glyph_pool_miner::score::demo_payload_hash;
 use serde_json::Value;
 use std::collections::HashMap;
@@ -80,6 +82,11 @@ async fn registers_pulls_and_submits_against_documented_contract() {
         let json: Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(json["name"], "rig-1");
         assert_eq!(json["version"], env!("CARGO_PKG_VERSION"));
+        assert_eq!(json["device_mode"], "cpu");
+        assert_eq!(json["cpu_threads"], 8);
+        assert_eq!(json["gpu_count"], 0);
+        assert_eq!(json["engine"], "bpp9000");
+        assert_eq!(json["variant"], "avx2");
         respond(
             &mut stream,
             "200 OK",
@@ -145,7 +152,19 @@ async fn registers_pulls_and_submits_against_documented_contract() {
 
     let api = Api::new(format!("http://{address}")).unwrap();
 
-    let registration = api.register("rig-1").await.unwrap();
+    let registration = api
+        .register(
+            "rig-1",
+            RegisterCapabilities {
+                device_mode: "cpu",
+                cpu_threads: 8,
+                gpu_count: 0,
+                engine: "bpp9000",
+                variant: "avx2",
+            },
+        )
+        .await
+        .unwrap();
     assert_eq!(registration.worker_id, "w_1");
     assert_eq!(registration.token, "test-token");
 

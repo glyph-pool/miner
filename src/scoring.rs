@@ -195,6 +195,20 @@ pub fn avx512_available() -> bool {
     unsafe { gpm_avx512_available() != 0 }
 }
 
+/// Fastest exact CPU kernel this host can run. `Auto` deliberately stays on
+/// the scalar oracle, so mining must opt into the vector kernels explicitly.
+/// The native constructor falls back to the widest usable kernel when a
+/// requested one is unavailable.
+pub fn fastest_cpu_engine() -> EngineKind {
+    if avx512_available() {
+        EngineKind::Avx512
+    } else if avx2_available() {
+        EngineKind::Avx2
+    } else {
+        EngineKind::Scalar
+    }
+}
+
 /// One completed walk result.
 #[derive(Clone, Debug)]
 pub struct Scored {
