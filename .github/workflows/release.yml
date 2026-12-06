@@ -507,6 +507,9 @@ jobs:
           sha256sum "${files[@]}" > SHA256SUMS
           cat SHA256SUMS
 
+      - name: Verify built asset names match the installers
+        run: bash packaging/check-release-assets.sh --tag "${{ needs.prepare.outputs.tag }}" --assets-dir assets
+
       - name: Publish GitHub release (idempotent)
         env:
           GH_TOKEN: ${{ github.token }}
@@ -546,3 +549,12 @@ jobs:
           gh release view "$TAG" --json url,assets \
             --jq '.url, (.assets[] | "- " + .name + " (" + (.size|tostring) + " bytes)")' \
             >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Verify published assets and raw downloads
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: >-
+          bash packaging/check-release-assets.sh
+          --tag "${{ needs.prepare.outputs.tag }}"
+          --repo "$GITHUB_REPOSITORY"
+          --check-urls

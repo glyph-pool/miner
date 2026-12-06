@@ -15,6 +15,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Installer and release asset naming contract
+        run: bash packaging/check-release-assets.sh
+
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy, rustfmt
