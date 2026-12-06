@@ -171,6 +171,18 @@ int gpm_engine_score_from_parent(gpm_engine* handle, const uint8_t* parent_ann,
     return rating.valid() ? 1 : 0;
 }
 
+int gpm_engine_parent_rating(gpm_engine* handle, const uint8_t* parent_ann,
+                             uint32_t parent_shift, uint32_t limit, gpm_result* result) {
+    gp::Ann parent;
+    std::memcpy(&parent, parent_ann, sizeof(parent));
+    const gp::Rating rating = handle->eng->rating_from_parent(parent, parent_shift, limit);
+    std::memset(result, 0, sizeof(*result));
+    result->error = rating.error;
+    result->shift = rating.shift;
+    result->ticks = handle->eng->ticks();
+    return rating.valid() ? 1 : 0;
+}
+
 void gpm_ann_digest(const uint8_t* ann, uint8_t* out32) {
     gp::k12_digest(ann, gp::ANN_BYTES, out32, 32);
 }

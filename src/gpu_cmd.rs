@@ -360,6 +360,10 @@ mod imp {
         base_nonce: [u8; 32],
         targets: Vec<u8>,
         anchor: Option<[u8; 32]>,
+        /// Ant parent carried by the lease; absent means the derived root.
+        parent_ann: Option<Vec<u8>>,
+        parent_shift: u32,
+        parent_score: Option<u32>,
         config: EngineConfig,
         count: u64,
     }
@@ -412,6 +416,15 @@ mod imp {
             .filter(|value| !value.is_empty())
             .map(parse_hex32)
             .transpose()?;
+        let parent_ann = task
+            .get("parent_ann")
+            .and_then(|value| value.as_str())
+            .filter(|value| !value.is_empty())
+            .map(|value| hex::decode(value.trim()).context("lease parent_ann is not hex"))
+            .transpose()?;
+        if let Some(parent) = &parent_ann {
+            validate_parent(parent)?;
+        }
         Ok(LeaseInput {
             lease_id: value
                 .get("lease_id")
@@ -423,6 +436,15 @@ mod imp {
             base_nonce: parse_hex32(&field("nonce")?)?,
             targets,
             anchor,
+            parent_ann,
+            parent_shift: task
+                .get("parent_shift")
+                .and_then(|value| value.as_u64())
+                .unwrap_or(0) as u32,
+            parent_score: task
+                .get("parent_score")
+                .and_then(|value| value.as_u64())
+                .map(|value| value as u32),
             config,
             count: value
                 .get("nonce_count")
@@ -432,11 +454,12 @@ mod imp {
     }
 
     fn scan_lease(options: &SearchOptions, path: &std::path::Path, device: usize) -> Result<bool> {
-        use crate::scoring::{Engine, EngineKind};
+        use crate::scoring::{Engine, EngineKind, strictly_better};
         let input = parse_lease(path)?;
-        let anchor = input
-            .anchor
-            .context("a GPU lease scan needs the anchor tick digest")?;
+        if input.parent_ann.is_some() && input.anchor.is_none() {
+            bail!("a parented lease scan needs the anchor tick digest");
+        }
+        let ant = input.anchor.is_some() || input.parent_ann.is_some();
         let devices = gpu::probe().map_err(|error| anyhow!(error))?;
         if !devices.iter().any(|info| info.index == device) {
             bail!("CUDA device {device} does not exist");
@@ -446,23 +469,48 @@ mod imp {
         let targets = engine.targets();
         let (control, output) = engine.control_output();
         let root = engine.root_ann(&input.pubkey);
+        // A lease walks from the parent node it carries; only a root lease
+        // starts from the derived root. Walking an ant lease from the root was
+        // the diagnostic tool's old bug.
+        let (parent_ann, parent_shift): (&[u8], u32) = match &input.parent_ann {
+            Some(ann) => (ann.as_slice(), input.parent_shift),
+            None => (root.as_slice(), 0),
+        };
+        let mut gates: Vec<(u32, u32)> = Vec::new();
+        if let Some(score) = input.parent_score {
+            gates.push((parent_shift, score));
+        }
+        if input.parent_ann.is_some() {
+            let (error, shift) =
+                engine.parent_rating(parent_ann, parent_shift, input.config.shift_limit)?;
+            gates.push((shift, error));
+        }
+        let admissible_now = |shift: u32, error: u32| -> bool {
+            if gates.is_empty() {
+                shift > 0 || error <= input.config.solution_threshold
+            } else {
+                gates.iter().all(|&(parent_shift, parent_error)| {
+                    strictly_better(shift, error, parent_shift, parent_error)
+                })
+            }
+        };
 
         let mut jobs = Vec::new();
         let mut nonces = Vec::new();
         for offset in 0..input.count {
             let mut nonce = input.base_nonce;
             nonce[24..].copy_from_slice(&offset.to_be_bytes());
-            if !is_canonical_nonce(&nonce, true) {
+            if !is_canonical_nonce(&nonce, ant) {
                 continue;
             }
-            let seeds = engine.mutation_seeds(&input.pubkey, &nonce, Some(&anchor));
+            let seeds = engine.mutation_seeds(&input.pubkey, &nonce, input.anchor.as_ref());
             let l = u32::from(nonce[1] & 0x0F);
             let mode = u32::from((nonce[1] >> 4) & 0x03);
             jobs.push(Job::new(
-                &root,
+                parent_ann,
                 seeds,
                 input.config.shift_limit,
-                0,
+                parent_shift,
                 l,
                 u32::from(nonce[2]),
                 mode,
@@ -482,6 +530,9 @@ mod imp {
                 "shift_limit": input.config.shift_limit,
                 "advance_threshold": input.config.advance_threshold,
                 "solution_threshold": input.config.solution_threshold,
+                "parent_shift": parent_shift,
+                "parent_carried": input.parent_ann.is_some(),
+                "parent_gates": gates,
             })
         );
         let mut gpu_handle = Gpu::open(device)?;
@@ -516,7 +567,7 @@ mod imp {
             if better {
                 best = Some(index);
             }
-            if out.valid && (out.shift > 0 || out.error <= input.config.solution_threshold) {
+            if out.valid && admissible_now(out.shift, out.error) {
                 admissible.push(index);
             }
         }
@@ -541,14 +592,17 @@ mod imp {
             .count();
         for index in verify {
             let (offset, nonce) = &nonces[index];
-            let scored = engine.score_from_parent(
-                &root,
-                0,
-                &input.pubkey,
-                nonce,
-                &anchor,
-                input.config.shift_limit,
-            )?;
+            let scored = match input.anchor {
+                Some(anchor) => engine.score_from_parent(
+                    parent_ann,
+                    parent_shift,
+                    &input.pubkey,
+                    nonce,
+                    &anchor,
+                    input.config.shift_limit,
+                )?,
+                None => engine.score(&input.pubkey, nonce)?,
+            };
             let out = &outs[index];
             if out.error != scored.error
                 || out.shift != scored.shift
@@ -592,7 +646,7 @@ mod imp {
                     "ticks": out.ticks,
                     "ann_digest": out_digest(out),
                     "child_hash": format!("{:08x}", child_hash(&out.ann)),
-                    "admissible": out.shift > 0 || out.error <= input.config.solution_threshold,
+                    "admissible": admissible_now(out.shift, out.error),
                 })
             );
             if let Some(directory) = &options.ann_out {

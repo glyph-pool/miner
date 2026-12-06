@@ -509,6 +509,24 @@ Rating Engine::compute_score(const uint8_t pubkey[32], const uint8_t nonce[32], 
     return rating;
 }
 
+Rating Engine::rating_from_parent(const Ann& parent, uint32_t parent_shift, uint32_t limit) {
+    if (limit < 1 || limit > config_.shift_limit || parent_shift > limit) {
+        return Rating::worst();
+    }
+    expand(parent);
+    if (control_ >= POPULATION || output_ >= POPULATION || control_ == output_) {
+        return Rating::worst();
+    }
+    for (std::size_t i = 0; i < LINKS; ++i) {
+        if (cur.wiring[i] >= POPULATION) {
+            return Rating::worst();
+        }
+    }
+    shift = parent_shift;
+    shift_limit = limit;
+    return advance_shift();
+}
+
 Rating Engine::compute_score_from_parent(const Ann& parent, uint32_t parent_shift,
                                          const uint8_t pubkey[32], const uint8_t nonce[32],
                                          const uint8_t anchor[32], uint32_t limit,

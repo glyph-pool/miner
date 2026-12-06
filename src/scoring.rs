@@ -119,6 +119,13 @@ unsafe extern "C" {
         limit: u32,
         result: *mut RawResult,
     ) -> c_int;
+    fn gpm_engine_parent_rating(
+        handle: *mut EngineHandle,
+        parent_ann: *const u8,
+        parent_shift: u32,
+        limit: u32,
+        result: *mut RawResult,
+    ) -> c_int;
     fn gpm_ann_digest(ann: *const u8, out32: *mut u8);
     fn gpm_engine_mutation_seeds(
         handle: *mut EngineHandle,
@@ -437,6 +444,38 @@ impl Engine {
             valid: valid != 0,
         })
     }
+
+    /// The rating of an existing network at `parent_shift`, with no mutations:
+    /// the frame the verifier replays to re-rate a lease parent on this task
+    /// data. A parent the kernel refuses is an error, not a score.
+    pub fn parent_rating(
+        &mut self,
+        parent_ann: &[u8],
+        parent_shift: u32,
+        limit: u32,
+    ) -> Result<(u32, u32)> {
+        if parent_ann.len() != ANN_BYTES {
+            return Err(anyhow!(
+                "parent network must be {ANN_BYTES} bytes, got {}",
+                parent_ann.len()
+            ));
+        }
+        let mut result: RawResult = unsafe { std::mem::zeroed() };
+        // SAFETY: parent_ann has ANN_BYTES and result is a valid out pointer.
+        let valid = unsafe {
+            gpm_engine_parent_rating(
+                self.handle,
+                parent_ann.as_ptr(),
+                parent_shift,
+                limit,
+                &mut result as *mut RawResult,
+            )
+        };
+        if valid == 0 {
+            bail!("the engine refused to rate the parent network");
+        }
+        Ok((result.error, result.shift))
+    }
 }
 
 impl Drop for Engine {
@@ -464,6 +503,13 @@ pub fn parse_hex32(value: &str) -> Result<[u8; 32]> {
     let mut out = [0u8; 32];
     out.copy_from_slice(&bytes);
     Ok(out)
+}
+
+/// A child beats a parent when it advances the shift, or matches the shift
+/// with a lower error. The verifier applies the same rule to the recorded
+/// parent node and to the parent re-rated on this task data.
+pub fn strictly_better(shift: u32, error: u32, parent_shift: u32, parent_error: u32) -> bool {
+    shift > parent_shift || (shift == parent_shift && error < parent_error)
 }
 
 pub fn nonce_l(nonce: &[u8; 32]) -> u8 {
@@ -651,5 +697,66 @@ mod tests {
             assert_eq!(engine.root_ann_digest(&pubkey), expected);
             assert_eq!(engine.root_ann(&pubkey).len(), ANN_BYTES);
         }
+    }
+
+    #[test]
+    fn parent_rating_reproduces_a_stopped_walk() {
+        let Some(dir) = crate::vectors::testdata_dir() else {
+            eprintln!("reference vectors not present; skipping parent rating check");
+            return;
+        };
+        let crate::vectors::Dataset::Ant(chains) =
+            crate::vectors::load(&dir.join("gt_ant_production.csv")).unwrap()
+        else {
+            panic!("expected ant vectors");
+        };
+        let node = chains
+            .iter()
+            .find_map(|chain| chain.nodes.first())
+            .expect("at least one ant node");
+        let mut engine = Engine::new(
+            node.seed,
+            &dir.join("bpp9000.task"),
+            EngineKind::Scalar,
+            EngineConfig::default(),
+        )
+        .unwrap();
+        let parent = engine.root_ann(&node.pubkey);
+        let scored = engine
+            .score_from_parent(
+                &parent,
+                0,
+                &node.pubkey,
+                &node.nonce,
+                &node.anchor,
+                crate::scoring::SHIFT_CAP,
+            )
+            .unwrap();
+        assert!(scored.valid);
+        // The walk stopped at exactly this rating, so rating the produced
+        // network at that shift reproduces it: the verifier's re-rating rule.
+        let (error, shift) = engine
+            .parent_rating(&scored.ann, scored.shift, crate::scoring::SHIFT_CAP)
+            .unwrap();
+        assert_eq!((error, shift), (scored.error, scored.shift));
+    }
+
+    #[test]
+    fn parent_rating_refuses_corrupt_wiring() {
+        let Some(dir) = crate::vectors::testdata_dir() else {
+            eprintln!("reference vectors not present; skipping parent rating check");
+            return;
+        };
+        let mut engine = Engine::new(
+            [0x11u8; 32],
+            &dir.join("bpp9000.task"),
+            EngineKind::Scalar,
+            EngineConfig::default(),
+        )
+        .unwrap();
+        let mut ann = engine.root_ann(&[0x22u8; 32]);
+        ann[0] = 0x00;
+        ann[1] = 0x04; // wiring[0] = 1024, outside the population.
+        assert!(engine.parent_rating(&ann, 0, 168).is_err());
     }
 }
