@@ -1,3 +1,5 @@
+pub mod qli_compat;
+pub mod local_api;
 pub mod api;
 pub mod bench;
 pub mod config;
