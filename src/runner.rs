@@ -32,8 +32,10 @@ const MAX_CANDIDATES_PER_LEASE: usize = 16;
 const INITIAL_POLL_BACKOFF: Duration = Duration::from_secs(2);
 const MAX_POLL_BACKOFF: Duration = Duration::from_secs(30);
 
-/// Report one structured progress event per this many completed nonces.
-const PROGRESS_INTERVAL: u64 = 64;
+/// Report one structured progress event per this many completed nonces. A cold
+/// scalar walk can take minutes, so a fresh install also gets an immediate
+/// start event and one after its first nonce.
+const PROGRESS_INTERVAL: u64 = 8;
 
 /// The native engine keeps one immutable 512 MiB `random2` pool per mining
 /// seed, shared read-only by every engine scoring that seed. Each additional
@@ -2360,7 +2362,7 @@ fn cpu_scan_worker(
             control.observe(None);
         }
         walks += 1;
-        if walks % PROGRESS_INTERVAL == 0 {
+        if walks == 1 || walks % PROGRESS_INTERVAL == 0 {
             report_progress(
                 &request.lease_id,
                 "cpu",
