@@ -386,6 +386,291 @@ __device__ Rating compute_from_current(unsigned int shift_limit, unsigned int l,
     return best;
 }
 
+// Bit-sliced 1024-lane tick. Neuron state lives in two bit planes of 32 words:
+// bit n of plane 1 is set when neuron n's trit is 1, plane 2 when it is 2.
+// Each warp owns one 32-neuron word per pass, so the plane stores need no
+// atomics: the warp's two ballots form the next pair of words.
+//
+// The packed LUT (2 bits per slot, one u64 per neuron) and the wiring are
+// reused from the canonical network, so this variant shares mutation, undo,
+// snapshot and the streaming failure window with the byte-neuron kernel. Only
+// the tick representation differs; the computed trits are identical.
+namespace bitsliced {
+
+constexpr unsigned kPlaneWords = GPU_NEURON_COUNT / 32u;
+
+// Bit n of plane 1 is set when neuron n's trit is 1, plane 2 when it is 2.
+__shared__ unsigned int s_plane1_a[kPlaneWords];
+__shared__ unsigned int s_plane2_a[kPlaneWords];
+__shared__ unsigned int s_plane1_b[kPlaneWords];
+__shared__ unsigned int s_plane2_b[kPlaneWords];
+
+__device__ __forceinline__ void load_planes(unsigned int* plane1, unsigned int* plane2) {
+    const unsigned word = threadIdx.x;
+    if (word < kPlaneWords) {
+        unsigned int one = 0;
+        unsigned int two = 0;
+        for (unsigned bit = 0; bit < 32; ++bit) {
+            const unsigned trit = s_cur.initial[word * 32u + bit];
+            if (trit == 1u) {
+                one |= 1u << bit;
+            } else if (trit == 2u) {
+                two |= 1u << bit;
+            }
+        }
+        plane1[word] = one;
+        plane2[word] = two;
+    }
+}
+
+// Read one trit from the two bit planes.
+__device__ __forceinline__ unsigned plane_trit(const unsigned int* plane1,
+                                               const unsigned int* plane2, unsigned n) {
+    const unsigned word = n >> 5;
+    const unsigned shift = n & 31u;
+    return ((plane1[word] >> shift) & 1u) | (((plane2[word] >> shift) & 1u) << 1);
+}
+
+// One network tick over all 1024 neurons. Thread `tid` owns the neuron
+// `p * 256 + tid` in pass p; the warp's 32 lanes are one contiguous word.
+// Every owner value is a scalar argument: keeping the four-neuron working set
+// in parameters lets the compiler hold it in registers instead of local
+// memory.
+__device__ __forceinline__ void tick(const unsigned int* __restrict__ prev1,
+                                     const unsigned int* __restrict__ prev2,
+                                     unsigned int* __restrict__ next1,
+                                     unsigned int* __restrict__ next2, unsigned w00,
+                                     unsigned w01, unsigned w02, unsigned w10, unsigned w11,
+                                     unsigned w12, unsigned w20, unsigned w21, unsigned w22,
+                                     unsigned w30, unsigned w31, unsigned w32,
+                                     unsigned long long l0, unsigned long long l1,
+                                     unsigned long long l2, unsigned long long l3) {
+    const unsigned lane = threadIdx.x & 31u;
+    const unsigned warp = threadIdx.x >> 5;
+#define BS_TRIT(S)                                                                     \
+    ((((prev1[(S) >> 5] >> ((S) & 31u)) & 1u)) |                                      \
+     ((((prev2[(S) >> 5] >> ((S) & 31u)) & 1u)) << 1))
+#define BS_PASS(P, S0, S1, S2, L)                                                      \
+    do {                                                                               \
+        const unsigned t0 = BS_TRIT(S0);                                                \
+        const unsigned t1 = BS_TRIT(S1);                                                \
+        const unsigned t2 = BS_TRIT(S2);                                                \
+        const unsigned slot = t0 + 3u * t1 + 9u * t2;                                   \
+        const unsigned trit = static_cast<unsigned>(((L) >> (2u * slot)) & 3ULL);       \
+        const unsigned out1 = __ballot_sync(0xffffffffu, (trit & 1u) != 0);             \
+        const unsigned out2 = __ballot_sync(0xffffffffu, (trit >> 1) != 0);             \
+        if (lane == 0) {                                                                \
+            next1[((P) << 3) + warp] = out1;                                            \
+            next2[((P) << 3) + warp] = out2;                                            \
+        }                                                                               \
+    } while (0)
+    BS_PASS(0, w00, w01, w02, l0);
+    BS_PASS(1, w10, w11, w12, l1);
+    BS_PASS(2, w20, w21, w22, l2);
+    BS_PASS(3, w30, w31, w32, l3);
+#undef BS_PASS
+#undef BS_TRIT
+}
+
+// Same control flow as the byte-neuron `advance_shift`; only the tick and the
+// two trit reads (control, output) differ. Every count and window update is
+// kept in the same order.
+__device__ Rating advance_shift(unsigned int advance_threshold, unsigned int shift_limit,
+                                const unsigned char* targets, unsigned int control,
+                                unsigned int output) {
+    const unsigned tid = threadIdx.x;
+    const unsigned b0 = 3u * tid;
+    const unsigned b1 = 3u * (tid + 256u);
+    const unsigned b2 = 3u * (tid + 512u);
+    const unsigned b3 = 3u * (tid + 768u);
+    const unsigned w00 = s_cur.wiring[b0];
+    const unsigned w01 = s_cur.wiring[b0 + 1];
+    const unsigned w02 = s_cur.wiring[b0 + 2];
+    const unsigned w10 = s_cur.wiring[b1];
+    const unsigned w11 = s_cur.wiring[b1 + 1];
+    const unsigned w12 = s_cur.wiring[b1 + 2];
+    const unsigned w20 = s_cur.wiring[b2];
+    const unsigned w21 = s_cur.wiring[b2 + 1];
+    const unsigned w22 = s_cur.wiring[b2 + 2];
+    const unsigned w30 = s_cur.wiring[b3];
+    const unsigned w31 = s_cur.wiring[b3 + 1];
+    const unsigned w32 = s_cur.wiring[b3 + 2];
+    const unsigned long long l0 = s_cur.lut[tid];
+    const unsigned long long l1 = s_cur.lut[tid + 256u];
+    const unsigned long long l2 = s_cur.lut[tid + 512u];
+    const unsigned long long l3 = s_cur.lut[tid + 768u];
+
+    load_planes(s_plane1_a, s_plane2_a);
+    if (tid == 0) {
+        s_failures = 0;
+    }
+    __syncthreads();
+
+    unsigned int* prev1 = s_plane1_a;
+    unsigned int* prev2 = s_plane2_a;
+    unsigned int* next1 = s_plane1_b;
+    unsigned int* next2 = s_plane2_b;
+    unsigned int shift = s_shift;
+    unsigned int counter = 0;
+    unsigned int ticks = 0;
+
+    const unsigned int first_stop = shift + GPU_WINDOW_WIDTH;
+    while (counter < first_stop) {
+        ticks += 1;
+        if (ticks >= GPU_MAX_TICKS) {
+            if (tid == 0) {
+                s_total_ticks += ticks;
+                s_shift = shift;
+            }
+            __syncthreads();
+            return Rating{GPU_INVALID_ERROR, shift};
+        }
+        tick(prev1, prev2, next1, next2, w00, w01, w02, w10, w11, w12, w20, w21, w22,
+             w30, w31, w32, l0, l1, l2, l3);
+        __syncthreads();
+        if (plane_trit(next1, next2, control) != GPU_TRIT_UNKNOWN) {
+            if (tid == 0 && counter >= shift) {
+                const unsigned int mismatch = plane_trit(next1, next2, output) != targets[counter];
+                s_failures += mismatch;
+                ring_set(counter % GPU_WINDOW_WIDTH, mismatch);
+            }
+            counter += 1;
+        }
+        unsigned int* swap1 = prev1;
+        unsigned int* swap2 = prev2;
+        prev1 = next1;
+        prev2 = next2;
+        next1 = swap1;
+        next2 = swap2;
+    }
+    if (tid == 0) {
+        s_total_ticks += ticks;
+    }
+    __syncthreads();
+
+    for (;;) {
+        const unsigned int failure = s_failures;
+        if (failure > advance_threshold || shift >= shift_limit) {
+            if (tid == 0) {
+                s_shift = shift;
+            }
+            __syncthreads();
+            return Rating{failure, shift};
+        }
+        shift += 1;
+        for (;;) {
+            ticks += 1;
+            if (ticks >= GPU_MAX_TICKS) {
+                if (tid == 0) {
+                    s_total_ticks += ticks;
+                    s_shift = shift;
+                }
+                __syncthreads();
+                return Rating{GPU_INVALID_ERROR, shift};
+            }
+            tick(prev1, prev2, next1, next2, w00, w01, w02, w10, w11, w12, w20, w21,
+                 w22, w30, w31, w32, l0, l1, l2, l3);
+            __syncthreads();
+            if (plane_trit(next1, next2, control) != GPU_TRIT_UNKNOWN) {
+                if (tid == 0) {
+                    const unsigned int mismatch = plane_trit(next1, next2, output) != targets[counter];
+                    const unsigned int slot = counter % GPU_WINDOW_WIDTH;
+                    const unsigned int dropped = ring_get(slot);
+                    s_failures = s_failures + mismatch - dropped;
+                    ring_set(slot, mismatch);
+                }
+                counter += 1;
+                unsigned int* swap1 = prev1;
+                unsigned int* swap2 = prev2;
+                prev1 = next1;
+                prev2 = next2;
+                next1 = swap1;
+                next2 = swap2;
+                break;
+            }
+            unsigned int* swap1 = prev1;
+            unsigned int* swap2 = prev2;
+            prev1 = next1;
+            prev2 = next2;
+            next1 = swap1;
+            next2 = swap2;
+        }
+        if (tid == 0) {
+            s_total_ticks += ticks;
+        }
+        __syncthreads();
+    }
+}
+
+__device__ Rating compute_from_current(unsigned int shift_limit, unsigned int l, unsigned int k,
+                                       unsigned int mode, const unsigned long long* seeds,
+                                       unsigned int advance_threshold,
+                                       const unsigned char* targets, unsigned int control,
+                                       unsigned int output, unsigned char* dst) {
+    const unsigned tid = threadIdx.x;
+    Rating cur = advance_shift(advance_threshold, shift_limit, targets, control, output);
+    Rating best = cur;
+    store_state(dst);
+    __syncthreads();
+
+    for (unsigned step = 0; step < GPU_MUTATIONS; ++step) {
+        const unsigned int prev_shift = s_shift;
+        if (tid == 0) {
+            s_delta_count = 0;
+            for (unsigned i = 0; i < l; ++i) {
+                const unsigned index =
+                    (step * GPU_MAX_CHANGES_PER_STEP + i) % GPU_MUTATION_SEEDS;
+                mutate(mode, seeds[index]);
+            }
+        }
+        __syncthreads();
+
+        const Rating r =
+            advance_shift(advance_threshold, shift_limit, targets, control, output);
+        if (tid == 0) {
+            s_rollback = 0;
+            s_snapshot = 0;
+            if (step < k) {
+                if (rating_valid(r) && r.error >= cur.error) {
+                    cur = r;
+                } else {
+                    s_rollback = 1;
+                }
+            } else {
+                if (rating_valid(r) && !better(cur, r)) {
+                    cur = r;
+                } else {
+                    s_rollback = 1;
+                }
+                if (rating_valid(cur) && !better(best, cur)) {
+                    best = cur;
+                    s_snapshot = 1;
+                }
+            }
+        }
+        __syncthreads();
+        if (s_rollback != 0) {
+            if (tid == 0) {
+                undo_mutations(mode, s_delta_count);
+                s_shift = prev_shift;
+            }
+        }
+        __syncthreads();
+        if (s_snapshot != 0) {
+            store_state(dst);
+        }
+        __syncthreads();
+    }
+
+    if (tid == 0) {
+        s_shift = best.shift;
+    }
+    __syncthreads();
+    return best;
+}
+
+}  // namespace bitsliced
+
 }  // namespace
 
 // One block per job. Layout (all device buffers):
@@ -431,6 +716,57 @@ extern "C" __global__ void __launch_bounds__(256, 5) walk_kernel(const unsigned 
 
     const Rating best = compute_from_current(fields[0], fields[2], fields[3], fields[4], seeds,
                                              advance_threshold, targets, control, output, dst);
+
+    unsigned int* result = out_fields + job * 4u;
+    if (tid == 0) {
+        result[0] = best.error;
+        result[1] = best.shift;
+        result[2] = rating_valid(best) ? 1u : 0u;
+        result[3] = s_total_ticks;
+    }
+}
+
+// Bit-sliced variant of the same walk. The job layout, mutation stream, undo
+// log and exported network are identical; only the neuron tick representation
+// changes. Selected explicitly by the host, never by default.
+extern "C" __global__ void __launch_bounds__(256, 4)
+walk_kernel_bitsliced(const unsigned char* __restrict__ jobs_ann,
+                      const unsigned int* __restrict__ job_fields,
+                      const unsigned long long* __restrict__ job_seeds,
+                      unsigned char* __restrict__ out_ann,
+                      unsigned int* __restrict__ out_fields,
+                      const unsigned char* __restrict__ targets, unsigned int control,
+                      unsigned int output, unsigned int advance_threshold) {
+    const unsigned tid = threadIdx.x;
+    const unsigned job = blockIdx.x;
+    const unsigned char* ann = jobs_ann + static_cast<unsigned long long>(job) * GPU_ANN_BYTES;
+    const unsigned int* fields = job_fields + job * 6u;
+    const unsigned long long* seeds =
+        job_seeds + static_cast<unsigned long long>(job) * GPU_MUTATION_SEEDS;
+    unsigned char* dst = out_ann + static_cast<unsigned long long>(job) * GPU_ANN_BYTES;
+
+    for (unsigned i = tid; i < GPU_LINKS; i += kThreads) {
+        s_cur.wiring[i] = static_cast<unsigned short>(ann[2 * i]) |
+                          (static_cast<unsigned short>(ann[2 * i + 1]) << 8);
+    }
+    for (unsigned n = tid; n < GPU_NEURON_COUNT; n += kThreads) {
+        s_cur.initial[n] = ann[GPU_LINKS * 2 + n];
+        const unsigned base = GPU_LINKS * 2 + GPU_NEURON_COUNT + n * GPU_LUT_SIZE;
+        unsigned long long packed = 0;
+        for (unsigned j = 0; j < GPU_LUT_SIZE; ++j) {
+            packed |= static_cast<unsigned long long>(ann[base + j]) << (2u * j);
+        }
+        s_cur.lut[n] = packed;
+    }
+    if (tid == 0) {
+        s_shift = fields[1];
+        s_total_ticks = 0;
+    }
+    __syncthreads();
+
+    const Rating best = bitsliced::compute_from_current(
+        fields[0], fields[2], fields[3], fields[4], seeds, advance_threshold, targets, control,
+        output, dst);
 
     unsigned int* result = out_fields + job * 4u;
     if (tid == 0) {
