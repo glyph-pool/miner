@@ -214,7 +214,10 @@ struct Avx2Kernel {
         }
     }
 
-    static void tick(simd::Batch& b) {
+    // Full-width (64-lane) tick. WIRING selects the production path: no LUT
+    // fixups and a branch that skips patching clean neurons entirely.
+    template <bool WIRING>
+    static inline __attribute__((always_inline)) void tick_full(simd::Batch& b) {
         const WalkState& base = *b.base_state;
         const uint8_t (*now)[simd::LANES] = b.now;
         uint8_t (*wip)[simd::LANES] = b.wip;
@@ -232,22 +235,26 @@ struct Avx2Kernel {
             const unsigned* wh = wire_head + n * NEIGHBORS;
 
             __m256i a0, a1, a2, b0, b1, b2;
-            {
-                const unsigned s = w[0];
-                a0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(now[s]));
-                b0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(now[s] + 32));
+            if (WIRING && !b.dirty_neurons[n]) {
+                const unsigned s0 = w[0], s1 = w[1], s2 = w[2];
+                a0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(now[s0]));
+                b0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(now[s0] + 32));
+                a1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(now[s1]));
+                b1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(now[s1] + 32));
+                a2 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(now[s2]));
+                b2 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(now[s2] + 32));
+            } else {
+                const unsigned s0 = w[0];
+                a0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(now[s0]));
+                b0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(now[s0] + 32));
                 patch_slot(b, now, wh[0], a0, b0);
-            }
-            {
-                const unsigned s = w[1];
-                a1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(now[s]));
-                b1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(now[s] + 32));
+                const unsigned s1 = w[1];
+                a1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(now[s1]));
+                b1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(now[s1] + 32));
                 patch_slot(b, now, wh[1], a1, b1);
-            }
-            {
-                const unsigned s = w[2];
-                a2 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(now[s]));
-                b2 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(now[s] + 32));
+                const unsigned s2 = w[2];
+                a2 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(now[s2]));
+                b2 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(now[s2] + 32));
                 patch_slot(b, now, wh[2], a2, b2);
             }
 
@@ -256,34 +263,110 @@ struct Avx2Kernel {
             const __m256i th = _mm256_broadcastsi128_si256(
                 _mm_loadu_si128(reinterpret_cast<const __m128i*>(b.tab + n * 32 + 16)));
 
-            __m256i idx0 = _mm256_add_epi8(
+            const __m256i idx0 = _mm256_add_epi8(
                 a0, _mm256_add_epi8(_mm256_shuffle_epi8(mul3, a1),
                                     _mm256_shuffle_epi8(mul9, a2)));
-            __m256i idx1 = _mm256_add_epi8(
+            const __m256i idx1 = _mm256_add_epi8(
                 b0, _mm256_add_epi8(_mm256_shuffle_epi8(mul3, b1),
                                     _mm256_shuffle_epi8(mul9, b2)));
-            for (unsigned k = 0; k < 2; ++k) {
-                const __m256i idx = k ? idx1 : idx0;
-                __m256i lo = _mm256_shuffle_epi8(tl, idx);
-                __m256i hi = _mm256_shuffle_epi8(th, idx);
-                const __m256i sel = _mm256_cmpgt_epi8(idx, fifteen);
-                __m256i out = _mm256_blendv_epi8(lo, hi, sel);
-                for (unsigned h = lut_head[n]; h;) {
-                    const simd::LutFix& fix = b.lut[h - 1];
-                    h = fix.next >= 0 ? static_cast<unsigned>(fix.next) + 1 : 0;
-                    const __m256i eq =
-                        _mm256_cmpeq_epi8(idx, _mm256_set1_epi8(static_cast<char>(fix.entry)));
-                    const __m256i m = _mm256_and_si256(
-                        eq, _mm256_loadu_si256(
-                                reinterpret_cast<const __m256i*>(fix.mask_bytes[k])));
-                    out = _mm256_blendv_epi8(
-                        out, _mm256_set1_epi8(static_cast<char>(fix.value)), m);
+            __m256i out0 = _mm256_blendv_epi8(
+                _mm256_shuffle_epi8(tl, idx0), _mm256_shuffle_epi8(th, idx0),
+                _mm256_cmpgt_epi8(idx0, fifteen));
+            __m256i out1 = _mm256_blendv_epi8(
+                _mm256_shuffle_epi8(tl, idx1), _mm256_shuffle_epi8(th, idx1),
+                _mm256_cmpgt_epi8(idx1, fifteen));
+            if (!WIRING) {
+                for (unsigned k = 0; k < 2; ++k) {
+                    const __m256i idx = k ? idx1 : idx0;
+                    __m256i out = k ? out1 : out0;
+                    for (unsigned h = lut_head[n]; h;) {
+                        const simd::LutFix& fix = b.lut[h - 1];
+                        h = fix.next >= 0 ? static_cast<unsigned>(fix.next) + 1 : 0;
+                        const __m256i eq = _mm256_cmpeq_epi8(
+                            idx, _mm256_set1_epi8(static_cast<char>(fix.entry)));
+                        const __m256i m = _mm256_and_si256(
+                            eq, _mm256_loadu_si256(
+                                    reinterpret_cast<const __m256i*>(fix.mask_bytes[k])));
+                        out = _mm256_blendv_epi8(
+                            out, _mm256_set1_epi8(static_cast<char>(fix.value)), m);
+                    }
+                    if (k) {
+                        out1 = out;
+                    } else {
+                        out0 = out;
+                    }
                 }
-                _mm256_storeu_si256(reinterpret_cast<__m256i*>(wip[n] + 32 * k), out);
             }
+            _mm256_storeu_si256(reinterpret_cast<__m256i*>(wip[n]), out0);
+            _mm256_storeu_si256(reinterpret_cast<__m256i*>(wip[n] + 32), out1);
         }
         b.now = wip;
         b.wip = const_cast<uint8_t (*)[simd::LANES]>(now);
+    }
+
+    // Half-width (32-lane) wiring tick: one vector per neuron. Only lanes
+    // 0..31 are advanced; the caller keeps the rest of the batch inactive.
+    static inline __attribute__((always_inline)) void tick_half(simd::Batch& b) {
+        const WalkState& base = *b.base_state;
+        const uint8_t (*now)[simd::LANES] = b.now;
+        uint8_t (*wip)[simd::LANES] = b.wip;
+        const __m256i fifteen = _mm256_set1_epi8(15);
+        const __m256i mul3 = _mm256_set1_epi64x(0x15120F0C09060300LL);
+        const __m256i mul9 = _mm256_set1_epi64x(0x3F362D241B120900LL);
+        const uint32_t* wiring = base.wiring;
+        const unsigned* wire_head = b.wire_head;
+
+        for (unsigned n = 0; n < POPULATION; ++n) {
+            const unsigned* w = wiring + n * NEIGHBORS;
+            const unsigned* wh = wire_head + n * NEIGHBORS;
+            __m256i a0, a1, a2;
+            if (!b.dirty_neurons[n]) {
+                const unsigned s0 = w[0], s1 = w[1], s2 = w[2];
+                a0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(now[s0]));
+                a1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(now[s1]));
+                a2 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(now[s2]));
+            } else {
+                __m256i* rows[NEIGHBORS] = {&a0, &a1, &a2};
+                for (unsigned r = 0; r < NEIGHBORS; ++r) {
+                    const unsigned s = w[r];
+                    *rows[r] = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(now[s]));
+                    for (unsigned h = wh[r]; h;) {
+                        const simd::WireFix& fix = b.wire[h - 1];
+                        h = fix.next >= 0 ? static_cast<unsigned>(fix.next) + 1 : 0;
+                        *rows[r] = _mm256_blendv_epi8(
+                            *rows[r],
+                            _mm256_loadu_si256(reinterpret_cast<const __m256i*>(now[fix.alt])),
+                            _mm256_loadu_si256(
+                                reinterpret_cast<const __m256i*>(fix.mask_bytes[0])));
+                    }
+                }
+            }
+            const __m256i tl = _mm256_broadcastsi128_si256(
+                _mm_loadu_si128(reinterpret_cast<const __m128i*>(b.tab + n * 32)));
+            const __m256i th = _mm256_broadcastsi128_si256(
+                _mm_loadu_si128(reinterpret_cast<const __m128i*>(b.tab + n * 32 + 16)));
+            const __m256i idx0 = _mm256_add_epi8(
+                a0, _mm256_add_epi8(_mm256_shuffle_epi8(mul3, a1),
+                                    _mm256_shuffle_epi8(mul9, a2)));
+            const __m256i out0 = _mm256_blendv_epi8(
+                _mm256_shuffle_epi8(tl, idx0), _mm256_shuffle_epi8(th, idx0),
+                _mm256_cmpgt_epi8(idx0, fifteen));
+            _mm256_storeu_si256(reinterpret_cast<__m256i*>(wip[n]), out0);
+        }
+        b.now = wip;
+        b.wip = const_cast<uint8_t (*)[simd::LANES]>(now);
+    }
+
+    static void tick(simd::Batch& b) {
+        if (b.mode == MODE_WIRING) {
+            if (b.active_lanes <= 32) {
+                tick_half(b);
+            } else {
+                tick_full<true>(b);
+            }
+        } else {
+            tick_full<false>(b);
+        }
     }
 };
 
