@@ -6,7 +6,9 @@
 //! `glyph-pool-miner selfcheck --all` replays the full set. Both use the
 //! current `core/test/data` goldens, which carry `shift` and `childAnnHash`.
 
-use glyph_pool_miner::scoring::{Engine, EngineConfig, EngineKind, SHIFT_CAP, ann_digest};
+use glyph_pool_miner::scoring::{
+    Engine, EngineConfig, EngineKind, SHIFT_CAP, ann_digest, avx2_available, avx512_available,
+};
 use glyph_pool_miner::vectors::{self, Dataset, testdata_dir};
 
 #[test]
@@ -78,5 +80,42 @@ fn reference_rows_score_exactly() {
         let digest = ann_digest(&scored.ann);
         let got = u32::from_le_bytes([digest[0], digest[1], digest[2], digest[3]]);
         assert_eq!(got, expected, "chain {} ANN mismatch", chain.id);
+
+        // Every vector kernel must reproduce the same rating and best ANN
+        // bytes: the batch walk (score_from_parent) and the per-frame parent
+        // rating both replay this walk.
+        for kind in [EngineKind::Avx2, EngineKind::Avx512] {
+            if kind == EngineKind::Avx2 && !avx2_available() {
+                continue;
+            }
+            if kind == EngineKind::Avx512 && !avx512_available() {
+                continue;
+            }
+            let mut vector = Engine::new(node.seed, &task, kind, EngineConfig::default()).unwrap();
+            let vector_parent = vector.root_ann(&node.pubkey);
+
+            let base = engine.parent_rating(&parent, 0, SHIFT_CAP).unwrap();
+            let vector_base = vector.parent_rating(&vector_parent, 0, SHIFT_CAP).unwrap();
+            assert_eq!(vector_base, base, "{kind:?} parent rating");
+
+            let scored = vector
+                .score_from_parent(
+                    &vector_parent,
+                    0,
+                    &node.pubkey,
+                    &node.nonce,
+                    &node.anchor,
+                    SHIFT_CAP,
+                )
+                .unwrap();
+            assert!(scored.valid, "{kind:?} walk timed out");
+            assert_eq!(scored.error, node.score, "{kind:?} score mismatch");
+            if let Some(shift) = node.shift {
+                assert_eq!(scored.shift, shift, "{kind:?} shift mismatch");
+            }
+            let digest = ann_digest(&scored.ann);
+            let got = u32::from_le_bytes([digest[0], digest[1], digest[2], digest[3]]);
+            assert_eq!(got, expected, "{kind:?} ANN mismatch");
+        }
     }
 }

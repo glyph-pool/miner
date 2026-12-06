@@ -2,11 +2,13 @@
 
 `native/k12_impl.inc` is copied verbatim from Qubic's `Qiner/src/K12AndKeyUtil.h`
 (lines 1-549: Keccak-p[1600,12] and KangarooTwelve). It is distributed under the
-Anti-Military License reproduced below. `native/bpp9000.cpp` and
-`native/avx2.cpp` re-implement the bpp9000 walk defined by
+Anti-Military License reproduced below. `native/bpp9000.cpp`,
+`native/avx2.cpp`, `native/avx512.cpp` and `native/batch_simd.hpp` re-implement
+the bpp9000 walk and the public CPU fast paths defined by
 `Qiner/src/score_bpp9000.h`, `rating.h`, `task_file.h` and `score_common.h`
-(also Anti-Military License); they contain no FourQ or key code and no node
-globals.
+(also Anti-Military License): the bit-sliced neuron tick and the
+mutation-parallel speculative walk. They contain no FourQ or key code and no
+node globals.
 
 Upstream: https://github.com/qubic/core (Qiner and core trees).
 

@@ -32,6 +32,11 @@ static_assert(gp::MODE_LUT == GPU_MODE_LUT, "gpu params drift: mode lut");
 
 namespace gp {
 
+// Mutation-parallel walk kernels (avx2.cpp / avx512.cpp). They take over the
+// whole 1000-step walk; the per-frame entry points stay for parent rating.
+Rating compute_from_current_avx2(Engine& engine, unsigned l, uint64_t k, uint8_t mode);
+Rating compute_from_current_avx512(Engine& engine, unsigned l, uint64_t k, uint8_t mode);
+
 // One immutable random2 pool per mining seed. The reference core builds one
 // pool per epoch/seed and shares it read-only; every engine scoring that epoch
 // points at the same bytes instead of rebuilding and retaining 512 MiB each.
@@ -69,9 +74,14 @@ bool avx2_available() {
 
 bool avx512_available() {
 #if defined(__x86_64__) || defined(__i386__)
+    // The AVX-512 kernels use VBMI (vpermb/vpermi2b), GFNI (bit transpose),
+    // and VL; F+BW alone (Skylake-X) is not enough.
     __builtin_cpu_init();
     return __builtin_cpu_supports("avx512f") != 0 &&
-           __builtin_cpu_supports("avx512bw") != 0;
+           __builtin_cpu_supports("avx512bw") != 0 &&
+           __builtin_cpu_supports("avx512vl") != 0 &&
+           __builtin_cpu_supports("avx512vbmi") != 0 &&
+           __builtin_cpu_supports("gfni") != 0;
 #else
     return false;
 #endif
@@ -179,12 +189,15 @@ bool config_is_valid(const Config& config, std::string* error) {
 Engine::Engine(const uint8_t seed[32], EngineKind kind, const Config& config)
     : kind_(kind), config_(config) {
     if (kind_ == EngineKind::Auto) {
-        // Both vector paths are parity-checked against the scalar oracle, but
-        // neither is faster on every host: on the reference host (Zen 3) the
-        // AVX2 gather kernel measures slower per frame than the scalar loop and
-        // AVX-512 is untested there. Auto therefore stays on the scalar oracle;
-        // EngineKind::Avx2/EngineKind::Avx512 remain explicit selections.
-        kind_ = EngineKind::Scalar;
+        // Widest exact kernel this CPU can run: AVX-512 (VBMI+GFNI) when
+        // available, else AVX2, else the scalar oracle.
+        if (avx512_available()) {
+            kind_ = EngineKind::Avx512;
+        } else if (avx2_available()) {
+            kind_ = EngineKind::Avx2;
+        } else {
+            kind_ = EngineKind::Scalar;
+        }
     }
     if (kind_ == EngineKind::Avx512 && !avx512_available()) {
         kind_ = avx2_available() ? EngineKind::Avx2 : EngineKind::Scalar;
@@ -488,6 +501,14 @@ Rating Engine::advance_shift() {
 }
 
 Rating Engine::compute_from_current(unsigned l, uint64_t k, uint8_t mode) {
+    if (l >= 1 && l <= MAX_CHANGES_PER_STEP && mode >= MODE_START && mode <= MODE_LUT) {
+        if (kind_ == EngineKind::Avx512) {
+            return compute_from_current_avx512(*this, l, k, mode);
+        }
+        if (kind_ == EngineKind::Avx2) {
+            return compute_from_current_avx2(*this, l, k, mode);
+        }
+    }
     Rating cur = advance_shift();
     Rating best = cur;
     snapshot_best();
