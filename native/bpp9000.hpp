@@ -121,7 +121,7 @@ struct WalkState {
 
 class Engine {
 public:
-    // `kind` selects the tick kernel; Auto picks AVX2 when the CPU supports it.
+    // `kind` selects the tick kernel; Auto stays on the scalar oracle.
     Engine(const uint8_t seed[32], EngineKind kind, const Config& config);
     ~Engine();
     Engine(const Engine&) = delete;

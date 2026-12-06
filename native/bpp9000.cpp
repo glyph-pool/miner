@@ -142,11 +142,12 @@ bool config_is_valid(const Config& config, std::string* error) {
 Engine::Engine(const uint8_t seed[32], EngineKind kind, const Config& config)
     : kind_(kind), config_(config) {
     if (kind_ == EngineKind::Auto) {
-        // Prefer the widest vector kernel when the CPU supports it; both
-        // vector paths are parity-checked against the scalar oracle.
-        kind_ = avx512_available()
-                    ? EngineKind::Avx512
-                    : (avx2_available() ? EngineKind::Avx2 : EngineKind::Scalar);
+        // Both vector paths are parity-checked against the scalar oracle, but
+        // neither is faster on every host: on the reference host (Zen 3) the
+        // AVX2 gather kernel measures slower per frame than the scalar loop and
+        // AVX-512 is untested there. Auto therefore stays on the scalar oracle;
+        // EngineKind::Avx2/EngineKind::Avx512 remain explicit selections.
+        kind_ = EngineKind::Scalar;
     }
     if (kind_ == EngineKind::Avx512 && !avx512_available()) {
         kind_ = avx2_available() ? EngineKind::Avx2 : EngineKind::Scalar;
