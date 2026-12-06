@@ -3,8 +3,12 @@
 #include "gpu/params.h"
 #include "k12.h"
 
+#include <array>
 #include <cstdio>
 #include <cstring>
+#include <map>
+#include <memory>
+#include <mutex>
 
 // The CUDA device build cannot include this header (its PTX build has no host
 // compiler); params.h mirrors the layout constants. A drift fails every build.
@@ -27,6 +31,15 @@ static_assert(gp::MODE_WIRING == GPU_MODE_WIRING, "gpu params drift: mode wiring
 static_assert(gp::MODE_LUT == GPU_MODE_LUT, "gpu params drift: mode lut");
 
 namespace gp {
+
+// One immutable random2 pool per mining seed. The reference core builds one
+// pool per epoch/seed and shares it read-only; every engine scoring that epoch
+// points at the same bytes instead of rebuilding and retaining 512 MiB each.
+struct Pool {
+    // Uninitialised on purpose: build_pool writes every byte.
+    std::unique_ptr<uint8_t[]> bytes{new uint8_t[POOL_BYTES]};
+};
+
 namespace {
 
 void store64(uint8_t* out, uint64_t value) { std::memcpy(out, &value, sizeof(value)); }
@@ -76,6 +89,30 @@ void build_pool(const uint8_t seed[32], uint8_t* pool) {
         std::memcpy(pool + off, state, sizeof(state));
     }
 }
+
+namespace {
+
+// Build the pool at most once per seed per process. The weak entry means a
+// seed's pool is released with its last engine instead of pinning 512 MiB.
+std::shared_ptr<const Pool> shared_pool(const uint8_t seed[32]) {
+    static std::mutex mutex;
+    static std::map<std::array<uint8_t, 32>, std::weak_ptr<const Pool>> cache;
+    std::array<uint8_t, 32> key;
+    std::memcpy(key.data(), seed, sizeof(key));
+    std::lock_guard<std::mutex> lock(mutex);
+    const auto found = cache.find(key);
+    if (found != cache.end()) {
+        if (std::shared_ptr<const Pool> live = found->second.lock()) {
+            return live;
+        }
+    }
+    auto pool = std::make_shared<Pool>();
+    build_pool(seed, pool->bytes.get());
+    cache[key] = pool;
+    return pool;
+}
+
+}  // namespace
 
 void random2(const uint8_t seed[32], const uint8_t* pool, uint8_t* out, std::size_t out_len) {
     uint32_t x[8];
@@ -155,13 +192,14 @@ Engine::Engine(const uint8_t seed[32], EngineKind kind, const Config& config)
     if (kind_ == EngineKind::Avx2 && !avx2_available()) {
         kind_ = EngineKind::Scalar;
     }
-    pool.resize(POOL_BYTES);
-    build_pool(seed, pool.data());
+    pool_ = shared_pool(seed);
     derive_control_output(seed);
     targets_.assign(SEQUENCE_LENGTH, 0);
 }
 
 Engine::~Engine() = default;
+
+const uint8_t* Engine::pool_data() const { return pool_->bytes.get(); }
 
 const char* Engine::kernel_name() const {
     switch (kind_) {
@@ -175,7 +213,7 @@ void Engine::derive_control_output(const uint8_t digest[32]) {
     uint8_t seed_hash[32];
     k12_digest(digest, 32, seed_hash, 32);
     uint64_t material[8] = {0};
-    random2(seed_hash, pool.data(), reinterpret_cast<uint8_t*>(material), sizeof(material));
+    random2(seed_hash, pool_data(), reinterpret_cast<uint8_t*>(material), sizeof(material));
     control_ = static_cast<uint32_t>(material[0] % POPULATION);
     uint32_t output = static_cast<uint32_t>(material[1] % POPULATION);
     if (output == control_) {
@@ -268,7 +306,7 @@ bool Engine::load_targets(const uint8_t* targets, std::size_t count, std::string
 void Engine::derive_root_material(const uint8_t seed[32], RootMaterial& root) {
     uint8_t root_hash[32];
     k12_digest(seed, 32, root_hash, 32);
-    random2(root_hash, pool.data(), reinterpret_cast<uint8_t*>(&root), sizeof(root));
+    random2(root_hash, pool_data(), reinterpret_cast<uint8_t*>(&root), sizeof(root));
 }
 
 void Engine::apply_root_material(const RootMaterial& root) {
@@ -312,7 +350,7 @@ void Engine::mutation_seeds_into(const uint8_t pubkey[32], const uint8_t nonce[3
     }
     uint8_t search_hash[32];
     k12_digest(combined, combined_size, search_hash, 32);
-    random2(search_hash, pool.data(), reinterpret_cast<uint8_t*>(out),
+    random2(search_hash, pool_data(), reinterpret_cast<uint8_t*>(out),
             sizeof(uint64_t) * MUTATION_SEEDS);
 }
 

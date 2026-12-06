@@ -8,6 +8,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -119,6 +120,10 @@ struct WalkState {
     uint8_t lut[LUT_CELLS];
 };
 
+// Immutable random2 pool for one mining seed. Engines that score the same
+// epoch share one instance instead of each rebuilding 512 MiB.
+struct Pool;
+
 class Engine {
 public:
     // `kind` selects the tick kernel; Auto stays on the scalar oracle.
@@ -138,6 +143,8 @@ public:
     uint32_t control_index() const { return control_; }
     uint32_t output_index() const { return output_; }
     const uint8_t* targets() const { return targets_.data(); }
+    // The immutable random2 pool this engine reads; shared per mining seed.
+    const uint8_t* pool_data() const;
 
     // Root network for one identity.
     void derive_root_ann(const uint8_t pubkey[32], Ann& out);
@@ -164,7 +171,6 @@ public:
     uint64_t ticks() const { return ticks_; }
 
     // Scoring scratch and state, public for the tick kernels.
-    std::vector<uint8_t> pool;
     // Four bytes of pad let the AVX2 gather read a 32-bit window past the end.
     uint8_t neuron_out[NEURON_COUNT + 8];
     uint8_t neuron_prev[NEURON_COUNT + 8];
@@ -193,6 +199,7 @@ public:
 private:
     EngineKind kind_;
     Config config_;
+    std::shared_ptr<const Pool> pool_;
     std::vector<uint8_t> targets_;
     void derive_control_output(const uint8_t digest[32]);
     void apply_root_material(const RootMaterial& root);

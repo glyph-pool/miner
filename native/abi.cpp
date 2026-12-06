@@ -1,5 +1,6 @@
 // C ABI for the bpp9000 scoring engine. Rust owns leases, I/O and scheduling;
-// the engine owns the pool and the walk, and allocates nothing after init.
+// the engine owns the walk and shares one immutable pool per seed across every
+// engine in the process, allocating nothing else after init.
 #include "bpp9000.hpp"
 
 #include <cstdio>
