@@ -5,6 +5,7 @@ pub mod bench;
 pub mod config;
 pub mod gpu_cmd;
 pub mod gpu_scan;
+pub mod jetski_compat;
 pub mod runner;
 pub mod score;
 pub mod scoring;
