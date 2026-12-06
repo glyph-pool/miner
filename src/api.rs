@@ -1,6 +1,7 @@
 use anyhow::{Context, Result, anyhow, bail};
 use reqwest::{Client, RequestBuilder, Response, StatusCode};
 use serde::{Deserialize, Serialize};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use tokio::sync::Mutex;
@@ -223,18 +224,29 @@ pub enum SubmitOutcome {
 }
 
 /// Minimal HTTP client for the demo worker protocol.
+///
+/// Clones share the WebSocket handles and transport state, so one process
+/// still uses at most one upstream socket even when submissions run in
+/// parallel.
+#[derive(Clone)]
 pub struct Api {
     client: Client,
     gateway: String,
     /// Cleared permanently (for this process) after the first WebSocket
     /// handshake or request failure, so the worker falls back to HTTP.
-    websocket: AtomicBool,
+    websocket: Arc<AtomicBool>,
     /// Cleared after the binary stream fails; the legacy JSON WebSocket is
     /// then tried before HTTP.
-    binary_websocket: AtomicBool,
-    ws_binary: Mutex<Option<BinaryWsClient>>,
-    ws: Mutex<Option<WsClient>>,
+    binary_websocket: Arc<AtomicBool>,
+    /// Idle WebSocket clients. A pool instead of one shared socket lets
+    /// concurrent candidate submissions overlap their verifier replays; the
+    /// protocol is request/response per socket.
+    ws_binary: Arc<Mutex<Vec<BinaryWsClient>>>,
+    ws: Arc<Mutex<Vec<WsClient>>>,
 }
+
+/// Upper bound on idle sockets, matching the submission concurrency cap.
+const MAX_WS_CONNECTIONS: usize = 16;
 
 impl Api {
     pub fn new(gateway: impl Into<String>) -> Result<Self> {
@@ -255,10 +267,10 @@ impl Api {
         Ok(Self {
             client,
             gateway,
-            websocket: AtomicBool::new(websocket),
-            binary_websocket: AtomicBool::new(websocket),
-            ws_binary: Mutex::new(None),
-            ws: Mutex::new(None),
+            websocket: Arc::new(AtomicBool::new(websocket)),
+            binary_websocket: Arc::new(AtomicBool::new(websocket)),
+            ws_binary: Arc::new(Mutex::new(Vec::new())),
+            ws: Arc::new(Mutex::new(Vec::new())),
         })
     }
 
@@ -303,33 +315,43 @@ impl Api {
         format!("{}{path}", self.gateway)
     }
 
-    async fn binary_ws_pull(&self, token: &str, max_leases: usize) -> Result<PullResult> {
-        let mut guard = self.ws_binary.lock().await;
-        if guard.is_none() {
-            *guard = Some(BinaryWsClient::connect(&self.gateway, token).await?);
+    async fn take_binary_ws(&self, token: &str) -> Result<BinaryWsClient> {
+        if let Some(client) = self.ws_binary.lock().await.pop() {
+            return Ok(client);
         }
-        let value = match guard
-            .as_mut()
-            .expect("binary ws connected")
-            .pull(max_leases)
-            .await
-        {
-            Ok(value) => value,
-            Err(error) => {
-                *guard = None;
-                return Err(error);
-            }
-        };
-        let Some(value) = value else {
+        BinaryWsClient::connect(&self.gateway, token).await
+    }
+
+    async fn put_binary_ws(&self, client: BinaryWsClient) {
+        let mut pool = self.ws_binary.lock().await;
+        if pool.len() < MAX_WS_CONNECTIONS {
+            pool.push(client);
+        }
+    }
+
+    async fn take_ws(&self, token: &str) -> Result<WsClient> {
+        if let Some(client) = self.ws.lock().await.pop() {
+            return Ok(client);
+        }
+        WsClient::connect(&self.gateway, token).await
+    }
+
+    async fn put_ws(&self, client: WsClient) {
+        let mut pool = self.ws.lock().await;
+        if pool.len() < MAX_WS_CONNECTIONS {
+            pool.push(client);
+        }
+    }
+
+    async fn binary_ws_pull(&self, token: &str, max_leases: usize) -> Result<PullResult> {
+        let mut client = self.take_binary_ws(token).await?;
+        let Some(value) = client.pull(max_leases).await? else {
+            self.put_binary_ws(client).await;
             return Ok(PullResult::NoLease);
         };
-        match serde_json::from_value(value) {
-            Ok(lease) => Ok(PullResult::Lease(lease)),
-            Err(error) => {
-                *guard = None;
-                Err(error).context("invalid binary lease frame")
-            }
-        }
+        let lease = serde_json::from_value(value).context("invalid binary lease frame")?;
+        self.put_binary_ws(client).await;
+        Ok(PullResult::Lease(lease))
     }
 
     async fn binary_ws_submit(
@@ -337,55 +359,20 @@ impl Api {
         token: &str,
         candidate: &CandidateRequest,
     ) -> Result<SubmitOutcome> {
-        let mut guard = self.ws_binary.lock().await;
-        if guard.is_none() {
-            *guard = Some(BinaryWsClient::connect(&self.gateway, token).await?);
-        }
-        let value = match guard
-            .as_mut()
-            .expect("binary ws connected")
-            .submit(&serde_json::to_value(candidate)?)
-            .await
-        {
-            Ok(value) => value,
-            Err(error) => {
-                *guard = None;
-                return Err(error);
-            }
-        };
-        match serde_json::from_value::<CandidateResponse>(value) {
-            Ok(response) => Ok(response.into_outcome()),
-            Err(error) => {
-                *guard = None;
-                Err(error).context("invalid binary verdict frame")
-            }
-        }
+        let mut client = self.take_binary_ws(token).await?;
+        let value = client.submit(&serde_json::to_value(candidate)?).await?;
+        let response: CandidateResponse =
+            serde_json::from_value(value).context("invalid binary verdict frame")?;
+        self.put_binary_ws(client).await;
+        Ok(response.into_outcome())
     }
 
     async fn ws_submit(&self, token: &str, candidate: &CandidateRequest) -> Result<SubmitOutcome> {
-        let mut guard = self.ws.lock().await;
-        if guard.is_none() {
-            *guard = Some(WsClient::connect(&self.gateway, token).await?);
-        }
-        let value = match guard
-            .as_mut()
-            .expect("ws connected")
-            .submit(serde_json::to_value(candidate)?)
-            .await
-        {
-            Ok(value) => value,
-            Err(error) => {
-                *guard = None;
-                return Err(error);
-            }
-        };
-        let response: CandidateResponse = match serde_json::from_value(value) {
-            Ok(response) => response,
-            Err(error) => {
-                *guard = None;
-                return Err(error).context("invalid verdict frame");
-            }
-        };
+        let mut client = self.take_ws(token).await?;
+        let value = client.submit(serde_json::to_value(candidate)?).await?;
+        let response: CandidateResponse =
+            serde_json::from_value(value).context("invalid verdict frame")?;
+        self.put_ws(client).await;
         Ok(response.into_outcome())
     }
 
@@ -495,18 +482,9 @@ impl Api {
     }
 
     async fn ws_pull(&self, token: &str, max_leases: usize) -> Result<PullResult> {
-        let mut guard = self.ws.lock().await;
-        if guard.is_none() {
-            *guard = Some(WsClient::connect(&self.gateway, token).await?);
-        }
-        let value = match guard.as_mut().expect("ws connected").pull(max_leases).await {
-            Ok(value) => value,
-            Err(error) => {
-                *guard = None;
-                return Err(error);
-            }
-        };
-        match value.get("type").and_then(serde_json::Value::as_str) {
+        let mut client = self.take_ws(token).await?;
+        let value = client.pull(max_leases).await?;
+        let result = match value.get("type").and_then(serde_json::Value::as_str) {
             Some("lease") => {
                 let lease: Lease = serde_json::from_value(
                     value
@@ -520,7 +498,11 @@ impl Api {
             Some("no_lease") => Ok(PullResult::NoLease),
             Some("error") => Ok(PullResult::Unauthorized),
             _ => bail!("unexpected websocket lease frame"),
+        };
+        if result.is_ok() {
+            self.put_ws(client).await;
         }
+        result
     }
 
     /// Release a fully scanned lease so the scheduler can issue fresh work for
