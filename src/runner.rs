@@ -20,6 +20,13 @@ use tracing::{debug, info, warn};
 /// Upper bound on candidates submitted per lease. The demo scorer is cheap, but
 /// a gateway-supplied `nonce_count` is untrusted input.
 const MAX_NONCES_PER_LEASE: u64 = 8192;
+/// Candidates submitted per lease by default. A lease authorises a range, and
+/// each admissible nonce can fill a different tree child; submitting only the
+/// single best left the rest of the range unrepresented.
+const DEFAULT_CANDIDATES_PER_LEASE: usize = 4;
+/// Hard cap on candidate submissions per lease. The gateway's verifier replays
+/// every candidate, so an unbounded set would turn a lease into a backlog.
+const MAX_CANDIDATES_PER_LEASE: usize = 16;
 const INITIAL_POLL_BACKOFF: Duration = Duration::from_secs(2);
 const MAX_POLL_BACKOFF: Duration = Duration::from_secs(30);
 
@@ -47,6 +54,7 @@ const RELEASE_MEMORY: usize = 64;
 
 const ENV_EARLY_EXIT_FRACTION: &str = "GLYPH_POOL_EARLY_EXIT_FRACTION";
 const ENV_REROOT_PROBE: &str = "GLYPH_POOL_REROOT_PROBE";
+const ENV_CANDIDATES_PER_LEASE: &str = "GLYPH_POOL_CANDIDATES_PER_LEASE";
 /// Diagnostics only: locally scalar-replay GPU candidates before submitting.
 /// The gateway verifier is the default (and single) scalar trust boundary.
 const ENV_LOCAL_ORACLE: &str = "GLYPH_POOL_LOCAL_ORACLE";
@@ -78,11 +86,43 @@ struct CycleMetrics {
     latency_ms: u64,
 }
 
+/// Identity of the 512 MiB pool an engine owns. Lease targets are deliberately
+/// absent: they are loaded into an existing engine, because rebuilding the pool
+/// for every lease stalls the worker before it can scan.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct EngineKey {
     seed: [u8; 32],
     config: EngineConfig,
-    targets: Vec<u8>,
+}
+
+/// What the cached engine pool must do before scanning this lease.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EngineAction {
+    /// Build a fresh pool: first use, or the seed/epoch config changed.
+    Build,
+    /// Keep the pool and load this lease's target sequence into each engine.
+    Retarget,
+    /// The pool already carries this lease's targets.
+    Reuse,
+}
+
+/// The pool depends on the mining seed and epoch config, not on the lease's
+/// target sequence. Only a seed or config change may rebuild it.
+fn engine_action(
+    cached_key: Option<&EngineKey>,
+    cached_targets: Option<&[u8]>,
+    key: &EngineKey,
+    targets: &[u8],
+    engine_count: usize,
+    pool_size: usize,
+) -> EngineAction {
+    if cached_key != Some(key) || engine_count != pool_size {
+        EngineAction::Build
+    } else if cached_targets != Some(targets) {
+        EngineAction::Retarget
+    } else {
+        EngineAction::Reuse
+    }
 }
 
 struct Miner {
@@ -95,6 +135,8 @@ struct Miner {
     not_configured: bool,
     engines: Vec<Engine>,
     engine_key: Option<EngineKey>,
+    /// The target sequence currently loaded into every engine.
+    engine_targets: Option<Vec<u8>>,
     wal: PendingCandidates,
     /// A startup replay left at least one candidate undelivered.
     startup_retry_failed: bool,
@@ -113,6 +155,9 @@ struct Miner {
     /// verifier is the single scalar trust boundary and replaying here would
     /// double the cycle time. Enable for diagnostics only.
     local_oracle: bool,
+    /// Admissible candidates to submit per lease. Several children from one
+    /// lease keep the tree broad instead of spending a whole lease on one.
+    max_candidates_per_lease: usize,
     /// Leases already released by this process; release is idempotent.
     releases: ReleaseTracker,
 }
@@ -214,6 +259,7 @@ pub async fn run(options: Options) -> Result<()> {
         not_configured: false,
         engines: Vec::new(),
         engine_key: None,
+        engine_targets: None,
         wal,
         startup_retry_failed: false,
         device_mode: options.device,
@@ -225,6 +271,9 @@ pub async fn run(options: Options) -> Result<()> {
         ),
         reroot_probe: parse_reroot_probe(std::env::var(ENV_REROOT_PROBE).ok().as_deref()),
         local_oracle: parse_flag(std::env::var(ENV_LOCAL_ORACLE).ok().as_deref()),
+        max_candidates_per_lease: parse_candidates_per_lease(
+            std::env::var(ENV_CANDIDATES_PER_LEASE).ok().as_deref(),
+        ),
         releases: ReleaseTracker::new(RELEASE_MEMORY),
     };
 
@@ -248,6 +297,7 @@ pub async fn run(options: Options) -> Result<()> {
         early_exit_fraction = miner.early_exit_fraction,
         reroot_probe = miner.reroot_probe,
         local_oracle = miner.local_oracle,
+        max_candidates = miner.max_candidates_per_lease,
         "worker started"
     );
 
@@ -674,23 +724,52 @@ impl Miner {
         let key = EngineKey {
             seed,
             config: engine_config,
-            targets: targets.to_vec(),
         };
-        if self.engine_key.as_ref() != Some(&key) || self.engines.len() != self.pool_size {
-            info!(
-                workers = self.pool_size,
-                pool_mib = ENGINE_POOL_MIB,
-                "building bpp9000 engine pool for lease task"
-            );
-            self.engine_key = None;
-            self.engines.clear();
-            for index in 0..self.pool_size {
-                let engine =
-                    Engine::from_targets(seed, targets, EngineKind::Auto, engine_config)
-                        .with_context(|| format!("failed to initialise bpp9000 worker {index}"))?;
-                self.engines.push(engine);
+        let action = engine_action(
+            self.engine_key.as_ref(),
+            self.engine_targets.as_deref(),
+            &key,
+            targets,
+            self.engines.len(),
+            self.pool_size,
+        );
+        match action {
+            EngineAction::Build => {
+                info!(
+                    workers = self.pool_size,
+                    pool_mib = ENGINE_POOL_MIB,
+                    "building bpp9000 engine pool for lease task"
+                );
+                self.engine_key = None;
+                self.engine_targets = None;
+                self.engines.clear();
+                for index in 0..self.pool_size {
+                    let engine =
+                        Engine::from_targets(seed, targets, EngineKind::Auto, engine_config)
+                            .with_context(|| {
+                                format!("failed to initialise bpp9000 worker {index}")
+                            })?;
+                    self.engines.push(engine);
+                }
+                self.engine_key = Some(key);
+                self.engine_targets = Some(targets.to_vec());
             }
-            self.engine_key = Some(key);
+            EngineAction::Retarget => {
+                // The pool is seed/config state; a new lease only repoints the
+                // target sequence. Rebuilding here stalled every lease.
+                info!(
+                    workers = self.engines.len(),
+                    pool_mib = ENGINE_POOL_MIB,
+                    "loading lease targets into the existing bpp9000 engine pool"
+                );
+                for (index, engine) in self.engines.iter_mut().enumerate() {
+                    engine.load_targets(targets).with_context(|| {
+                        format!("failed to load lease targets into bpp9000 worker {index}")
+                    })?;
+                }
+                self.engine_targets = Some(targets.to_vec());
+            }
+            EngineAction::Reuse => {}
         }
 
         // The lease authorises offsets [0, nonce_count). The base nonce's
@@ -723,10 +802,40 @@ impl Miner {
             None => None,
         };
         let parent_shift = parent.as_ref().map(|(_, shift)| *shift);
+        // The verifier re-rates the lease parent on this task data, and a child
+        // must strictly beat both that rating and the recorded node. A legacy
+        // lease without `parent_score` still gets the re-rated gate, so a
+        // same-shift improvement is provable instead of guessed at.
+        let re_rated_parent = match (task.parent_ann.is_some(), parent.as_ref()) {
+            (true, Some((ann, shift))) => {
+                let engine = self
+                    .engines
+                    .first_mut()
+                    .expect("the engine pool is non-empty");
+                match engine.parent_rating(ann.as_slice(), *shift, shift_limit) {
+                    Ok((error, shift)) => Some((shift, error)),
+                    Err(error) => {
+                        self.report_not_configured(
+                            &lease.lease_id,
+                            &format!("parent network cannot be rated: {error}"),
+                        );
+                        return Ok(());
+                    }
+                }
+            }
+            _ => None,
+        };
+        let mut parent_gates: Vec<(u32, u32)> = Vec::new();
+        if let (Some(shift), Some(score)) = (parent_shift, parent_score) {
+            parent_gates.push((shift, score));
+        }
+        if let Some(rating) = re_rated_parent {
+            parent_gates.push(rating);
+        }
         // A root lease scans its full range. A parent lease may abort once the
         // configured fraction (or the reroot probe) is walked without a
-        // candidate that advances past the parent or clears the floor.
-        let early = if plan.phase == "root" || parent.is_none() {
+        // candidate that could still beat every parent gate.
+        let early = if plan.phase == "root" || parent.is_none() || parent_gates.is_empty() {
             None
         } else {
             early_exit_checkpoint(
@@ -737,8 +846,7 @@ impl Miner {
             )
             .map(|checkpoint| EarlyExit {
                 checkpoint,
-                parent_shift: parent.as_ref().map_or(0, |(_, shift)| *shift),
-                solution_threshold,
+                gates: parent_gates.clone(),
             })
         };
 
@@ -767,6 +875,9 @@ impl Miner {
                 control,
                 output,
                 advance_threshold: engine_config.advance_threshold,
+                gates: &parent_gates,
+                solution_threshold,
+                candidate_limit: self.max_candidates_per_lease,
                 allow_gpu_fallback: self.device_mode == DeviceMode::Auto,
                 early,
             },
@@ -779,6 +890,8 @@ impl Miner {
         let aborted = scan.stopped_early && remaining > 0;
         let exit = if scan.error.is_some() {
             "error"
+        } else if scan.budget_stopped && remaining > 0 {
+            "candidate_budget"
         } else if aborted {
             if plan.reroot {
                 "reroot_probe"
@@ -801,39 +914,25 @@ impl Miner {
             bail!("{error}");
         }
 
-        // Admissible: any advanced shift, or a frame-0 error within the floor.
-        let mut admissible: Vec<Candidate> = scan
+        // Admissible: strictly better than every parent gate, or a root child
+        // that clears the frame-0 floor.
+        let admissible: Vec<Candidate> = scan
             .candidates
             .iter()
             .filter(|candidate| {
-                if !candidate.scored.valid {
-                    return false;
-                }
-                match (parent_shift, parent_score) {
-                    // A parented lease must strictly improve the recorded
-                    // parent: higher shift, or equal shift and lower error.
-                    (Some(shift), Some(score)) => {
-                        candidate.scored.shift > shift
-                            || (candidate.scored.shift == shift && candidate.scored.error < score)
-                    }
-                    // Legacy parent without a score still needs an admissible
-                    // frame; root leases use the frame-0 floor.
-                    _ => candidate.scored.shift > 0 || candidate.scored.error <= solution_threshold,
-                }
+                candidate.scored.valid
+                    && is_admissible(
+                        candidate.scored.shift,
+                        candidate.scored.error,
+                        &parent_gates,
+                        solution_threshold,
+                    )
             })
             .cloned()
             .collect();
-        admissible.sort_by(|a, b| {
-            b.scored
-                .shift
-                .cmp(&a.scored.shift)
-                .then(a.scored.error.cmp(&b.scored.error))
-                .then(a.offset.cmp(&b.offset))
-        });
-        // Scalar replay is expensive. Search has already produced every
-        // candidate; only the strongest few can improve the tree, and a lease
-        // must finish while its anchor is fresh.
-        admissible.truncate(1);
+        // Fill several tree children from one lease while the anchor is fresh.
+        // Scalar replay is expensive, so the set stays small and bounded.
+        let mut admissible = select_admissible(admissible, self.max_candidates_per_lease);
 
         if admissible.is_empty() {
             let best = scan.candidates.iter().max_by(|a, b| {
@@ -852,9 +951,13 @@ impl Miner {
                 String::new()
             };
             let reason = match best {
-                Some(candidate) if candidate.scored.valid => format!(
+                Some(candidate) if candidate.scored.valid && parent_gates.is_empty() => format!(
                     "{scanned}best of {} nonces is below the frame-0 floor: error {} > {}",
                     scan.processed, candidate.scored.error, solution_threshold
+                ),
+                Some(candidate) if candidate.scored.valid => format!(
+                    "{scanned}best of {} nonces does not beat the parent gate: shift {} error {}",
+                    scan.processed, candidate.scored.shift, candidate.scored.error
                 ),
                 _ => format!("{scanned}all authorised nonces were refused or timed out"),
             };
@@ -920,23 +1023,23 @@ impl Miner {
             };
             metrics.candidates += 1;
             metrics.submitted += 1;
-            match self.submit(request, reauth_used).await? {
-                SubmitOutcome::Accepted => {
-                    metrics.accepted += 1;
-                    break;
-                }
+            let outcome = self.submit(request, reauth_used).await?;
+            match &outcome {
+                SubmitOutcome::Accepted => metrics.accepted += 1,
                 SubmitOutcome::Duplicate => {
                     metrics.accepted += 1;
                     debug!(lease_id = %lease.lease_id, "gateway already holds this candidate");
-                    break;
                 }
                 SubmitOutcome::Rejected(reason) => {
                     metrics.rejected += 1;
                     debug!(lease_id = %lease.lease_id, reason = %reason, "candidate rejected");
                 }
-                SubmitOutcome::Unauthorized => {
-                    bail!("gateway rejected credentials while submitting")
-                }
+                SubmitOutcome::Unauthorized => {}
+            }
+            // A terminal success does not end the lease: the next candidate
+            // fills another child. Only credentials can stop the set.
+            if !submit_continues(&outcome) {
+                bail!("gateway rejected credentials while submitting");
             }
         }
         Ok(())
@@ -1028,6 +1131,14 @@ struct ScanRequest<'a> {
     control: u32,
     output: u32,
     advance_threshold: u32,
+    /// Admissibility gates: empty for a root lease, otherwise every parent
+    /// gate the child must strictly beat.
+    gates: &'a [(u32, u32)],
+    solution_threshold: u32,
+    /// Stop a CPU worker once this many admissible candidates exist. A
+    /// 1000-nonce lease is hours of scalar walking; the miner submits the set
+    /// it has instead of scanning the whole range first.
+    candidate_limit: usize,
     /// `auto` may re-run a failed GPU share on CPU (with a reported reason);
     /// explicit `gpu`/`both` fail instead of silently downgrading.
     allow_gpu_fallback: bool,
@@ -1046,6 +1157,8 @@ struct ScanResult {
     best: Option<(u32, u32, u64)>,
     /// The smart exit stopped the scan before the authorized range ended.
     stopped_early: bool,
+    /// A CPU worker stopped once it held the configured candidate set.
+    budget_stopped: bool,
     elapsed: Duration,
 }
 
@@ -1058,8 +1171,23 @@ impl ScanResult {
             processed: 0,
             best: None,
             stopped_early: false,
+            budget_stopped: false,
             elapsed: Duration::ZERO,
         }
+    }
+}
+
+/// One rule shared by the scan budget and the submit filter: a root child
+/// clears the frame-0 floor, a parented child strictly beats every parent gate.
+fn is_admissible(shift: u32, error: u32, gates: &[(u32, u32)], solution_threshold: u32) -> bool {
+    if gates.is_empty() {
+        shift > 0 || error <= solution_threshold
+    } else {
+        gates
+            .iter()
+            .all(|&(parent_shift, parent_error)| {
+                scoring::strictly_better(shift, error, parent_shift, parent_error)
+            })
     }
 }
 
@@ -1068,19 +1196,17 @@ impl ScanResult {
 struct EarlyExit {
     /// Offsets that must be evaluated before the first (and only) decision.
     checkpoint: u64,
-    /// The child must advance beyond this shift to be worth the rest.
-    parent_shift: u32,
-    /// A candidate at or below the frame-0 floor also clears the parent gate.
-    solution_threshold: u32,
+    /// Every parent gate the child must strictly beat: the recorded node (when
+    /// it carries a score) and the parent re-rated on this task data.
+    gates: Vec<(u32, u32)>,
 }
 
 impl EarlyExit {
-    /// A promising candidate advances past the parent or clears the floor;
-    /// aborting such a scan could throw away the lease's winner.
+    /// A promising candidate could still be admissible; aborting such a scan
+    /// would throw away the lease's winner. The comparison is the same one the
+    /// submit filter applies, so the two can never disagree.
     fn is_promising(&self, best: Option<(u32, u32, u64)>) -> bool {
-        best.is_some_and(|(shift, error, _)| {
-            shift > self.parent_shift || error <= self.solution_threshold
-        })
+        best.is_some_and(|(shift, error, _)| is_admissible(shift, error, &self.gates, 0))
     }
 }
 
@@ -1091,16 +1217,35 @@ struct ScanControl {
     stop: AtomicBool,
     best: Mutex<Option<(u32, u32, u64)>>,
     early: Option<EarlyExit>,
+    gates: Vec<(u32, u32)>,
+    solution_threshold: u32,
+    candidate_limit: usize,
+    admissible: AtomicU64,
+    budget_hit: AtomicBool,
 }
 
 impl ScanControl {
-    fn new(early: Option<EarlyExit>) -> Self {
+    fn new(
+        early: Option<EarlyExit>,
+        gates: &[(u32, u32)],
+        solution_threshold: u32,
+        candidate_limit: usize,
+    ) -> Self {
         Self {
             processed: AtomicU64::new(0),
             stop: AtomicBool::new(false),
             best: Mutex::new(None),
             early,
+            gates: gates.to_vec(),
+            solution_threshold,
+            candidate_limit: candidate_limit.max(1),
+            admissible: AtomicU64::new(0),
+            budget_hit: AtomicBool::new(false),
         }
+    }
+
+    fn budget_hit(&self) -> bool {
+        self.budget_hit.load(Ordering::Relaxed)
     }
 
     fn should_stop(&self) -> bool {
@@ -1134,6 +1279,12 @@ impl ScanControl {
             });
             if better {
                 *best = Some((shift, error, offset));
+            }
+            if is_admissible(shift, error, &self.gates, self.solution_threshold) {
+                let count = self.admissible.fetch_add(1, Ordering::Relaxed) + 1;
+                if count >= self.candidate_limit as u64 {
+                    self.budget_hit.store(true, Ordering::Relaxed);
+                }
             }
         }
         let processed = self.processed.fetch_add(1, Ordering::Relaxed) + 1;
@@ -1222,7 +1373,12 @@ fn run_scan(request: &ScanRequest<'_>, mut engines: Vec<Engine>) -> ScanResult {
         return ScanResult::failed(engines, "no scan worker was configured".to_string());
     }
     let started = Instant::now();
-    let control = Arc::new(ScanControl::new(request.early.clone()));
+    let control = Arc::new(ScanControl::new(
+        request.early.clone(),
+        request.gates,
+        request.solution_threshold,
+        request.candidate_limit,
+    ));
 
     // Split the range by probable throughput, not evenly: one 3090 is roughly
     // 100 scalar cores here, so an even split would leave the GPUs idle while
@@ -1420,6 +1576,7 @@ fn run_scan(request: &ScanRequest<'_>, mut engines: Vec<Engine>) -> ScanResult {
                             processed: control.processed(),
                             best: control.best(),
                             stopped_early: control.should_stop(),
+                            budget_stopped: control.budget_hit(),
                             elapsed: started.elapsed(),
                         };
                     }
@@ -1482,6 +1639,7 @@ fn run_scan(request: &ScanRequest<'_>, mut engines: Vec<Engine>) -> ScanResult {
         processed: control.processed(),
         best: control.best(),
         stopped_early: control.should_stop(),
+        budget_stopped: control.budget_hit(),
         elapsed: started.elapsed(),
     }
 }
@@ -1524,6 +1682,12 @@ fn cpu_scan_worker(
                             nonce,
                             source: CandidateSource::Cpu,
                         });
+                    }
+                    // A 1000-nonce lease is hours of scalar walking. Stop at
+                    // the configured candidate set and submit it before the
+                    // anchor goes stale.
+                    if control.budget_hit() {
+                        break;
                     }
                 }
                 Err(error) => {
@@ -1730,6 +1894,36 @@ fn parse_flag(raw: Option<&str>) -> bool {
     raw.is_some_and(|value| matches!(value.trim(), "1" | "true" | "yes" | "on"))
 }
 
+/// Candidates to submit per lease: a small bounded set, never zero. The
+/// default keeps a lease broad enough to fill several tree children without
+/// dumping an unbounded backlog on the verifier.
+fn parse_candidates_per_lease(raw: Option<&str>) -> usize {
+    raw.and_then(|value| value.trim().parse::<usize>().ok())
+        .filter(|value| *value > 0)
+        .map(|value| value.min(MAX_CANDIDATES_PER_LEASE))
+        .unwrap_or(DEFAULT_CANDIDATES_PER_LEASE)
+}
+
+/// Strongest first, then cut to the configured submission set. A lease must
+/// finish while its anchor is fresh, so the tail is never submitted.
+fn select_admissible(mut admissible: Vec<Candidate>, limit: usize) -> Vec<Candidate> {
+    admissible.sort_by(|a, b| {
+        b.scored
+            .shift
+            .cmp(&a.scored.shift)
+            .then(a.scored.error.cmp(&b.scored.error))
+            .then(a.offset.cmp(&b.offset))
+    });
+    admissible.truncate(limit.max(1));
+    admissible
+}
+
+/// Keep submitting after a terminal verdict so the lease can fill more than
+/// one tree child. Only lost credentials make the rest of the set pointless.
+fn submit_continues(outcome: &SubmitOutcome) -> bool {
+    !matches!(outcome, SubmitOutcome::Unauthorized)
+}
+
 /// One `lease_attempt` event per scanned lease: phase, arm, walks, best error
 /// and how much of the authorised range was left.
 fn attempt_payload(
@@ -1883,13 +2077,16 @@ async fn sleep_or_shutdown(shutdown: &mut watch::Receiver<bool>, duration: Durat
 #[cfg(test)]
 mod tests {
     use super::{
-        DEFAULT_EARLY_EXIT_FRACTION, DEFAULT_REROOT_PROBE, ENGINE_RSS_MIB, EarlyExit, MIB,
-        MIN_FREE_MIB, ReleaseTracker, ResolvedPlan, ScanControl, check_threads_memory,
-        decode_targets, early_exit_checkpoint, once_failure_message, parse_early_exit_fraction,
-        parse_flag, parse_reroot_probe, progress_payload, required_memory_bytes, resolve_plan,
+        Candidate, CandidateSource, DEFAULT_CANDIDATES_PER_LEASE, DEFAULT_EARLY_EXIT_FRACTION,
+        DEFAULT_REROOT_PROBE, ENGINE_RSS_MIB, EarlyExit, EngineAction, EngineKey,
+        MAX_CANDIDATES_PER_LEASE, MIB, MIN_FREE_MIB, ReleaseTracker, ResolvedPlan, ScanControl,
+        check_threads_memory, decode_targets, early_exit_checkpoint, engine_action, is_admissible,
+        once_failure_message, parse_candidates_per_lease, parse_early_exit_fraction, parse_flag,
+        parse_reroot_probe, progress_payload, required_memory_bytes, resolve_plan,
+        select_admissible, submit_continues,
     };
-    use crate::api::SearchPlan;
-    use crate::scoring;
+    use crate::api::{SearchPlan, SubmitOutcome};
+    use crate::scoring::{self, EngineConfig, Scored, strictly_better};
     use std::time::Duration;
 
     fn plan(phase: &str, arm_l: u32, arm_k: u32, reroot: bool) -> SearchPlan {
@@ -1977,37 +2174,56 @@ mod tests {
     }
 
     #[test]
+    fn child_gate_matches_the_verifier_strictly_better_rule() {
+        // Higher shift wins regardless of error; equal shift needs a lower
+        // error; a lower shift never beats the parent.
+        assert!(strictly_better(69, 9000, 68, 100));
+        assert!(strictly_better(68, 99, 68, 100));
+        assert!(!strictly_better(68, 100, 68, 100));
+        assert!(!strictly_better(68, 101, 68, 100));
+        assert!(!strictly_better(67, 1, 68, 100));
+    }
+
+    #[test]
     fn smart_exit_never_aborts_a_promising_candidate() {
+        // Recorded parent (68, 8500) plus its re-rating on this task (68, 8600):
+        // both gates must be beaten.
         let early = EarlyExit {
             checkpoint: 2,
-            parent_shift: 68,
-            solution_threshold: 8000,
+            gates: vec![(68, 8500), (68, 8600)],
         };
-        let control = ScanControl::new(Some(early.clone()));
+        let control = ScanControl::new(Some(early.clone()), &[], 8000, usize::MAX);
         // Below the checkpoint the decision is not taken yet.
-        control.observe(Some((68, 8600, 0)));
+        control.observe(Some((68, 8700, 0)));
         assert!(!control.should_stop());
-        // At the checkpoint a child that does not advance and misses the floor
-        // stops the scan.
-        control.observe(Some((68, 8600, 1)));
+        // At the checkpoint a child that does not advance and misses every
+        // parent gate stops the scan.
+        control.observe(Some((68, 8700, 1)));
         assert!(control.should_stop());
 
         // A child that advances past the parent keeps the scan alive.
-        let control = ScanControl::new(Some(early.clone()));
-        control.observe(Some((69, 8600, 0)));
-        control.observe(Some((69, 8600, 1)));
+        let control = ScanControl::new(Some(early.clone()), &[], 8000, usize::MAX);
+        control.observe(Some((69, 9000, 0)));
+        control.observe(Some((69, 9000, 1)));
         assert!(!control.should_stop());
 
-        // A frame-0 floor clearer also keeps it alive.
-        let control = ScanControl::new(Some(early));
-        control.observe(Some((68, 7000, 0)));
+        // A same-shift improvement over both gates keeps it alive.
+        let control = ScanControl::new(Some(early.clone()), &[], 8000, usize::MAX);
+        control.observe(Some((68, 8400, 0)));
         control.observe(None);
         assert!(!control.should_stop());
 
+        // Beating only the recorded gate is not enough: the re-rated gate is
+        // the stricter one here.
+        let control = ScanControl::new(Some(early), &[], 8000, usize::MAX);
+        control.observe(Some((68, 8550, 0)));
+        control.observe(Some((68, 8550, 1)));
+        assert!(control.should_stop());
+
         // Without an early exit nothing ever stops.
-        let control = ScanControl::new(None);
+        let control = ScanControl::new(None, &[], 8000, usize::MAX);
         for offset in 0..4 {
-            control.observe(Some((68, 8600, offset)));
+            control.observe(Some((68, 8700, offset)));
         }
         assert!(!control.should_stop());
     }
@@ -2179,6 +2395,139 @@ mod tests {
                 .unwrap()
                 .starts_with("not_configured")
         );
+    }
+
+    #[test]
+    fn lease_targets_retarget_the_pool_instead_of_rebuilding_it() {
+        let config = EngineConfig::default();
+        let key = EngineKey {
+            seed: [7; 32],
+            config,
+        };
+        let other_seed = EngineKey {
+            seed: [8; 32],
+            config,
+        };
+        // First lease builds; the same seed/config with new targets only
+        // repoints the existing engines (the old key carried targets, so every
+        // lease paid for a 512 MiB pool rebuild).
+        assert_eq!(
+            engine_action(None, None, &key, &[0, 1], 0, 1),
+            EngineAction::Build
+        );
+        assert_eq!(
+            engine_action(Some(&key), Some(&[0, 1]), &key, &[1, 0], 1, 1),
+            EngineAction::Retarget
+        );
+        assert_eq!(
+            engine_action(Some(&key), Some(&[0, 1]), &key, &[0, 1], 1, 1),
+            EngineAction::Reuse
+        );
+        // A seed, config or pool-size change still rebuilds.
+        assert_eq!(
+            engine_action(Some(&key), Some(&[0, 1]), &other_seed, &[0, 1], 1, 1),
+            EngineAction::Build
+        );
+        assert_eq!(
+            engine_action(Some(&key), Some(&[0, 1]), &key, &[0, 1], 1, 2),
+            EngineAction::Build
+        );
+        let other_config = EngineKey {
+            seed: [7; 32],
+            config: EngineConfig {
+                shift_limit: 1,
+                ..config
+            },
+        };
+        assert_eq!(
+            engine_action(Some(&key), Some(&[0, 1]), &other_config, &[0, 1], 1, 1),
+            EngineAction::Build
+        );
+    }
+
+    #[test]
+    fn a_lease_submits_several_admissible_candidates() {
+        assert!((2..=8).contains(&DEFAULT_CANDIDATES_PER_LEASE));
+        assert_eq!(
+            parse_candidates_per_lease(None),
+            DEFAULT_CANDIDATES_PER_LEASE
+        );
+        assert_eq!(
+            parse_candidates_per_lease(Some("0")),
+            DEFAULT_CANDIDATES_PER_LEASE
+        );
+        assert_eq!(
+            parse_candidates_per_lease(Some("nope")),
+            DEFAULT_CANDIDATES_PER_LEASE
+        );
+        assert_eq!(parse_candidates_per_lease(Some("3")), 3);
+        assert_eq!(
+            parse_candidates_per_lease(Some("999")),
+            MAX_CANDIDATES_PER_LEASE
+        );
+
+        // Strongest first, and more than one candidate survives the cut.
+        let candidates = vec![
+            candidate(3, 4, 900),
+            candidate(1, 5, 1100),
+            candidate(2, 5, 1000),
+            candidate(4, 3, 100),
+        ];
+        let selected = select_admissible(candidates, 3);
+        assert_eq!(selected.len(), 3);
+        assert_eq!(
+            selected
+                .iter()
+                .map(|candidate| candidate.offset)
+                .collect::<Vec<_>>(),
+            vec![2, 1, 3]
+        );
+
+        // Accepted and Duplicate are terminal for one nonce, not for the lease.
+        assert!(submit_continues(&SubmitOutcome::Accepted));
+        assert!(submit_continues(&SubmitOutcome::Duplicate));
+        assert!(submit_continues(&SubmitOutcome::Rejected(
+            "stale".to_string()
+        )));
+        assert!(!submit_continues(&SubmitOutcome::Unauthorized));
+    }
+
+    #[test]
+    fn candidate_budget_stops_a_long_cpu_scan_without_the_smart_exit() {
+        // A 1000-nonce root lease used to walk every nonce (hours) before the
+        // first submission. Two admissible results end the CPU scan.
+        let control = ScanControl::new(None, &[], 8000, 2);
+        control.observe(Some((0, 9000, 0))); // below the floor: not admissible
+        assert!(!control.budget_hit());
+        control.observe(Some((0, 8000, 1)));
+        assert!(!control.budget_hit());
+        control.observe(Some((0, 7000, 2)));
+        assert!(control.budget_hit());
+        // The budget does not set the smart-exit stop: a GPU producer keeps
+        // scanning its share for a better child.
+        assert!(!control.should_stop());
+
+        // The budget and the submit filter share one admissibility rule.
+        assert!(is_admissible(0, 8000, &[], 8000));
+        assert!(!is_admissible(0, 8001, &[], 8000));
+        assert!(is_admissible(68, 900, &[(68, 1000)], 8000));
+        assert!(!is_admissible(68, 1000, &[(68, 1000)], 8000));
+        assert!(!is_admissible(68, 900, &[(68, 1000), (69, 900)], 8000));
+    }
+
+    fn candidate(offset: u64, shift: u32, error: u32) -> Candidate {
+        Candidate {
+            scored: Scored {
+                error,
+                shift,
+                ticks: 0,
+                ann: Vec::new(),
+                valid: true,
+            },
+            offset,
+            nonce: [0; 32],
+            source: CandidateSource::Cpu,
+        }
     }
 
     #[test]
