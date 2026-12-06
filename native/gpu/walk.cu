@@ -368,6 +368,11 @@ __device__ Rating compute_from_current(unsigned int shift_limit, unsigned int l,
                 s_shift = prev_shift;
             }
         }
+        // A rejected step that does not beat `best` still re-snapshots `cur`
+        // (the reference does this too), so the undo of the previous block and
+        // the best-network export meet here: export only after the undo is
+        // visible to every thread.
+        __syncthreads();
         if (s_snapshot != 0) {
             store_state(dst);
         }
