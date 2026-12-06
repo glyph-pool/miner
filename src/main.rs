@@ -35,7 +35,8 @@ struct Cli {
     /// Accepted for HiveOS compatibility; the current client is headless.
     #[arg(long, hide = true)]
     no_tui: bool,
-    /// Use the authenticated WebSocket transport (default). Set
+    /// Use the authenticated WebSocket transport (default). The miner tries
+    /// the binary `/v1/stream`, then the legacy JSON WebSocket. Set
     /// `--websocket=false` for HTTP long-poll fallback.
     #[arg(long, env = "GLYPH_POOL_WEBSOCKET", default_value_t = true, action = clap::ArgAction::Set)]
     websocket: bool,

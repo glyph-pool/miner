@@ -4,9 +4,9 @@ use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use tokio::sync::Mutex;
-use tracing::warn;
+use tracing::{debug, warn};
 
-use crate::ws::WsClient;
+use crate::ws::{BinaryWsClient, WsClient};
 
 pub const DEFAULT_GATEWAY: &str = "https://pool.glyphq.org/api";
 const RETRY_ATTEMPTS: u32 = 3;
@@ -229,6 +229,10 @@ pub struct Api {
     /// Cleared permanently (for this process) after the first WebSocket
     /// handshake or request failure, so the worker falls back to HTTP.
     websocket: AtomicBool,
+    /// Cleared after the binary stream fails; the legacy JSON WebSocket is
+    /// then tried before HTTP.
+    binary_websocket: AtomicBool,
+    ws_binary: Mutex<Option<BinaryWsClient>>,
     ws: Mutex<Option<WsClient>>,
 }
 
@@ -252,6 +256,8 @@ impl Api {
             client,
             gateway,
             websocket: AtomicBool::new(websocket),
+            binary_websocket: AtomicBool::new(websocket),
+            ws_binary: Mutex::new(None),
             ws: Mutex::new(None),
         })
     }
@@ -276,8 +282,84 @@ impl Api {
         }
     }
 
+    /// Whether this process is still trying the binary WebSocket transport.
+    pub fn binary_websocket_enabled(&self) -> bool {
+        self.websocket.load(Ordering::Relaxed) && self.binary_websocket.load(Ordering::Relaxed)
+    }
+
+    /// Disable the binary stream for the rest of the process and let the
+    /// legacy JSON WebSocket (and then HTTP) take over.
+    fn disable_binary_websocket(&self, error: &anyhow::Error) {
+        if self.binary_websocket.swap(false, Ordering::Relaxed) {
+            debug!(
+                gateway = %self.gateway,
+                error = %error,
+                "binary websocket unavailable; using legacy websocket, then HTTP"
+            );
+        }
+    }
+
     fn url(&self, path: &str) -> String {
         format!("{}{path}", self.gateway)
+    }
+
+    async fn binary_ws_pull(&self, token: &str, max_leases: usize) -> Result<PullResult> {
+        let mut guard = self.ws_binary.lock().await;
+        if guard.is_none() {
+            *guard = Some(BinaryWsClient::connect(&self.gateway, token).await?);
+        }
+        let value = match guard
+            .as_mut()
+            .expect("binary ws connected")
+            .pull(max_leases)
+            .await
+        {
+            Ok(value) => value,
+            Err(error) => {
+                *guard = None;
+                return Err(error);
+            }
+        };
+        let Some(value) = value else {
+            return Ok(PullResult::NoLease);
+        };
+        match serde_json::from_value(value) {
+            Ok(lease) => Ok(PullResult::Lease(lease)),
+            Err(error) => {
+                *guard = None;
+                Err(error).context("invalid binary lease frame")
+            }
+        }
+    }
+
+    async fn binary_ws_submit(
+        &self,
+        token: &str,
+        candidate: &CandidateRequest,
+    ) -> Result<SubmitOutcome> {
+        let mut guard = self.ws_binary.lock().await;
+        if guard.is_none() {
+            *guard = Some(BinaryWsClient::connect(&self.gateway, token).await?);
+        }
+        let value = match guard
+            .as_mut()
+            .expect("binary ws connected")
+            .submit(&serde_json::to_value(candidate)?)
+            .await
+        {
+            Ok(value) => value,
+            Err(error) => {
+                *guard = None;
+                return Err(error);
+            }
+        };
+        match serde_json::from_value::<CandidateResponse>(value) {
+            Ok(response) => Ok(response.into_outcome()),
+            Err(error) => {
+                *guard = None;
+                Err(error).context("invalid binary verdict frame")
+            }
+        }
     }
 
     async fn ws_submit(&self, token: &str, candidate: &CandidateRequest) -> Result<SubmitOutcome> {
@@ -369,6 +451,12 @@ impl Api {
         worker_id: &str,
         max_leases: usize,
     ) -> Result<PullResult> {
+        if self.binary_websocket_enabled() {
+            match self.binary_ws_pull(token, max_leases).await {
+                Ok(result) => return Ok(result),
+                Err(error) => self.disable_binary_websocket(&error),
+            }
+        }
         if self.websocket_enabled() {
             match self.ws_pull(token, max_leases).await {
                 Ok(result) => return Ok(result),
@@ -459,6 +547,12 @@ impl Api {
         token: &str,
         candidate: &CandidateRequest,
     ) -> Result<SubmitOutcome> {
+        if self.binary_websocket_enabled() {
+            match self.binary_ws_submit(token, candidate).await {
+                Ok(outcome) => return Ok(outcome),
+                Err(error) => self.disable_binary_websocket(&error),
+            }
+        }
         if self.websocket_enabled() {
             match self.ws_submit(token, candidate).await {
                 Ok(outcome) => return Ok(outcome),
@@ -549,7 +643,7 @@ fn truncate(value: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{CandidateResponse, PullResult, StatusField, parse_lease};
+    use super::{Api, CandidateResponse, PullResult, StatusField, parse_lease};
 
     #[test]
     fn parses_canonical_lease_with_defaults() {
@@ -707,5 +801,136 @@ mod tests {
     fn pull_result_equality_is_usable() {
         assert_eq!(PullResult::NoLease, PullResult::NoLease);
         assert_ne!(PullResult::NoLease, PullResult::Unauthorized);
+    }
+
+    #[tokio::test]
+    async fn binary_websocket_is_preferred() {
+        use futures_util::{SinkExt, StreamExt};
+        use glyph_pool_protocol::proto::{self, envelope::Body as ProtoBody};
+        use serde_json::json;
+        use tokio::net::TcpListener;
+        use tokio_tungstenite::{
+            accept_hdr_async,
+            tungstenite::{
+                Message,
+                handshake::server::{Request, Response},
+            },
+        };
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut socket = accept_hdr_async(stream, |_: &Request, mut response: Response| {
+                response.headers_mut().insert(
+                    "sec-websocket-protocol",
+                    proto::SUBPROTOCOL.parse().unwrap(),
+                );
+                Ok(response)
+            })
+            .await
+            .unwrap();
+            let welcome = proto::Envelope::new(
+                0,
+                ProtoBody::Welcome(proto::Welcome {
+                    proto: proto::PROTO_VERSION,
+                    min_supported: proto::MIN_SUPPORTED_PROTO,
+                }),
+            );
+            socket
+                .send(Message::Binary(welcome.encode_frame().unwrap().into()))
+                .await
+                .unwrap();
+            let request = match socket.next().await.unwrap().unwrap() {
+                Message::Binary(bytes) => proto::Envelope::decode_frame(&bytes).unwrap(),
+                other => panic!("expected lease request, got {other:?}"),
+            };
+            assert!(matches!(request.body, Some(ProtoBody::LeaseRequest(_))));
+            let lease = json!({
+                "lease_id": "l_api_1",
+                "identity": "ID",
+                "epoch": 242,
+                "anchor_tick": 7,
+                "nonce_start": 10,
+                "nonce_count": 5,
+                "task_hash": "ab".repeat(32),
+                "expires_at_tick": 120
+            });
+            let grant = proto::Envelope::new(
+                1,
+                ProtoBody::LeaseGrant(proto::LeaseGrant {
+                    lease_json: serde_json::to_vec(&lease).unwrap(),
+                }),
+            );
+            socket
+                .send(Message::Binary(grant.encode_frame().unwrap().into()))
+                .await
+                .unwrap();
+        });
+
+        let gateway = format!("http://{addr}");
+        let api = Api::new_with_transport(gateway, true).unwrap();
+        assert!(api.binary_websocket_enabled());
+        let result = api.pull("wk_test", "w_1", 1).await.unwrap();
+        match result {
+            PullResult::Lease(lease) => assert_eq!(lease.lease_id, "l_api_1"),
+            other => panic!("expected binary lease, got {other:?}"),
+        }
+        assert!(api.binary_websocket_enabled());
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn binary_websocket_failure_falls_back_through_legacy_to_http() {
+        use std::{sync::Arc, time::Duration};
+        use tokio::{
+            io::{AsyncReadExt, AsyncWriteExt},
+            net::TcpListener,
+            sync::Mutex,
+        };
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let paths = Arc::new(Mutex::new(Vec::new()));
+        let recorded = Arc::clone(&paths);
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let recorded = Arc::clone(&recorded);
+                tokio::spawn(async move {
+                    let mut buffer = [0u8; 2048];
+                    let read = stream.read(&mut buffer).await.unwrap_or(0);
+                    let request = String::from_utf8_lossy(&buffer[..read]);
+                    let first = request.lines().next().unwrap_or("");
+                    let path = first.split_whitespace().nth(1).unwrap_or("").to_owned();
+                    recorded.lock().await.push(path);
+                    let response = if first.starts_with("POST /v1/leases:pull") {
+                        "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    } else {
+                        "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    };
+                    stream.write_all(response.as_bytes()).await.unwrap();
+                });
+            }
+        });
+
+        let api = Api::new_with_transport(format!("http://{addr}"), true).unwrap();
+        let result = tokio::time::timeout(Duration::from_secs(5), api.pull("wk_test", "w_1", 1))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(result, PullResult::NoLease);
+        assert!(!api.binary_websocket_enabled());
+        assert!(!api.websocket_enabled());
+
+        let paths = paths.lock().await.clone();
+        assert_eq!(paths.first().map(String::as_str), Some("/v1/stream"));
+        assert!(
+            paths.iter().any(|path| path == "/ws/miner"),
+            "legacy websocket must be tried before HTTP: {paths:?}"
+        );
+        assert_eq!(paths.last().map(String::as_str), Some("/v1/leases:pull"));
     }
 }
