@@ -125,6 +125,16 @@ and for a completed scan that produced no admissible candidate; it exits
 non-zero for unusable task data (`not_configured`), transport or engine work
 failures, and an undeliverable candidate replayed from the WAL.
 
+### Terminal console
+
+When worker mode runs on an interactive terminal it opens a Ratatui console:
+lease and scan telemetry on the left, the real 1024-neuron ANN in the center,
+and the recent activity feed on the right. `--tui` forces it and `--no-tui`
+keeps headless JSON for HiveOS, CI, or pipes. The console is never used for a
+subcommand. In console mode tracing goes to `GLYPH_POOL_LOG_FILE`
+(default `/tmp/glyph-pool-miner.log`), not stderr. Press `q` or Ctrl-C to exit;
+the terminal is restored before the process exits.
+
 ### Transport
 
 Registration always uses HTTP. Lease pulls and candidate submissions use the
@@ -161,6 +171,8 @@ Without task data in the lease the client prints one line and submits nothing:
 | `--threads N` | — | physical cores - 1 | Live nonce-walk workers; shared seed pool plus ~64 MiB each, rejected when memory is insufficient |
 | `--once` | — | off | One lease cycle, then exit |
 | `--demo` | — | off | Use the SHA-256 demo scorer instead of the bpp9000 kernel |
+| `--tui` | — | auto on a TTY | Force the terminal console |
+| `--no-tui` | — | off | Force headless JSON (HiveOS/CI) |
 
 | Env | Meaning |
 |---|---|
@@ -168,7 +180,8 @@ Without task data in the lease the client prints one line and submits nothing:
 | `GLYPH_POOL_TOKEN` | Bearer token; overrides the stored token and is not written to disk. Requires `GLYPH_POOL_WORKER_ID` when no state file exists |
 | `GLYPH_POOL_WORKER_ID` | Worker id override; used in lease/candidate requests and persisted with a new token |
 | `GLYPH_POOL_STATE_DIR` | State directory override (default `$XDG_CONFIG_HOME/glyph-pool`, else `~/.config/glyph-pool`) |
-| `RUST_LOG` | Tracing filter (default `info`); logs go to stderr |
+| `RUST_LOG` | Tracing filter (default `info`); logs go to stderr or the TUI log file |
+| `GLYPH_POOL_LOG_FILE` | TUI-mode tracing file (default `/tmp/glyph-pool-miner.log`) |
 
 ### Credentials
 

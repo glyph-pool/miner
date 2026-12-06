@@ -7,6 +7,7 @@ use crate::gpu_cmd::{self, DeviceMode, GpuDescriptor};
 use crate::gpu_scan::{self, Batch, BatchEntry, JobSpec};
 use crate::score::{demo_payload_hash, demo_score};
 use crate::scoring::{self, Engine, EngineConfig, EngineKind, Scored, parse_hex32};
+use crate::ui;
 use crate::wal::PendingCandidates;
 use anyhow::{Context, Result, bail};
 use serde::Serialize;
@@ -240,20 +241,17 @@ pub async fn run(options: Options) -> Result<()> {
     let cpu_scan = options.device != DeviceMode::Gpu;
     // Report the plan before any network or pool work so the selection (and
     // any fallback reason) is visible even when registration fails.
-    println!(
-        "{}",
-        serde_json::json!({
-            "event": "devices",
-            "mode": options.device.name(),
-            "cpu_scan": cpu_scan,
-            "cpu_threads": if cpu_scan { options.threads.max(1) } else { 0 },
-            "gpus": devices.gpus.iter().map(|gpu| serde_json::json!({
-                "index": gpu.index,
-                "name": gpu.name,
-            })).collect::<Vec<_>>(),
-            "fallback_reason": devices.fallback_reason,
-        })
-    );
+    ui::emit(serde_json::json!({
+        "event": "devices",
+        "mode": options.device.name(),
+        "cpu_scan": cpu_scan,
+        "cpu_threads": if cpu_scan { options.threads.max(1) } else { 0 },
+        "gpus": devices.gpus.iter().map(|gpu| serde_json::json!({
+            "index": gpu.index,
+            "name": gpu.name,
+        })).collect::<Vec<_>>(),
+        "fallback_reason": devices.fallback_reason,
+    }));
     let pool_size = if cpu_scan { threads } else { 1 };
     check_worker_memory(pool_size)?;
 
@@ -442,17 +440,14 @@ impl Miner {
             debug!(%failure, "pending candidate retained");
         }
 
-        println!(
-            "{}",
-            serde_json::json!({
-                "event": "pending_retry",
-                "pending": total,
-                "accepted": accepted,
-                "duplicate": duplicates,
-                "rejected": rejected,
-                "retained": retained,
-            })
-        );
+        ui::emit(serde_json::json!({
+            "event": "pending_retry",
+            "pending": total,
+            "accepted": accepted,
+            "duplicate": duplicates,
+            "rejected": rejected,
+            "retained": retained,
+        }));
         retained == 0 && !submitter.auth_failed()
     }
 
@@ -521,7 +516,7 @@ impl Miner {
             }
 
             metrics.latency_ms = started.elapsed().as_millis() as u64;
-            println!("{}", serde_json::to_string(&metrics)?);
+            ui::emit_serialized(&metrics)?;
 
             if once || *shutdown.borrow() {
                 break;
@@ -775,6 +770,24 @@ impl Miner {
         );
         // A parented lease is scored from its parent network, which needs the
         // anchor; without it the walk would silently become a root walk.
+        ui::emit_if_ui(serde_json::json!({
+            "event": "lease",
+            "identity": lease.identity,
+            "lease_id": lease.lease_id,
+            "epoch": lease.epoch,
+            "phase": plan.phase,
+            "arm_l": plan.arm_l,
+            "arm_k": plan.arm_k,
+            "attempts": plan.attempts,
+            "reroot": plan.reroot,
+            "reason": plan.reason,
+            "anchor_tick": lease.anchor_tick,
+            "nonce_start": lease.nonce_start,
+            "nonce_count": lease.nonce_count,
+            "parent": has_parent,
+            "parent_score": task.parent_score,
+            "parent_shift": task.parent_shift,
+        }));
         if has_parent && anchor.is_none() {
             self.report_not_configured(&lease.lease_id, "parent lease requires an anchor");
             return Ok(());
@@ -1190,6 +1203,20 @@ impl SubmitSink {
             "{:08x}",
             u32::from_le_bytes([digest[0], digest[1], digest[2], digest[3]])
         );
+        if ui::active() {
+            ui::emit_if_ui(serde_json::json!({
+                "event": "candidate",
+                "identity": self.identity,
+                "lease_id": lease_id,
+                "worker_id": self.worker_id,
+                "anchor_tick": self.anchor_tick,
+                "offset": offset,
+                "nonce": hex::encode(nonce),
+                "score": scored.error,
+                "shift": scored.shift,
+                "ann_hex": hex::encode(&scored.ann),
+            }));
+        }
         let candidate = CandidateRequest {
             lease_id: lease_id.to_string(),
             worker_id: self.worker_id.clone(),
@@ -1504,6 +1531,26 @@ impl Submitter {
 
     fn complete(&mut self, (job, result): (SubmitJob, SubmitResult)) {
         self.busy.remove(&job.key);
+        let (status, reason) = match &result {
+            SubmitResult::Gateway(SubmitOutcome::Accepted) => ("accepted", None),
+            SubmitResult::Gateway(SubmitOutcome::Duplicate) => ("duplicate", None),
+            SubmitResult::Gateway(SubmitOutcome::Rejected(reason)) => {
+                ("rejected", Some(reason.as_str()))
+            }
+            SubmitResult::Gateway(SubmitOutcome::Unauthorized) => ("unauthorized", None),
+            SubmitResult::Expired => ("expired", None),
+            SubmitResult::Failed(reason) => ("failed", Some(reason.as_str())),
+            SubmitResult::Wal(reason) => ("wal", Some(reason.as_str())),
+            SubmitResult::Closed => ("closed", None),
+        };
+        ui::emit_if_ui(serde_json::json!({
+            "event": "submission",
+            "lease_id": job.candidate.lease_id,
+            "nonce": job.candidate.nonce,
+            "score": job.candidate.score,
+            "status": status,
+            "reason": reason,
+        }));
         if let SubmitResult::Gateway(SubmitOutcome::Rejected(reason)) = &result {
             debug!(lease_id = %job.candidate.lease_id, nonce = job.candidate.nonce, %reason, "candidate rejected");
             if is_closed_lease_reason(reason) {
@@ -2065,17 +2112,14 @@ fn run_scan(request: ScanRequest, mut engines: Vec<Engine>) -> ScanResult {
     if !batches.is_empty() {
         let lease_id = request.lease_id.to_string();
         let progress = Some(Arc::new(move |event: gpu_scan::DeviceProgress| {
-            println!(
-                "{}",
-                serde_json::json!({
-                    "event": "gpu_progress",
-                    "lease_id": lease_id,
-                    "device": event.device,
-                    "walks": event.walks,
-                    "done": event.done,
-                    "elapsed_ms": event.elapsed_ms as u64,
-                })
-            );
+            ui::emit(serde_json::json!({
+                "event": "gpu_progress",
+                "lease_id": lease_id,
+                "device": event.device,
+                "walks": event.walks,
+                "done": event.done,
+                "elapsed_ms": event.elapsed_ms as u64,
+            }));
         })
             as Arc<dyn Fn(gpu_scan::DeviceProgress) + Send + Sync>);
         // Each round launches at most `per_device` entries per GPU so the
@@ -2215,6 +2259,24 @@ fn run_scan(request: ScanRequest, mut engines: Vec<Engine>) -> ScanResult {
                             offset: outcome.offset,
                         });
                     }
+                    let best = control.best();
+                    let seconds = started.elapsed().as_secs_f64();
+                    ui::emit_progress_if_ui(serde_json::json!({
+                        "event": "scan_progress",
+                        "lease_id": request.lease_id,
+                        "device": "gpu",
+                        "worker": null,
+                        "offset": 0,
+                        "walks": control.processed(),
+                        "best_shift": best.map(|(shift, _, _)| shift),
+                        "best_error": best.map(|(_, error, _)| error),
+                        "elapsed_ms": started.elapsed().as_millis() as u64,
+                        "walks_per_sec": if seconds > 0.0 {
+                            ((control.processed() as f64 / seconds) * 100.0).round() / 100.0
+                        } else {
+                            0.0
+                        },
+                    }));
                 }
                 Err(gpu_error) => {
                     if !request.allow_gpu_fallback {
@@ -2386,18 +2448,15 @@ fn report_progress(
     best: Option<(u32, u32, u64)>,
     started: Instant,
 ) {
-    println!(
-        "{}",
-        progress_payload(
-            lease_id,
-            device,
-            worker,
-            offset,
-            walks,
-            best,
-            started.elapsed()
-        )
-    );
+    ui::emit(progress_payload(
+        lease_id,
+        device,
+        worker,
+        offset,
+        walks,
+        best,
+        started.elapsed(),
+    ));
 }
 
 fn progress_payload(
@@ -2449,14 +2508,11 @@ fn decode_targets(raw: &str) -> Result<Vec<u8>> {
 }
 
 fn report_status(lease_id: &str, status: &str, reason: &str) {
-    println!(
-        "{}",
-        serde_json::json!({
-            "status": status,
-            "lease_id": lease_id,
-            "reason": reason,
-        })
-    );
+    ui::emit(serde_json::json!({
+        "status": status,
+        "lease_id": lease_id,
+        "reason": reason,
+    }));
 }
 
 /// The pool-broadcast search direction, resolved against the lease nonce.
@@ -2617,10 +2673,9 @@ fn report_attempt(
     exit: &str,
     elapsed: Duration,
 ) {
-    println!(
-        "{}",
-        attempt_payload(lease_id, plan, walks, best, remaining, exit, elapsed)
-    );
+    ui::emit(attempt_payload(
+        lease_id, plan, walks, best, remaining, exit, elapsed,
+    ));
 }
 
 /// `--once` may only fail for configuration or work failures. A scan that

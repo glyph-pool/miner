@@ -33,6 +33,11 @@ jobs:
       - name: Test
         run: cargo test --all-targets
 
+      - name: TUI PTY smoke
+        run: |
+          cargo build --bin glyph-pool-miner
+          python3 tests/tui-pty-smoke.py target/debug/glyph-pool-miner
+
       - name: Release build
         run: cargo build --release --locked
 

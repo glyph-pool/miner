@@ -6,6 +6,7 @@ use glyph_pool_miner::runner::{self, Options};
 use glyph_pool_miner::scoring::{self, EngineConfig, EngineKind, parse_hex32};
 use glyph_pool_miner::selfcheck;
 use glyph_pool_miner::vectors;
+use std::io::IsTerminal;
 use std::path::PathBuf;
 use std::str::FromStr;
 use tracing_subscriber::EnvFilter;
@@ -33,7 +34,10 @@ struct Cli {
     /// Use the SHA-256 demo scorer instead of the bpp9000 kernel.
     #[arg(long)]
     demo: bool,
-    /// Accepted for HiveOS compatibility; the current client is headless.
+    /// Force the interactive terminal console.
+    #[arg(long, conflicts_with = "no_tui")]
+    tui: bool,
+    /// Force headless JSON output (HiveOS, CI, or a non-interactive terminal).
     #[arg(long, hide = true)]
     no_tui: bool,
     /// Use the authenticated WebSocket transport (default). The miner tries
@@ -272,14 +276,16 @@ fn engine_config(
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
-        )
-        .with_writer(std::io::stderr)
-        .init();
-
     let cli = Cli::parse();
+    let has_command = cli.command.is_some();
+    let interactive = !has_command
+        && !cli.no_tui
+        && (cli.tui || (std::io::stdin().is_terminal() && std::io::stdout().is_terminal()));
+    if cli.tui && has_command {
+        anyhow::bail!("--tui is only available in worker mode");
+    }
+    init_tracing(interactive)?;
+
     match cli.command {
         Some(Command::Selfcheck(args)) => {
             let (task, vectors) = resolve_paths(args.task, args.vectors, args.testdata)?;
@@ -450,7 +456,7 @@ async fn main() -> anyhow::Result<()> {
         }
         None => {
             let name = cli.name.unwrap_or_else(default_name);
-            runner::run(Options {
+            let options = Options {
                 gateway: cli.gateway,
                 name,
                 threads: cli
@@ -462,10 +468,39 @@ async fn main() -> anyhow::Result<()> {
                 websocket: cli.websocket,
                 device: cli.device,
                 gpus: cli.gpu,
-            })
-            .await
+            };
+            if interactive {
+                glyph_pool_miner::tui::run(options).await
+            } else {
+                runner::run(options).await
+            }
         }
     }
+}
+
+fn init_tracing(interactive: bool) -> anyhow::Result<()> {
+    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
+    if interactive {
+        let path = std::env::var("GLYPH_POOL_LOG_FILE")
+            .unwrap_or_else(|_| "/tmp/glyph-pool-miner.log".to_string());
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+            .with_context(|| format!("open TUI log file {path}"))?;
+        let writer = move || file.try_clone().expect("clone TUI log file");
+        tracing_subscriber::fmt()
+            .with_env_filter(filter)
+            .with_ansi(false)
+            .with_writer(writer)
+            .init();
+    } else {
+        tracing_subscriber::fmt()
+            .with_env_filter(filter)
+            .with_writer(std::io::stderr)
+            .init();
+    }
+    Ok(())
 }
 
 fn resolve_paths(

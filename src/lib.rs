@@ -7,6 +7,8 @@ pub mod runner;
 pub mod score;
 pub mod scoring;
 pub mod selfcheck;
+pub mod tui;
+pub mod ui;
 pub mod vectors;
 pub mod wal;
 
