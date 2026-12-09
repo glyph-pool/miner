@@ -1,5 +1,14 @@
 import { parse as parseToml } from "smol-toml";
 import { z } from "zod";
+import { normalizeRigId, RIG_ID_MAX_LENGTH } from "../rig/credentials";
+import {
+  AUTO_UPDATE_MODES,
+  type AutoUpdateMode,
+  CHANNELS,
+  type Channel,
+  isAutoUpdateMode,
+  isChannel,
+} from "../update/channels";
 
 export const THEMES = ["graphite", "monochrome", "high-contrast"] as const;
 export type ThemeName = (typeof THEMES)[number];
@@ -10,25 +19,28 @@ export type ConfigKey =
   | "apiUrl"
   | "wsUrl"
   | "scorerPath"
-  | "username"
+  | "rigId"
   | "theme"
   | "ascii"
   | "color"
-  | "reducedMotion";
+  | "reducedMotion"
+  | "channel"
+  | "autoUpdate";
 
 export interface ConfigValues {
   apiUrl: string;
   wsUrl: string;
   scorerPath: string;
-  username: string;
+  rigId: string;
   theme: ThemeName;
   ascii: boolean;
   color: boolean;
   reducedMotion: boolean;
+  channel: Channel;
+  autoUpdate: AutoUpdateMode;
 }
 
 export interface ResolvedConfig extends ConfigValues {
-  username: string;
   configPath: string;
   configFileLoaded: boolean;
   sources: Record<ConfigKey, ConfigSource>;
@@ -48,11 +60,13 @@ const DEFAULTS: ConfigValues = {
   apiUrl: "https://api.pool.glyphq.org",
   wsUrl: "wss://api.pool.glyphq.org",
   scorerPath: "glyph-scorer",
-  username: "",
+  rigId: "",
   theme: "graphite",
   ascii: false,
   color: true,
   reducedMotion: false,
+  channel: "stable",
+  autoUpdate: "notify",
 };
 
 const fileSchema = z
@@ -60,11 +74,12 @@ const fileSchema = z
     api_url: z.string().optional(),
     ws_url: z.string().optional(),
     scorer_path: z.string().min(1).optional(),
-    username: z.string().min(1).max(64).optional(),
     theme: z.enum(THEMES).optional(),
     ascii: z.boolean().optional(),
     color: z.boolean().optional(),
     reduced_motion: z.boolean().optional(),
+    channel: z.enum(CHANNELS).optional(),
+    auto_update: z.enum(AUTO_UPDATE_MODES).optional(),
   })
   .strict();
 
@@ -77,6 +92,9 @@ const FORBIDDEN_FILE_KEYS: Record<string, true> = {
   api_key: true,
   secret: true,
   session_token: true,
+  rig: true,
+  rig_id: true,
+  rigid: true,
 };
 
 const SECRET_FLAG_PREFIXES = ["--password", "--token", "--secret", "--bearer"];
@@ -154,7 +172,13 @@ export function parseCliArgs(argv: string[]): ParsedCli {
         values.scorerPath = takeValue();
         break;
       case "--username":
-        values.username = takeValue();
+        // Removed with the account-login path; kept as a stable error.
+        throw new ConfigError(
+          "config.unknown_flag",
+          "username/password auth was removed; use --rig <id>",
+        );
+      case "--rig":
+        values.rigId = takeValue();
         break;
       case "--theme": {
         const theme = takeValue();
@@ -174,6 +198,28 @@ export function parseCliArgs(argv: string[]): ParsedCli {
       case "--reduced-motion":
         values.reducedMotion = true;
         break;
+      case "--channel": {
+        const value = takeValue();
+        if (!isChannel(value)) {
+          throw new ConfigError(
+            "config.invalid_channel",
+            `unknown channel: ${value} (use stable, beta, or nightly)`,
+          );
+        }
+        values.channel = value;
+        break;
+      }
+      case "--auto-update": {
+        const value = takeValue();
+        if (!isAutoUpdateMode(value)) {
+          throw new ConfigError(
+            "config.invalid_auto_update",
+            `unknown auto-update mode: ${value} (use notify or off)`,
+          );
+        }
+        values.autoUpdate = value;
+        break;
+      }
       default:
         throw new ConfigError("config.unknown_flag", `unknown flag: ${name}`);
     }
@@ -223,6 +269,28 @@ export function resolveConfig(input: ConfigInput): ResolvedConfig {
   apply("apiUrl", env.GLYPH_POOL_API_URL, "env");
   apply("wsUrl", env.GLYPH_POOL_WS_URL, "env");
   apply("scorerPath", env.GLYPH_SCORER_PATH, "env");
+  apply("rigId", env.GLYPH_RIG_ID, "env");
+
+  const envChannel = env.GLYPH_MINER_CHANNEL;
+  if (envChannel !== undefined) {
+    if (!isChannel(envChannel)) {
+      throw new ConfigError(
+        "config.invalid_channel",
+        `unknown GLYPH_MINER_CHANNEL: ${envChannel} (use stable, beta, or nightly)`,
+      );
+    }
+    apply("channel", envChannel, "env");
+  }
+  const envAutoUpdate = env.GLYPH_MINER_AUTO_UPDATE;
+  if (envAutoUpdate !== undefined) {
+    if (!isAutoUpdateMode(envAutoUpdate)) {
+      throw new ConfigError(
+        "config.invalid_auto_update",
+        `unknown GLYPH_MINER_AUTO_UPDATE: ${envAutoUpdate} (use notify or off)`,
+      );
+    }
+    apply("autoUpdate", envAutoUpdate, "env");
+  }
 
   if (env.NO_COLOR !== undefined) {
     apply("color", false, "env");
@@ -232,20 +300,33 @@ export function resolveConfig(input: ConfigInput): ResolvedConfig {
   apply("apiUrl", parsed.values.apiUrl, "cli");
   apply("wsUrl", parsed.values.wsUrl, "cli");
   apply("scorerPath", parsed.values.scorerPath, "cli");
-  apply("username", parsed.values.username, "cli");
+  apply("rigId", parsed.values.rigId, "cli");
   apply("theme", parsed.values.theme, "cli");
   apply("ascii", parsed.values.ascii, "cli");
   apply("color", parsed.values.color, "cli");
   apply("reducedMotion", parsed.values.reducedMotion, "cli");
+  apply("channel", parsed.values.channel, "cli");
+  apply("autoUpdate", parsed.values.autoUpdate, "cli");
 
   const apiUrl = normalizeUrl(values.apiUrl, "api");
   const wsUrl = normalizeUrl(values.wsUrl, "ws");
 
-  if (values.username.length > 64) {
-    throw new ConfigError("config.invalid_username", "username must be at most 64 bytes");
-  }
   if (values.scorerPath.trim().length === 0) {
     throw new ConfigError("config.invalid_scorer", "scorer path must not be empty");
+  }
+  if (values.rigId.length > RIG_ID_MAX_LENGTH) {
+    throw new ConfigError(
+      "config.invalid_rig",
+      `rig ID must be at most ${RIG_ID_MAX_LENGTH} bytes`,
+    );
+  }
+  if (values.rigId.length > 0) {
+    try {
+      values.rigId = normalizeRigId(values.rigId);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : "invalid rig ID";
+      throw new ConfigError("config.invalid_rig", message);
+    }
   }
 
   return {
@@ -302,11 +383,12 @@ function applyFile(
   apply("apiUrl", file.api_url, "file");
   apply("wsUrl", file.ws_url, "file");
   apply("scorerPath", file.scorer_path, "file");
-  apply("username", file.username, "file");
   apply("theme", file.theme, "file");
   apply("ascii", file.ascii, "file");
   apply("color", file.color, "file");
   apply("reducedMotion", file.reduced_motion, "file");
+  apply("channel", file.channel, "file");
+  apply("autoUpdate", file.auto_update, "file");
 }
 
 const LOOPBACK_HOSTS: Record<string, true> = {
@@ -363,12 +445,16 @@ export function configHelp(): string {
     "  --api-url <url>          Pool HTTP API origin",
     "  --ws-url <url>           GPP/1 WebSocket origin",
     "  --scorer <path>          glyph-scorer binary or PATH name",
-    "  --username <name>        Prefill the login username",
+    "  --rig <id>               Rig ID credential (or GLYPH_RIG_ID)",
     "  --theme <name>           graphite | monochrome | high-contrast",
     "  --ascii                  ASCII-only borders and glyphs",
     "  --no-color               Disable ANSI color",
     "  --reduced-motion         Freeze animated views",
+    "  --channel <name>         stable | beta | nightly (default: stable)",
+    "  --auto-update <mode>     notify | off (default: notify)",
     "  --help                   Print usage and exit",
     "  --version                Print version and exit",
+    "",
+    "  glyph-miner update [--channel <name>] [--check] [--allow-downgrade]",
   ].join("\n");
 }

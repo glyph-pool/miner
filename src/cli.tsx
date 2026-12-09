@@ -2,10 +2,7 @@ import { readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { createCliRenderer } from "@opentui/core";
 import { createRoot } from "@opentui/react";
-import pkg from "../package.json";
 import { App } from "./app";
-import { AuthError } from "./lib/auth";
-import { SessionManager } from "./lib/auth/session";
 import {
   ConfigError,
   configHelp,
@@ -13,7 +10,11 @@ import {
   type ResolvedConfig,
   resolveConfig,
 } from "./lib/config";
-import { SessionStore } from "./lib/secrets";
+import { RigError, RigManager, RigStore } from "./lib/rig";
+import { runUpdateCommand } from "./lib/update/cli";
+import { UpdateError } from "./lib/update/errors";
+import { resolveInstallPath } from "./lib/update/install-path";
+import { MINER_VERSION } from "./lib/version";
 
 function readConfigFile(path: string): string | null {
   try {
@@ -27,13 +28,25 @@ function readConfigFile(path: string): string | null {
 async function main(): Promise<void> {
   const argv = Bun.argv.slice(2);
 
+  if (argv[0] === "update") {
+    const code = await runUpdateCommand(argv.slice(1), {
+      env: process.env,
+      execPath: process.execPath,
+      home: homedir(),
+      currentVersion: MINER_VERSION,
+      readFile: readConfigFile,
+      stdout: (line) => process.stdout.write(`${line}\n`),
+    });
+    process.exit(code);
+  }
+
   const cli = parseCliArgs(argv);
   if (cli.help) {
     process.stdout.write(`${configHelp()}\n`);
     return;
   }
   if (cli.version) {
-    process.stdout.write(`glyph-miner ${pkg.version}\n`);
+    process.stdout.write(`glyph-miner ${MINER_VERSION}\n`);
     return;
   }
 
@@ -44,14 +57,20 @@ async function main(): Promise<void> {
     readFile: readConfigFile,
   });
 
-  const store = new SessionStore();
-  const manager = new SessionManager({
+  let installPath: string | null = null;
+  try {
+    installPath = resolveInstallPath({ env: process.env, execPath: process.execPath });
+  } catch {
+    installPath = null;
+  }
+
+  const manager = new RigManager({
     apiOrigin: config.apiUrl,
-    store,
-    prefillUsername: config.username,
+    store: new RigStore(),
+    rigId: config.rigId.length > 0 ? config.rigId : null,
   });
 
-  const restored = await manager.restore();
+  const view = await manager.restore();
   const renderer = await createCliRenderer({
     exitOnCtrlC: false,
     screenMode: "alternate-screen",
@@ -69,8 +88,8 @@ async function main(): Promise<void> {
     <App
       config={config}
       manager={manager}
-      initialView={restored.view}
-      initialError={restored.error}
+      initialView={view}
+      installPath={installPath}
       onQuit={quit}
     />,
   );
@@ -79,7 +98,9 @@ async function main(): Promise<void> {
 main().catch((error: unknown) => {
   if (error instanceof ConfigError) {
     process.stderr.write(`glyph-miner: ${error.code} ${error.message}\n`);
-  } else if (error instanceof AuthError) {
+  } else if (error instanceof RigError) {
+    process.stderr.write(`glyph-miner: ${error.code} ${error.message}\n`);
+  } else if (error instanceof UpdateError) {
     process.stderr.write(`glyph-miner: ${error.code} ${error.message}\n`);
   } else {
     const message = error instanceof Error ? error.message : String(error);

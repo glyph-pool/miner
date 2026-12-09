@@ -1,38 +1,45 @@
 import { decodePasteBytes, type KeyEvent } from "@opentui/core";
 import { useKeyboard, usePaste, useTerminalDimensions } from "@opentui/react";
-import { type ReactNode, useMemo, useRef, useState } from "react";
+import { type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Header } from "./components/header";
 import { KeyHints } from "./components/keymap";
-import { HelpOverlay, SignOutDialog, SizeGate } from "./components/modal";
+import { ForgetRigDialog, HelpOverlay, SizeGate } from "./components/modal";
 import { Nav } from "./components/nav";
 import { StatusBar } from "./components/status-bar";
-import { type AuthErrorInfo, authErrorInfo } from "./lib/auth";
-import type { SessionManager, SessionView } from "./lib/auth/session";
+import { UpdateBanner } from "./components/update-banner";
 import type { ResolvedConfig } from "./lib/config";
+import { createMiningRuntime, initialMiningView, type MiningView } from "./lib/mining";
+import {
+  RIG_ID_MAX_LENGTH,
+  type RigErrorInfo,
+  type RigManager,
+  type RigView,
+  rigErrorInfo,
+} from "./lib/rig";
 import { cyclePage, type PageId, pageForNumber } from "./lib/store/routing";
+import { checkForUpdate, resolveManifestUrl, UpdateError, type UpdateUiState } from "./lib/update";
+import { MINER_VERSION } from "./lib/version";
 import { AnnPage } from "./pages/ann";
 import { DashboardPage } from "./pages/dashboard";
-import { type LoginForm, LoginPage } from "./pages/login";
 import { MiningPage } from "./pages/mining";
 import { PayoutsPage } from "./pages/payouts";
+import { RigPromptPage } from "./pages/rig";
 import { SettingsPage } from "./pages/settings";
 import { createTheme } from "./theme";
 
 const MIN_WIDTH = 80;
 const MIN_HEIGHT = 24;
 const MAX_FRAME_WIDTH = 120;
-const MAX_USERNAME_LENGTH = 128;
-const MAX_PASSWORD_LENGTH = 256;
 
 export interface AppProps {
   config: ResolvedConfig;
-  manager: SessionManager;
-  initialView: SessionView;
-  initialError: AuthErrorInfo | null;
+  manager: RigManager;
+  initialView: RigView;
+  installPath: string | null;
   onQuit: () => void;
 }
 
-export function App({ config, manager, initialView, initialError, onQuit }: AppProps) {
+export function App({ config, manager, initialView, installPath, onQuit }: AppProps) {
   const { width, height } = useTerminalDimensions();
   const theme = useMemo(
     () => createTheme(config.theme, config.ascii),
@@ -40,135 +47,155 @@ export function App({ config, manager, initialView, initialError, onQuit }: AppP
   );
 
   const [page, setPage] = useState<PageId>("dashboard");
-  const [view, setView] = useState<SessionView>(initialView);
-  const [authError, setAuthError] = useState<AuthErrorInfo | null>(initialError);
-  const [form, setForm] = useState<LoginForm>({
-    username: initialView.username ?? config.username,
-    password: "",
-    field: "username",
-  });
-  const formRef = useRef(form);
-
-  function commitForm(next: LoginForm): void {
-    formRef.current = next;
-    setForm(next);
-  }
-  const [submitting, setSubmitting] = useState(false);
+  const [view, setView] = useState<RigView>(initialView);
+  const [editingRig, setEditingRig] = useState(initialView.status === "missing");
+  const [rigInput, setRigInput] = useState("");
+  const [rigError, setRigError] = useState<RigErrorInfo | null>(null);
+  const [savingRig, setSavingRig] = useState(false);
   const [showHelp, setShowHelp] = useState(false);
-  const [confirmSignOut, setConfirmSignOut] = useState(false);
+  const [confirmForgetRig, setConfirmForgetRig] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
-  const [apiReachable, setApiReachable] = useState<boolean | null>(
-    initialError?.code === "auth.network"
-      ? false
-      : initialView.status === "signed-in"
-        ? true
-        : null,
-  );
-  const submittingRef = useRef(false);
-  const refreshingRef = useRef(false);
+  const [updateState, setUpdateState] = useState<UpdateUiState>({ kind: "idle" });
+  const [miningView, setMiningView] = useState<MiningView | null>(null);
+  const savingRigRef = useRef(false);
+  const updateCheckRef = useRef(false);
 
-  const signedIn = view.status === "signed-in";
+  const ready = view.status === "ready";
+  const readOnly = !ready;
 
-  function appendField(text: string): void {
-    const current = formRef.current;
-    const limit = current.field === "username" ? MAX_USERNAME_LENGTH : MAX_PASSWORD_LENGTH;
-    const existing = current.field === "username" ? current.username : current.password;
-    const next = Array.from(existing + text)
-      .slice(0, limit)
-      .join("");
-    commitForm(
-      current.field === "username"
-        ? { ...current, username: next }
-        : { ...current, password: next },
-    );
-  }
-
-  function backspaceField(): void {
-    const current = formRef.current;
-    const existing = current.field === "username" ? current.username : current.password;
-    const next = Array.from(existing).slice(0, -1).join("");
-    commitForm(
-      current.field === "username"
-        ? { ...current, username: next }
-        : { ...current, password: next },
-    );
-  }
-
-  async function submitLogin(): Promise<void> {
-    if (submittingRef.current) return;
-    const current = formRef.current;
-    const username = current.username;
-    if (username.trim().length === 0 || current.password.length === 0) {
-      setAuthError({
-        code: "auth.fields_required",
-        message: "username and password are required",
-        status: null,
-        retryAfterSeconds: null,
+  const checkUpdates = useCallback(async (): Promise<void> => {
+    if (updateCheckRef.current) return;
+    updateCheckRef.current = true;
+    setUpdateState({ kind: "checking" });
+    try {
+      const check = await checkForUpdate({
+        manifestUrl: resolveManifestUrl(process.env, config.channel),
+        channel: config.channel,
+        currentVersion: MINER_VERSION,
+        platform: process.platform,
+        arch: process.arch,
+        fetchImpl: (input, init) => globalThis.fetch(input, init),
       });
+      const checkedAt = `${new Date().toISOString().slice(11, 19)}Z`;
+      if (check.comparison > 0) {
+        setUpdateState({
+          kind: "available",
+          version: check.release.version,
+          channel: config.channel,
+          checkedAt,
+        });
+      } else if (check.comparison < 0) {
+        setUpdateState({
+          kind: "ahead",
+          version: check.release.version,
+          channel: config.channel,
+          checkedAt,
+        });
+      } else {
+        setUpdateState({ kind: "up-to-date", version: MINER_VERSION, checkedAt });
+      }
+    } catch (error) {
+      const code = error instanceof UpdateError ? error.code : "update.check_failed";
+      const message = error instanceof Error ? error.message : String(error);
+      setUpdateState({ kind: "error", code, message });
+    } finally {
+      updateCheckRef.current = false;
+    }
+  }, [config.channel]);
+
+  useEffect(() => {
+    if (config.autoUpdate === "notify") void checkUpdates();
+  }, [config.autoUpdate, checkUpdates]);
+
+  useEffect(() => {
+    const rigId = view.rigId;
+    if (!ready || rigId === null) {
+      setMiningView(null);
       return;
     }
-
-    submittingRef.current = true;
-    setSubmitting(true);
-    setAuthError(null);
-    try {
-      const next = await manager.signIn(username, current.password);
-      setView(next);
-      setApiReachable(true);
-      setPage("dashboard");
-      setNotice(null);
-      commitForm({ ...formRef.current, password: "", field: "username" });
-    } catch (error) {
-      const info = authErrorInfo(error);
-      setAuthError(info);
-      setApiReachable(info.code !== "auth.network");
-      commitForm({ ...formRef.current, password: "", field: "password" });
-    } finally {
-      submittingRef.current = false;
-      setSubmitting(false);
-    }
-  }
-
-  async function refreshSession(): Promise<void> {
-    if (refreshingRef.current || !signedIn) return;
-    refreshingRef.current = true;
-    try {
-      const next = await manager.refresh();
-      setView(next);
-      setAuthError(null);
-      setApiReachable(true);
-      setNotice("session refreshed");
-    } catch (error) {
-      const info = authErrorInfo(error);
-      setAuthError(info);
-      setApiReachable(info.code !== "auth.network");
-      if (info.code === "auth.session_expired") {
-        const next = await manager.invalidate();
-        setView(next);
-        commitForm({
-          ...formRef.current,
-          username: next.username ?? formRef.current.username,
-          password: "",
-        });
-      }
-    } finally {
-      refreshingRef.current = false;
-    }
-  }
-
-  async function performSignOut(): Promise<void> {
-    setConfirmSignOut(false);
-    setNotice(null);
-    const result = await manager.signOut();
-    setView(result.view);
-    setAuthError(result.error);
-    setApiReachable(null);
-    setPage("dashboard");
-    commitForm({
-      username: result.view.username ?? config.username,
-      password: "",
-      field: "username",
+    const runtime = createMiningRuntime({
+      wsUrl: config.wsUrl,
+      rigId,
+      scorerPath: config.scorerPath,
+      clientVersion: MINER_VERSION,
+      env: process.env,
     });
+    setMiningView(runtime.snapshot);
+    const unsubscribe = runtime.subscribe((next) => setMiningView(next));
+    runtime.start();
+    return () => {
+      unsubscribe();
+      runtime.stop();
+    };
+  }, [ready, view.rigId, config.wsUrl, config.scorerPath]);
+
+  const miningSnapshot = useMemo(
+    () =>
+      miningView ??
+      initialMiningView({
+        rigConfigured: ready,
+        rigLabel: view.maskedRigId,
+        endpoint: config.wsUrl,
+      }),
+    [miningView, ready, view.maskedRigId, config.wsUrl],
+  );
+
+  function appendRigInput(text: string): void {
+    setRigInput((current) =>
+      Array.from(current + text)
+        .slice(0, RIG_ID_MAX_LENGTH)
+        .join(""),
+    );
+  }
+
+  function backspaceRigInput(): void {
+    setRigInput((current) => Array.from(current).slice(0, -1).join(""));
+  }
+
+  async function submitRig(): Promise<void> {
+    if (savingRigRef.current) return;
+    const previous = view.status;
+    savingRigRef.current = true;
+    setSavingRig(true);
+    setRigError(null);
+    try {
+      const next = await manager.replace(rigInput);
+      setView(next);
+      setEditingRig(false);
+      setRigInput("");
+      setNotice(previous === "ready" ? "rig credential replaced" : null);
+      if (previous !== "ready") setPage("dashboard");
+    } catch (error) {
+      setRigError(rigErrorInfo(error));
+    } finally {
+      savingRigRef.current = false;
+      setSavingRig(false);
+    }
+  }
+
+  function cancelRigEdit(): void {
+    if (!ready) {
+      setRigInput("");
+      setRigError(null);
+      return;
+    }
+    setEditingRig(false);
+    setRigInput("");
+    setRigError(null);
+  }
+
+  async function performForgetRig(): Promise<void> {
+    setConfirmForgetRig(false);
+    try {
+      const next = await manager.clear();
+      setView(next);
+      setEditingRig(true);
+      setRigInput("");
+      setRigError(null);
+      setNotice("rig credential cleared; enter a Rig ID to reconnect");
+    } catch (error) {
+      setNotice(rigErrorInfo(error).message);
+    }
   }
 
   useKeyboard((key: KeyEvent) => {
@@ -182,38 +209,29 @@ export function App({ config, manager, initialView, initialError, onQuit }: AppP
       return;
     }
 
-    if (confirmSignOut) {
+    if (confirmForgetRig) {
       if (key.name === "return") {
-        void performSignOut();
+        void performForgetRig();
       } else if (key.name === "escape") {
-        setConfirmSignOut(false);
+        setConfirmForgetRig(false);
       }
       return;
     }
 
-    if (!signedIn) {
-      if (key.name === "tab") {
-        commitForm({
-          ...formRef.current,
-          field: formRef.current.field === "username" ? "password" : "username",
-        });
-        return;
-      }
+    if (editingRig) {
       if (key.name === "return") {
-        void submitLogin();
+        void submitRig();
         return;
       }
       if (key.name === "backspace") {
-        backspaceField();
+        backspaceRigInput();
         return;
       }
       if (key.name === "escape") {
-        if (authError !== null) {
-          setAuthError(null);
-        } else if (formRef.current.field === "username") {
-          commitForm({ ...formRef.current, username: "" });
+        if (rigError !== null) {
+          setRigError(null);
         } else {
-          commitForm({ ...formRef.current, password: "" });
+          cancelRigEdit();
         }
         return;
       }
@@ -222,7 +240,7 @@ export function App({ config, manager, initialView, initialError, onQuit }: AppP
         return;
       }
       const text = printableText(key);
-      if (text !== null) appendField(text);
+      if (text !== null) appendRigInput(text);
       return;
     }
 
@@ -234,8 +252,19 @@ export function App({ config, manager, initialView, initialError, onQuit }: AppP
       setShowHelp(true);
       return;
     }
-    if (key.name === "l" && key.shift) {
-      if (page === "settings") setConfirmSignOut(true);
+    if (page === "settings" && key.name === "u" && !key.ctrl && !key.meta) {
+      void checkUpdates();
+      return;
+    }
+    if (page === "settings" && key.name === "e" && !key.ctrl && !key.meta) {
+      setEditingRig(true);
+      setRigInput("");
+      setRigError(null);
+      setNotice(null);
+      return;
+    }
+    if (page === "settings" && key.name === "x" && !key.ctrl && !key.meta) {
+      setConfirmForgetRig(true);
       return;
     }
     const direct = pageForNumber(key.name);
@@ -253,22 +282,18 @@ export function App({ config, manager, initialView, initialError, onQuit }: AppP
     }
     if (key.name === "tab" && key.shift) {
       setPage((current) => cyclePage(current, -1));
-      return;
-    }
-    if (key.name === "r") {
-      void refreshSession();
     }
   });
 
   usePaste((event) => {
-    if (signedIn || showHelp || confirmSignOut) return;
+    if (!editingRig || showHelp || confirmForgetRig) return;
     const text = Array.from(decodePasteBytes(event.bytes))
       .filter((character) => {
         const code = character.codePointAt(0) ?? 0;
         return code >= 0x20 && code !== 0x7f;
       })
       .join("");
-    if (text.length > 0) appendField(text);
+    if (text.length > 0) appendRigInput(text);
   });
 
   const frameWidth = Math.min(MAX_FRAME_WIDTH, width);
@@ -280,18 +305,22 @@ export function App({ config, manager, initialView, initialError, onQuit }: AppP
 
   let body: ReactNode;
   if (showHelp) {
-    body = <HelpOverlay theme={theme} width={contentWidth} page={page} signedIn={signedIn} />;
-  } else if (confirmSignOut) {
-    body = <SignOutDialog theme={theme} width={contentWidth} />;
-  } else if (!signedIn) {
     body = (
-      <LoginPage
+      <HelpOverlay theme={theme} width={contentWidth} page={page} hasRig={ready && !editingRig} />
+    );
+  } else if (confirmForgetRig) {
+    body = <ForgetRigDialog theme={theme} width={contentWidth} />;
+  } else if (editingRig || readOnly) {
+    body = (
+      <RigPromptPage
         theme={theme}
         width={contentWidth}
-        form={form}
-        error={authError}
-        submitting={submitting}
-        keyringAvailable={view.keyringAvailable}
+        value={rigInput}
+        error={rigError}
+        warning={view.warning}
+        saving={savingRig}
+        canCancel={ready}
+        storagePath={view.storagePath}
         apiUrl={config.apiUrl}
       />
     );
@@ -299,20 +328,14 @@ export function App({ config, manager, initialView, initialError, onQuit }: AppP
     switch (page) {
       case "dashboard":
         body = (
-          <DashboardPage
-            theme={theme}
-            width={contentWidth}
-            apiUrl={config.apiUrl}
-            session={view}
-            error={authError}
-          />
+          <DashboardPage theme={theme} width={contentWidth} apiUrl={config.apiUrl} rig={view} />
         );
         break;
       case "mining":
-        body = <MiningPage theme={theme} width={contentWidth} />;
+        body = <MiningPage theme={theme} width={contentWidth} snapshot={miningSnapshot} />;
         break;
       case "ann":
-        body = <AnnPage theme={theme} width={contentWidth} />;
+        body = <AnnPage theme={theme} width={contentWidth} snapshot={miningSnapshot} />;
         break;
       case "payouts":
         body = <PayoutsPage theme={theme} width={contentWidth} />;
@@ -323,21 +346,33 @@ export function App({ config, manager, initialView, initialError, onQuit }: AppP
             theme={theme}
             width={contentWidth}
             config={config}
-            session={view}
+            rig={view}
             notice={notice}
+            version={MINER_VERSION}
+            installPath={installPath}
+            update={updateState}
           />
         );
         break;
     }
   }
 
-  const connection = signedIn ? "session valid · pool not connected" : "signed out";
+  const connection = ready ? "rig ready · pool not connected" : "rig required";
+  const showUpdateBanner = updateState.kind === "available" && page !== "settings" && ready;
 
   return (
     <box style={{ width: "100%", height: "100%", flexDirection: "row", justifyContent: "center" }}>
       <box style={{ width: frameWidth, height: "100%", flexDirection: "column" }}>
         <Header theme={theme} connection={connection} width={contentWidth} />
-        <Nav theme={theme} page={page} signedIn={signedIn} />
+        <Nav theme={theme} page={page} hasRig={ready} />
+        {showUpdateBanner && updateState.kind === "available" ? (
+          <UpdateBanner
+            theme={theme}
+            width={contentWidth}
+            version={updateState.version}
+            channel={updateState.channel}
+          />
+        ) : null}
         <box
           style={{
             flexGrow: 1,
@@ -349,8 +384,8 @@ export function App({ config, manager, initialView, initialError, onQuit }: AppP
         >
           {body}
         </box>
-        <StatusBar theme={theme} session={view} apiReachable={apiReachable} />
-        <KeyHints theme={theme} page={page} signedIn={signedIn} />
+        <StatusBar theme={theme} rig={view} />
+        <KeyHints theme={theme} page={page} hasRig={ready && !editingRig} />
       </box>
     </box>
   );

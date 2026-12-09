@@ -25,11 +25,15 @@ describe("config resolution", () => {
     expect(config.apiUrl).toBe("https://api.pool.glyphq.org");
     expect(config.wsUrl).toBe("wss://api.pool.glyphq.org");
     expect(config.scorerPath).toBe("glyph-scorer");
-    expect(config.username).toBe("");
+    expect(config.rigId).toBe("");
     expect(config.theme).toBe("graphite");
+    expect(config.channel).toBe("stable");
+    expect(config.autoUpdate).toBe("notify");
     expect(config.configFileLoaded).toBe(false);
     expect(config.configPath).toBe("/home/tester/.config/glyph-pool/config.toml");
     expect(config.sources.apiUrl).toBe("default");
+    expect(config.sources.channel).toBe("default");
+    expect(config.sources.autoUpdate).toBe("default");
   });
 
   it("applies cli over env over file over defaults and records the source", () => {
@@ -38,13 +42,27 @@ describe("config resolution", () => {
       'ws_url = "ws://localhost:4000"',
       'theme = "high-contrast"',
       'scorer_path = "/file/scorer"',
+      'channel = "beta"',
+      'auto_update = "off"',
     ].join("\n");
 
     const config = resolve({
-      argv: ["--api-url", "http://localhost:4100", "--theme", "monochrome"],
+      argv: [
+        "--api-url",
+        "http://localhost:4100",
+        "--theme",
+        "monochrome",
+        "--channel",
+        "nightly",
+        "--auto-update",
+        "notify",
+      ],
       env: {
         GLYPH_POOL_API_URL: "http://127.0.0.1:4200",
         GLYPH_SCORER_PATH: "/env/scorer",
+        GLYPH_RIG_ID: "rig-env",
+        GLYPH_MINER_CHANNEL: "stable",
+        GLYPH_MINER_AUTO_UPDATE: "off",
       },
       readFile: (path) => (path.endsWith("config.toml") ? file : null),
     });
@@ -53,11 +71,46 @@ describe("config resolution", () => {
     expect(config.wsUrl).toBe("ws://localhost:4000");
     expect(config.scorerPath).toBe("/env/scorer");
     expect(config.theme).toBe("monochrome");
+    expect(config.channel).toBe("nightly");
+    expect(config.autoUpdate).toBe("notify");
+    expect(config.rigId).toBe("rig-env");
     expect(config.sources.apiUrl).toBe("cli");
     expect(config.sources.wsUrl).toBe("file");
     expect(config.sources.scorerPath).toBe("env");
     expect(config.sources.theme).toBe("cli");
+    expect(config.sources.channel).toBe("cli");
+    expect(config.sources.autoUpdate).toBe("cli");
+    expect(config.sources.rigId).toBe("env");
     expect(config.configFileLoaded).toBe(true);
+  });
+
+  it("accepts a rig credential only from cli or environment", () => {
+    const cli = resolve({ argv: ["--rig", "rig-cli"] });
+    expect(cli.rigId).toBe("rig-cli");
+    expect(cli.sources.rigId).toBe("cli");
+
+    const env = resolve({ env: { GLYPH_RIG_ID: "rig-env" } });
+    expect(env.rigId).toBe("rig-env");
+    expect(env.sources.rigId).toBe("env");
+  });
+
+  it("rejects invalid rig credentials from cli and environment", () => {
+    expect(() => resolve({ argv: ["--rig", "has space"] })).toThrowError(ConfigError);
+    expect(() => resolve({ argv: ["--rig", "x".repeat(4097)] })).toThrowError(/at most 4096 bytes/);
+    expect(() => resolve({ env: { GLYPH_RIG_ID: " " } })).toThrowError(/rig ID is required/);
+  });
+
+  it("rejects invalid channel and auto-update values from every source", () => {
+    expect(() => parseCliArgs(["--channel", "canary"])).toThrowError(/unknown channel/);
+    expect(() => parseCliArgs(["--auto-update", "auto"])).toThrowError(/unknown auto-update/);
+    expect(() => resolve({ env: { GLYPH_MINER_CHANNEL: "canary" } })).toThrowError(
+      /GLYPH_MINER_CHANNEL/,
+    );
+    expect(() => resolve({ env: { GLYPH_MINER_AUTO_UPDATE: "auto" } })).toThrowError(
+      /GLYPH_MINER_AUTO_UPDATE/,
+    );
+    expect(() => resolve({ readFile: () => 'channel = "canary"' })).toThrowError(ConfigError);
+    expect(() => resolve({ readFile: () => 'auto_update = "auto"' })).toThrowError(ConfigError);
   });
 
   it("honours XDG_CONFIG_HOME only when absolute", () => {
@@ -89,6 +142,11 @@ describe("config resolution", () => {
         readFile: () => 'token = "secret-value"',
       }),
     ).toThrowError(/secret field is not allowed/);
+    expect(() =>
+      resolve({
+        readFile: () => 'rig_id = "rig-secret"',
+      }),
+    ).toThrowError(/secret field is not allowed/);
   });
 
   it("rejects non-origin and insecure URLs", () => {
@@ -110,6 +168,10 @@ describe("config resolution", () => {
     expect(() => parseCliArgs(["--bearer", "abc"])).toThrowError(/secrets are not accepted/);
   });
 
+  it("rejects the removed username flag with an actionable error", () => {
+    expect(() => parseCliArgs(["--username", "miner"])).toThrowError(/use --rig/);
+  });
+
   it("maps NO_COLOR to monochrome unless the cli overrides the theme", () => {
     const config = resolve({ env: { NO_COLOR: "1" } });
     expect(config.color).toBe(false);
@@ -122,10 +184,8 @@ describe("config resolution", () => {
   });
 
   it("supports ascii and reduced-motion flags", () => {
-    const config = resolve({ argv: ["--ascii", "--reduced-motion", "--username", "miner"] });
+    const config = resolve({ argv: ["--ascii", "--reduced-motion"] });
     expect(config.ascii).toBe(true);
     expect(config.reducedMotion).toBe(true);
-    expect(config.username).toBe("miner");
-    expect(config.sources.username).toBe("cli");
   });
 });

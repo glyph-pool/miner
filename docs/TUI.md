@@ -48,10 +48,11 @@ section rule; actual rendering uses box-drawing characters unless `--ascii` is s
   phase when known, otherwise `epoch —`. Header right: connection glyph and RTT.
 - Connection glyphs are text-bearing and never color-only: `* live`, `~ syncing`,
   `! degraded`, `x offline`, `? unknown`. A stalled session shows `x offline (retry <n>s)`.
-- Navigation shows five page tabs; the active tab is inverse-video with brackets. Auth
-  pages hide the tabs because there is no session to navigate.
-- Status bar: `phase`, in-flight/cap, credited and pending score, bounded queue depth,
-  scorer health, and clock offset. Missing values are `—`; they are never zero-filled.
+- Navigation shows five page tabs; the active tab is inverse-video with brackets. The rig
+  prompt hides the tabs because there is no shell until a credential is stored.
+- Status bar: masked rig and storage source, then `phase`, in-flight/cap, credited and
+  pending score, bounded queue depth, scorer health, and clock offset. Missing values are
+  `—`; they are never zero-filled.
 - Hints change per page and omit any key not currently active. `? keys` always opens the
   full map.
 
@@ -69,70 +70,68 @@ section rule; actual rendering uses box-drawing characters unless `--ascii` is s
 | `Esc` | Close modal/overlay; cancel an edit; no effect at page root |
 | `q` | Quit; confirmation only if shares are pending or settings are unsaved |
 | `Ctrl+C` | Immediate quit, no confirmation, best-effort close |
-| `g l` | Sign out (confirmation) or open login if signed out |
+| `u` | Settings: check for a miner update (never installs) |
+| `e` | Settings: replace the stored Rig ID |
+| `x` | Settings: forget the stored Rig ID (confirmation) |
 
 `q` and `Ctrl+C` always run the shutdown sequence: stop producing shares, close GPP/1,
 shut down the scorer, restore the terminal. `Ctrl+C` is never trapped behind a modal.
 
 ## Pages
 
-### Login
+### Rig credential
 
-Shown when there is no session, the token was rejected/expired, or the user signed out.
-The nav row is replaced by an auth label. The password is always masked; the token never
-appears on screen. Errors show a stable code plus a redacted message; the form remains
-usable on retryable failures.
+Shown when no Rig ID was supplied by `--rig`/`GLYPH_RIG_ID` and none is stored, or when
+the user chooses Replace/Forget in Settings. There is no account login and no registration
+flow. The field is hidden and accepts paste. The nav row is replaced by a rig label.
 
 ```text
- GLYPH POOL / MINER                                                     v0.0.0
- sign in  ·  username + password                                       ? keys
- sign in
+ GLYPH POOL / MINER                                            rig required
+ RIG CREDENTIAL  ·  connect this miner with a Rig ID                   ? keys
  ------------------------------------------------------------------------------
   GLYPH POOL
   community mining for qubic l1
 
-  username
-  +----------------------------------------------------------------------------+
-  | <username>                                                                 |
-  +----------------------------------------------------------------------------+
-  password
-  +----------------------------------------------------------------------------+
-  | ********                                                                   |
-  +----------------------------------------------------------------------------+
-  [ enter ] sign in        [ tab ] next field        [ ctrl+v ] paste
+  create a rig at https://pool.glyphq.org/dashboard
+  then paste its Rig ID. no account or password is used.
 
-  no account? create one at https://pool.glyphq.org
+  rig id
+  > •••••••••••••••••••••
 
-  ! <auth code>  <redacted message>
-  keyring <ok|unavailable>  ·  api <url>  ·  ws <url>/gpp/v1
+  [enter] save    [ctrl+v] paste    [esc] clear field
+  stored at ~/.config/glyph-pool/credentials · mode 0600
+
+  local validation only; the pool checks the credential on connect
+
+ api <url>
+ the Rig ID is never written to config, logs, or terminal output
  ------------------------------------------------------------------------------
- status  <signing in|idle|error>                              api <ok|down>
- tab next  enter submit  ? keys  ctrl+c quit
+ rig ••••…6789 store not stored   phase — inflight — credit — queue — pool not connected
+ enter save rig  ·  ctrl+v paste  ·  ? keys  ·  ctrl+c quit
 ```
 
-- `Tab`/`Shift+Tab`: username ↔ password. `Enter`: submit from either field. `Ctrl+V`
-  pastes into the focused field; pasted passwords stay masked. `Esc` clears an error
-  banner, then clears the focused field.
-- Submit disables while the request is in flight and shows `signing in…`; it re-enables on
-  failure. `auth.rate_limited` shows the retry window and disables submit.
-- The keyring/API line is diagnostic: `keyring unavailable` means the token uses the `0600`
-  credentials-file fallback; `api down` means the last reachability probe failed.
-- Signup is not implemented in the TUI. The link points at the web app; the synthetic
-  `.invalid` email policy is documented in [`AUTH.md`](AUTH.md).
+- `Enter` validates locally (non-empty, ≤4096 bytes, no internal whitespace), writes the
+  `0600` credential file atomically, and opens the shell. `Esc` clears the field; during a
+  replacement it cancels and keeps the old credential.
+- The full Rig ID is never rendered. A storage failure keeps the previous credential and
+  reports `rig.storage`; a group/world-readable credential file is refused with
+  `rig.permissions`.
+- No rig-validation HTTP request is made from this page. The GPP/1 layer reports the pool's
+  `auth.*` result. See [`AUTH.md`](AUTH.md).
 
 ### Dashboard
 
-The default page after login. It answers: who am I, what epoch/job is active, is work
-flowing, and what did the pool/provider last say. It never displays projected earnings as
-confirmed.
+The default page after the Rig ID is saved. It answers: which rig is configured, what
+epoch/job is active, is work flowing, and what did the pool/provider last say. It never
+displays projected earnings as confirmed.
 
 ```text
  GLYPH POOL / MINER                    epoch <n>  <phase>          * live <ms>ms
  [1] dashboard  [2] mining  [3] ann  [4] payouts  [5] settings        ? keys
  DASHBOARD                                                   updated <hh:mm:ss>
  ------------------------------------------------------------------------------
- identity  <username>              assignment  <claimed|pending|released>
- epoch     <n> / <phase>           progress    [##########----------] <pct>%
+ rig       <masked>               assignment  <claimed|pending|released>
+ credential <0600 file>           epoch       <n> / <phase>
  job       <jobId>                 deadline    <hh:mm:ss> (<n>s)
  anchor    <tick>                  parent      shift <n>  ann <n> bytes
  task      <taskId>                artifact    <verified|cached|fetching>
@@ -300,51 +299,44 @@ Page keys: `j/k` move, `g/G` top/bottom, `Enter` detail, `y` copy, `r` refresh.
 
 ### Settings
 
-A form over the immutable startup config plus runtime-only actions. Editing changes only
-the current process unless `s` saves a supported key to `config.toml`; secrets are never
-editable here.
+A read-only view over the immutable startup config plus release and rig actions. Secrets
+are never editable here.
 
 ```text
  GLYPH POOL / MINER                    epoch <n>  <phase>          * live <ms>ms
  [1] dashboard  [2] mining  [3] ann  [4] payouts  [5] settings        ? keys
- SETTINGS                                                       unsaved <yes|no>
+ SETTINGS                                                   runtime + release
  ------------------------------------------------------------------------------
- connection   api <url>            ws <url>/gpp/v1
- identity     <username>           session <valid|expired|none>
- scorer       <path>               version <semver+gsha>
-              sha256 <short>       status <running|paused|down>
- display      theme <name>         ascii <on|off>  reduced motion <on|off>
- protocol     version <negotiated> capabilities <n>  resume <yes|no>
- cache        artifacts <size>/2 GiB   state <path>
- logging      level <level>         file <path|off>
+ release     <version> · <channel> [default] · auto <notify|off> [default]
+ install     <install path|— (running from source)>
+ update      <not checked|up to date · checked hh:mm:ssZ|update available|error code>
+ [u] check for updates        glyph-miner update installs a release
  ------------------------------------------------------------------------------
- [ sign out ]  [ rotate session ]  [ restart scorer ]  [ clear artifact cache ]
+ api         <url>            [default]
+ ws          <url>/gpp/v1     [default]
+ scorer      <path>           [default]
+ display     <theme> [default] · color <on|off> [default]
+ layout      ascii <on|off> [default] · reduced motion <on|off> [default]
+ rig         ••••…6789 · 0600 file
+ storage     <credential path> · mode 0600
+ config      <path> · loaded|not present
  ------------------------------------------------------------------------------
- detail  <selected setting help or validation message>
- ------------------------------------------------------------------------------
- config       <path>              state <path>
- cache        <size>/2 GiB        logs <path|off>
- auth         keyring <ok|unavailable>   session expires <time>
- secrets      Bun.secrets, else ~/.config/glyph-pool/credentials (0600); never in this file or logs
- changes      URL changes require a reconnect; display changes apply now
- status  config <path>  session <valid|expired>  scorer <ok|down>  clock +<n>ms
- j/k move  enter edit/toggle  s save  esc revert  R retry  ? keys  q quit
+ [e] replace rig        [x] forget rig
+ replace opens a hidden Rig ID field; forget removes only the local copy
 ```
 
-- Fields: API/WS URL and scorer path are editable but require a reconnect; theme/ascii/
-  reduced motion apply immediately; log level/file applies to the next run; cache size and
-  path are display-only.
-- `Enter` on `sign out`/`rotate session` opens the auth flow; both require confirmation.
-  `restart scorer` runs the sidecar shutdown/restart path; `clear artifact cache` removes
-  verified artifacts after confirmation (it does not remove state or secrets).
-- `s` saves only the allowlisted non-secret keys and reports the path; validation failures
-  remain in the detail line with the key name. `Esc` reverts unsaved edits.
-- API/WS URL changes are not applied mid-session; the page marks `reconnect required`.
-- The scorer build/hash is display-only unless the operator restarts with a new binary;
-  see [`SCORER.md`](SCORER.md).
+- `release`, `channel`, `install`, `update`, and the check action are always shown. A
+  startup check is notify-only; `u` runs the same check manually. There is no fake
+  download percentage and no install from the TUI.
+- `e` opens the hidden Rig ID field; the old credential remains active until the new one is
+  written successfully. `x` asks for confirmation and deletes only the local `0600` copy.
+- The full Rig ID is never displayed. Storage is `~/.config/glyph-pool/credentials`; see
+  [`AUTH.md`](AUTH.md).
+- API/WS URL and scorer changes require a restart; the page marks the source of each
+  value but does not edit it in this slice.
 
-Page keys: `j/k` move, `Enter` edit/toggle, `s` save, `Esc` revert field then page,
-`R` retry scorer/reconnect.
+Page keys: `u` check updates, `e` replace rig, `x` forget rig, `Esc` cancel a pending rig
+edit.
 
 ## Error and offline states
 
@@ -353,8 +345,8 @@ Errors are rendered in three layers:
 1. **Header/status**: connection glyph and phase.
 2. **Page banner**: one line under the page title with code, short message, and a retry
    action/time. The page content stays visible but marked stale where applicable.
-3. **Modal**: only for errors requiring a decision (auth expired, terminal too small is
-   not a modal; it is a full-screen gate).
+3. **Modal**: only for errors requiring a decision (rig credential rejected, terminal too
+   small is not a modal; it is a full-screen gate).
 
 Offline banner:
 
@@ -362,8 +354,8 @@ Offline banner:
  ! offline · pool unreachable · retry <n>s (attempt <n>/<max>) · stale <age>
 ```
 
-- `R` triggers an immediate retry and resets the countdown. Auth errors do not count down;
-  they show `sign in required`.
+- `R` triggers an immediate retry and resets the countdown. A rig credential rejection
+  does not count down; it shows `replace rig required` and points at Settings `e`.
 - Cached values are marked with `(stale)`, the header shows `x offline`, and the status bar
   shows `queue <n>` from the persisted bounded queue. Queued shares are never displayed as
   accepted.
@@ -423,7 +415,7 @@ redacted message; stack traces and tokens are never shown.
 - **Focus.** Focused panels get corner brackets and a `>` marker in addition to any color;
   inactive panels use plain hairlines. Focus order is visual order. Dialogs trap focus.
 - **Keyboard only.** Every action is available without a mouse. No hover-only hints.
-  `Ctrl+C` always quits, even in a modal. Paste is supported; pasted passwords remain
+  `Ctrl+C` always quits, even in a modal. Paste is supported; pasted Rig IDs remain
   masked.
 - **Screen readers and copy.** The app avoids running spinners and repeated full-screen
   redraws; the status bar is concise and textual. `y` copies identifiers/references via

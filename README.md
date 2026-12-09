@@ -1,36 +1,70 @@
 # Glyph Pool Miner
 
 Terminal miner for the Glyph Pool Qubic mining pool, built with Bun and OpenTUI
-(`@opentui/core` + `@opentui/react`). It speaks GPP/1 over WSS + MessagePack, keeps a
-persistent session with the pool, and delegates all scoring to the native `glyph-scorer`
-stdio sidecar.
+(`@opentui/core` + `@opentui/react`). It connects to the pool with a secret Rig ID,
+speaks GPP/1 over WSS + MessagePack, and delegates all scoring to the native
+`glyph-scorer` library.
 
-**Status:** the local auth vertical slice is implemented. The TUI signs in with username and
-password against the pool, validates the better-auth bearer session, stores the token in
-`Bun.secrets`, and falls back to `~/.config/glyph-pool/credentials` with mode `0600` when no
-OS keyring is available. The authenticated shell has dashboard, mining, ANN, payouts, and
-settings pages; mining, protocol, scoring, and ledger features remain unimplemented and show
-explicit empty states.
+**Status:** the rig-credential and release slices are implemented. There is no account
+login: a user creates a rig in the pool dashboard and enters the Rig ID once. The shell has
+dashboard, mining, ANN, payouts, and settings pages; mining, protocol, scoring, and ledger
+features remain explicit empty states until the pool sends real events.
 
 ## Purpose
 
-- Authenticate with the pool using username/password via better-auth and a bearer token
-  stored in `Bun.secrets`.
+- Connect with a secret Rig ID created in the pool dashboard; no username, password,
+  session token, or registration flow.
 - Connect to the pool's GPP/1 WebSocket endpoint, negotiate version/capabilities, resume
   sessions, receive epoch phase and job pushes, and submit shares with idempotency keys.
-- Render a multi-page TUI for login, dashboard, mining, ANN colony tree, payouts, and
-  settings at a minimum 80×24 terminal.
-- Spawn and supervise `glyph-scorer` as a stdio sidecar; never implement scoring in the
+- Render a multi-page TUI for dashboard, mining, ANN colony tree, payouts, and settings at
+  a minimum 80×24 terminal.
+- Load and supervise the `glyph-scorer` native library; never implement scoring in the
   TypeScript hot path.
 - Keep all mining lifecycle traffic going through the pool. The miner never contacts a
   Qubic node.
+- Check for and install checksum-verified releases on stable, beta, and nightly channels.
 
 ## Requirements
 
 - Bun `>= 1.4.0`
 - A terminal of at least 80 columns × 24 rows
+- A platform build: Linux x64, Linux arm64, or macOS arm64
 - `glyph-scorer` on `PATH`, or configured via `GLYPH_SCORER_PATH` / config / CLI
 - Network access to `https://api.pool.glyphq.org` and `wss://api.pool.glyphq.org/gpp/v1`
+
+## Install
+
+The installer detects the platform, downloads the binary and `SHA256SUMS`, verifies
+SHA-256, and installs atomically without `sudo`.
+
+```sh
+sh install.sh
+sh install.sh --channel beta
+sh install.sh --version 0.1.0
+sh install.sh --prefix /opt/glyph/bin
+sh install.sh --dry-run
+```
+
+It installs to `${PREFIX:-$HOME/.local/bin}/glyph-miner` and prints PATH guidance when the
+directory is not on `PATH`. Re-running is idempotent and preserves the config file and
+stored Rig ID. See [`docs/RELEASE.md`](docs/RELEASE.md) for channels and pinned rollback.
+
+## First run
+
+Create a rig in the pool dashboard, then start the miner and paste the Rig ID into the
+hidden field. The credential is stored at `~/.config/glyph-pool/credentials` with mode
+`0600`; it is never written to the config file or logs.
+
+```sh
+glyph-miner
+# or, for automation:
+GLYPH_RIG_ID='<rig-id>' glyph-miner
+```
+
+Settings (`5`) shows the masked Rig ID, storage path, release channel, install path, and
+update state. `e` replaces the Rig ID, `x` forgets the local copy, and `u` checks for an
+update. The pool validates the credential on connect; the miner does not call a separate
+rig-validation endpoint. See [`docs/AUTH.md`](docs/AUTH.md).
 
 ## Commands
 
@@ -39,36 +73,93 @@ bun install            # install dependencies, commit bun.lock
 bun run dev            # run the TUI with watch mode
 bun run start          # run the TUI
 bun run typecheck      # tsc --noEmit
-bun run test           # vitest (passes with no tests in the scaffold)
+bun run test           # vitest
 bun run lint           # biome check
 bun run format         # biome check --write
 bun run build:linux-x64
 bun run build:linux-arm64
 bun run build:darwin-arm64
+
+glyph-miner --version
+glyph-miner --help
+glyph-miner update --check
+glyph-miner update --channel beta
+glyph-miner update --allow-downgrade
 ```
 
 Build scripts compile `src/cli.tsx` into a standalone binary under `dist/` using
 `bun build --compile`. The Linux x64 build was verified locally; the other targets require
 their platform-specific OpenTUI native package.
 
+## Configuration
+
+Copy `.env.example` to `.env` for local development. CLI flags override environment
+variables, which override `~/.config/glyph-pool/config.toml`, which overrides built-in
+defaults.
+
+| Variable | Default | Purpose |
+| --- | --- | --- |
+| `GLYPH_POOL_API_URL` | `https://api.pool.glyphq.org` | Pool HTTP API base |
+| `GLYPH_POOL_WS_URL` | `wss://api.pool.glyphq.org` | GPP/1 WebSocket origin |
+| `GLYPH_SCORER_PATH` | `glyph-scorer` | Native scorer binary or library path |
+| `GLYPH_RIG_ID` | unset | Secret Rig ID credential |
+| `GLYPH_MINER_CHANNEL` | `stable` | `stable`, `beta`, or `nightly` |
+| `GLYPH_MINER_AUTO_UPDATE` | `notify` | `notify` or `off` |
+| `GLYPH_MINER_MANIFEST_URL` | channel default | Override the release manifest URL |
+| `GLYPH_MINER_INSTALL_PATH` | compiled path | Override the self-update target |
+
+Passwords, Rig IDs, and resume tokens never belong in `.env`, the TOML file, or CLI
+arguments; `--rig` exists for automation but exposes the value to the process list. See
+[`docs/CONFIG.md`](docs/CONFIG.md) for the full key list and precedence rules.
+
+## Releases and updates
+
+`glyph-miner update` verifies the manifest and SHA-256, downloads to a temporary file, and
+atomically replaces the installed binary while preserving its mode. Checksum or download
+failures leave the installed binary untouched. Startup checks are notify-only.
+
+See [`docs/RELEASE.md`](docs/RELEASE.md) for channels, the manifest schema, the release
+workflow, and pinned rollback.
+
+## Protocol and scoring boundaries
+
+- No npm protocol package exists or is used. GPP/1 codecs and schemas live in
+  `src/lib/protocol`, derived from the canonical spec and conformance fixtures in the
+  `protocol` repository.
+- Every accepted share is re-scored by the pool; the provider verdict is authoritative for
+  credit. The local score is advisory and diagnostic.
+- Task artifacts are fetched out of band over HTTPS/R2 by SHA-256 content address and
+  verified before use. They are never inlined into job frames.
+- The miner never contacts the provider or a Qubic node directly. All mining lifecycle
+  traffic goes through the pool.
+
 ## Layout
 
 ```text
 miner/
-├── .github/workflows/ci.yml   # org reusable Bun CI caller
+├── .github/workflows/
+│   ├── ci.yml               # org reusable Bun CI caller
+│   └── release.yml          # native release builds, SHA256SUMS, manifest.json
 ├── docs/
 │   ├── ANN.md          # colony tree visualization design
-│   ├── AUTH.md         # better-auth login, token storage, rotation
+│   ├── AUTH.md         # Rig ID creation, storage, rotation
 │   ├── CONFIG.md       # CLI/env/TOML precedence and keys
 │   ├── PROTOCOL.md     # GPP/1 client implementation notes
-│   ├── SCORER.md       # glyph-scorer sidecar lifecycle
+│   ├── RELEASE.md      # channels, manifest, installer, updater, rollback
+│   ├── SCORER.md       # glyph-scorer library lifecycle
 │   └── TUI.md          # navigation, 80×24 layout, wireframes, states
+├── install.sh          # no-sudo, checksum-verified installer
 ├── src/
-│   ├── pages/          # login, dashboard, mining, ann, payouts, settings
+│   ├── pages/          # rig prompt, dashboard, mining, ann, payouts, settings
 │   ├── components/     # header, nav, status-bar, progress, sparkline, ann-canvas,
-│   │                   # keymap, modal
-│   ├── lib/            # api, auth, config, protocol, store, format, secrets
+│   │                   # keymap, modal, update banner
+│   ├── lib/
+│   │   ├── rig/        # Rig ID validation, 0600 storage, manager
+│   │   ├── update/     # manifest, channels, semver, checksum, atomic replace
+│   │   ├── api/, protocol/, config/, store/, format/
+│   │   └── version.ts  # package.json is the version source
 │   └── theme/          # palette, glyphs, layout tokens
+├── test/               # config, rig credential, release/update tests
 ├── .env.example        # non-secret local configuration
 ├── biome.jsonc
 ├── commitlint.config.mjs
@@ -78,42 +169,12 @@ miner/
 └── package.json
 ```
 
-The scaffold uses `.gitkeep` files so the directory contract is visible before code lands.
-
-## Configuration
-
-Copy `.env.example` to `.env` for local development. The three environment variables are:
-
-| Variable | Default | Purpose |
-| --- | --- | --- |
-| `GLYPH_POOL_API_URL` | `https://api.pool.glyphq.org` | Pool HTTP API base |
-| `GLYPH_POOL_WS_URL` | `wss://api.pool.glyphq.org` (miner appends `/gpp/v1`) | GPP/1 WebSocket endpoint |
-| `GLYPH_SCORER_PATH` | `glyph-scorer` | Native scorer binary or `PATH` name |
-
-CLI flags override environment variables, which override
-`~/.config/glyph-pool/config.toml`, which overrides built-in defaults. Passwords and bearer
-tokens never belong in `.env`, the TOML file, or CLI arguments. See
-[`docs/CONFIG.md`](docs/CONFIG.md) for the full key list and precedence rules.
-
-## Protocol and scoring boundaries
-
-- No npm protocol package exists or is used. GPP/1 codecs and schemas live in
-  `src/lib/protocol`, derived from the canonical spec and conformance fixtures in the
-  `protocol` repository.
-- Every accepted share is re-scored by the pool; the provider verdict is authoritative for
-  credit. The local sidecar score is advisory and diagnostic.
-- Task artifacts are fetched out of band over HTTPS/R2 by SHA-256 content address and
-  verified before use. They are never inlined into job frames.
-- The miner never contacts the provider or a Qubic node directly. All mining lifecycle
-  traffic goes through the pool; the provider API is used by the pool, not the miner.
-
 ## Docker
 
 The `Dockerfile` pins a Bun version, installs with `--frozen-lockfile`, compiles a
 self-contained binary, and copies only that binary and CA certificates into a non-root
 runtime image. It is a reproducible compile stage, not a production deployment recipe for
-a TUI; run it with an attached TTY. The Docker build stage compiles the real
-`src/cli.tsx` entrypoint.
+a TUI; run it with an attached TTY.
 
 ## License
 

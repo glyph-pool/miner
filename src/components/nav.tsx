@@ -23,7 +23,7 @@ function Tab({
   return <span fg={theme.muted}>{label}</span>;
 }
 
-export function Nav({ theme, page, signedIn }: { theme: Theme; page: PageId; signedIn: boolean }) {
+export function Nav({ theme, page, hasRig }: { theme: Theme; page: PageId; hasRig: boolean }) {
   return (
     <box
       style={{
@@ -34,7 +34,7 @@ export function Nav({ theme, page, signedIn }: { theme: Theme; page: PageId; sig
         paddingRight: 1,
       }}
     >
-      {signedIn ? (
+      {hasRig ? (
         <text wrapMode="none" truncate>
           {PAGE_IDS.map((id, index) => (
             <span key={id}>
@@ -45,7 +45,7 @@ export function Nav({ theme, page, signedIn }: { theme: Theme; page: PageId; sig
         </text>
       ) : (
         <text fg={theme.muted} wrapMode="none" truncate>
-          {"auth  ·  sign in to open the miner shell"}
+          {"rig required  ·  enter a Rig ID to open the miner shell"}
         </text>
       )}
       <text fg={theme.dim} wrapMode="none" truncate>

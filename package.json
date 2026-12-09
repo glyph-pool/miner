@@ -1,6 +1,6 @@
 {
   "name": "@glyphpool/miner",
-  "version": "0.0.0",
+  "version": "0.1.0",
   "private": true,
   "type": "module",
   "description": "Glyph Pool terminal miner for the GPP/1 protocol",

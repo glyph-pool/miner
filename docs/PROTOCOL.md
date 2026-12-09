@@ -78,14 +78,14 @@ TLS + WSS upgrade → hello → welcome → epoch / job / difficulty → ready �
    | --- | --- |
    | `protocolVersion` | `"1.0.0"` (semver; major must match the pool) |
    | `client.name` | `"glyph-tui"` |
-   | `client.version` | miner build version, `0.0.0` in the scaffold |
+   | `client.version` | miner build version, `0.1.0` for this release |
    | `client.platform` | `linux`, `macos`, `windows`, or `other` |
    | `client.arch` | `x86_64`, `aarch64`, or `other` |
    | `capabilities` | `gpp/resume-1`, `gpp/two-stage-verdict-1`, `gpp/hashrate-1`, `gpp/credit-1`, `gpp/stats-1` |
-   | `auth.bearer` | `Bun.secrets` session token |
+   | `auth.rigToken` | opaque Rig ID credential stored at `~/.config/glyph-pool/credentials` (0600) |
    | `resume.token` | previous `welcome.resumeToken`, only if it was granted |
 
-3. The token appears **only** at `hello.payload.auth.bearer`. It is never in the upgrade
+3. The Rig ID appears **only** at `hello.payload.auth.rigToken`. It is never in the upgrade
    URL, query, an HTTP header, a subprotocol, a job field, or an artifact URL.
 4. `welcome.payload` supplies `sessionId`, negotiated `protocolVersion`, granted
    `capabilities`, `serverTime`, `heartbeat { intervalMs, timeoutMs }`, optional
@@ -143,7 +143,7 @@ idle → resolving → connecting → handshaking → ready
   an `artifactUrl`. Task bytes are never inlined in a job or in a share.
 - Fetch only `https://` URLs, with at most three redirects, no credentials/cookies, a
   bounded timeout, and a byte cap derived from `sizeBytes`. Do not follow a redirect to a
-  different origin with an authenticated context; artifact requests carry no bearer token.
+  different origin with an authenticated context; artifact requests carry no rig credential.
 - Verify the downloaded length equals `sizeBytes` and the SHA-256 equals
   `artifactSha256` before decoding or scoring. On mismatch, discard the temporary file,
   report `ARTIFACT_HASH_MISMATCH`, and do not submit shares for that job until a verified
@@ -206,7 +206,7 @@ a counter and an operator-visible warning.
 ## Resume and reconnect
 
 - On a successful handshake with `gpp/resume-1`, keep the latest `resumeToken` in memory
-  only. It is single-use, bound to the authenticated user and client identity, and valid
+  only. It is single-use, bound to the authenticated rig and client identity, and valid
   for five minutes after the previous connection closes. Never reuse an accepted token and
   never persist it across process restarts.
 - On reconnect, send `hello.payload.resume.token`. A resumed `welcome` has
@@ -222,12 +222,12 @@ a counter and an operator-visible warning.
   violation (`4004`), and session replaced (`4007`) are terminal for the current token or
   client; do not retry them blindly. `RESUME_UNKNOWN` retries fresh; heartbeat, draining,
   provider unavailable, overloaded, and session-expired codes retry with backoff.
-- `4012 SESSION_EXPIRED` means a fresh `hello` is allowed, but the same bearer may still be
-  valid; revalidate the token before prompting for login.
+- `4012 SESSION_EXPIRED` means a fresh `hello` is allowed; reconnect with the same Rig ID.
+  Only an `auth.*` rejection should send the operator to Settings to replace the credential.
 
 ## Close procedure
 
-When the miner closes deliberately (quit or logout), send a `close` envelope with a
+When the miner closes deliberately (quit or forget rig), send a `close` envelope with a
 registered code, then a WebSocket Close frame with the same numeric code, wait up to 2 s
 for the peer's Close, then abort. On receiving a `close` envelope, stop new application
 messages and echo the Close frame. The registered codes include `1000`, `1001`, `1003`,
@@ -238,12 +238,12 @@ messages and echo the Close frame. The registered codes include `1000`, `1001`, 
 - Every rejection has a stable code, a retryability signal, and where applicable
   `retryAfterMs`; branch on `code` only. Messages are human-readable and unstable.
 - Local error categories: `transport.*` (DNS/TLS/socket), `protocol.*` (decode, version,
-  capability), `auth.*` (token), `pool.*` (server errors), `provider.*` (upstream outage),
-  `scorer.*` (sidecar), `artifact.*` (fetch/hash), `ui.*` (terminal size, render).
+  capability), `auth.*` (rig credential), `pool.*` (server errors), `provider.*` (upstream
+  outage), `scorer.*` (sidecar), `artifact.*` (fetch/hash), `ui.*` (terminal size, render).
 - A fatal protocol error (`4004`) is surfaced with diagnostics and does not reconnect in a
   loop. Provider unavailability (`4010`) and pool overload (`4011`) are retryable with
   backoff; the UI keeps cached data and shows the retry time.
-- Error payloads are bounded and redacted. Never attach the bearer token, raw ANN bytes, or
+- Error payloads are bounded and redacted. Never attach the Rig ID, raw ANN bytes, or
   task targets to a displayed or logged error.
 
 ## No protocol package

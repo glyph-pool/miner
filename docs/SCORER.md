@@ -120,7 +120,7 @@ A score request carries the HTTP `/v1/score` fields plus the sidecar envelope:
 - `deadline_ms` is optional, `1..30000`; the miner derives it from the job's remaining TTL,
   capped at 2 s. The sidecar abandons the walk and returns `deadline_exceeded` rather than
   blocking the UI.
-- The request never contains the session bearer, pool URL, provider URL, artifact URL, or
+- The request never contains the session credential, pool URL, provider URL, artifact URL, or
   any secret. The sidecar receives only the scoring inputs.
 
 A success reply is:
