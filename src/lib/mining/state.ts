@@ -24,6 +24,9 @@ export interface ScorerView {
   state: ScorerState;
   version: string | null;
   libraryPath: string | null;
+  abiVersion: number | null;
+  backend: string | null;
+  featureMask: number | null;
   error: MiningError | null;
 }
 
@@ -33,6 +36,9 @@ export interface ScorerBestView {
   shift: number;
   ranking: number;
   nonce: string;
+  /** Parent re-rated on the candidate's task data; null on root fallback. */
+  parentError: number | null;
+  parentShift: number | null;
 }
 
 export interface WorkerView {
@@ -141,7 +147,15 @@ export function emptyArtifact(): ArtifactView {
 }
 
 export function emptyScorer(): ScorerView {
-  return { state: "idle", version: null, libraryPath: null, error: null };
+  return {
+    state: "idle",
+    version: null,
+    libraryPath: null,
+    abiVersion: null,
+    backend: null,
+    featureMask: null,
+    error: null,
+  };
 }
 
 export function emptyWorker(): WorkerView {

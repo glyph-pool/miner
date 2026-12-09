@@ -57,7 +57,7 @@ Every envelope has exactly five fields:
 - Integer fields that may exceed 2^53 (timestamps, counters, `share.nonce`, nonce ranges)
   are carried as decimal strings in the JSON projection and as `uint64` on the wire; decode
   them without precision loss. Digests and ANN are `bin`, never hex/base64. The scorer
-  sidecar's own nonce field is `bin(32)` and is unrelated to the GPP/1 share nonce.
+  request's own nonce field is `bin(32)` and is unrelated to the GPP/1 share nonce.
 - Reject envelopes over the per-type limits (`hello`/`welcome` 8 KiB, `job` 256 KiB,
   `share` 128 KiB, `verdict`/`hashrate` 8 KiB, and so on) before dispatch.
 
@@ -179,9 +179,9 @@ idle → resolving → connecting → handshaking → ready
   `final: true`. The provider stage is authoritative for credit. Without the capability,
   expect exactly one final verdict per share.
 - The pool re-scores every accepted share; the provider verdict is authoritative. The local
-  sidecar result is advisory and never presented as credit. The TUI process never performs
-  scoring; candidate evaluation/validation goes through the stdio `glyph-scorer` sidecar
-  described in [`SCORER.md`](SCORER.md).
+  scorer result is advisory and never presented as credit. The TUI process never performs
+  scoring; candidate evaluation/validation goes through the dedicated Bun worker calling
+  the native `libglyph_scorer` shared library described in [`SCORER.md`](SCORER.md).
 
 The pending-share queue is bounded (`max_share_queue`, default 4096). When full, pause
 submission and surface the alarm; never silently drop the oldest unsubmitted share without
@@ -239,7 +239,7 @@ messages and echo the Close frame. The registered codes include `1000`, `1001`, 
   `retryAfterMs`; branch on `code` only. Messages are human-readable and unstable.
 - Local error categories: `transport.*` (DNS/TLS/socket), `protocol.*` (decode, version,
   capability), `auth.*` (rig credential), `pool.*` (server errors), `provider.*` (upstream
-  outage), `scorer.*` (sidecar), `artifact.*` (fetch/hash), `ui.*` (terminal size, render).
+  outage), `scorer.*` (library/worker), `artifact.*` (fetch/hash), `ui.*` (terminal size, render).
 - A fatal protocol error (`4004`) is surfaced with diagnostics and does not reconnect in a
   loop. Provider unavailability (`4010`) and pool overload (`4011`) are retryable with
   backoff; the UI keeps cached data and shows the retry time.

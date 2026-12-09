@@ -1,6 +1,7 @@
 import { generateNonce, nextNumericNonce } from "../mining/nonce";
 import { GppError } from "../protocol/errors";
 import { loadScorerLibrary, type ScorerLibrary, type ScorerScore } from "./abi";
+import { candidateBeatsBest, evaluateCandidate } from "./rating";
 import type {
   ScorerBest,
   ScorerWorkerInbound,
@@ -29,14 +30,42 @@ async function run(start: ScorerWorkerStart): Promise<void> {
   running = true;
   const input = start.input;
   let library: ScorerLibrary;
-  try {
-    library = await loadScorerLibrary(input.libraryPath);
-  } catch (error) {
-    const failure = describe(error);
-    scope.postMessage({ type: "unavailable", ...failure });
+  const libraryCandidates = input.libraryPaths.filter((path) => path.trim().length > 0);
+  if (libraryCandidates.length === 0) {
+    scope.postMessage({
+      type: "unavailable",
+      code: "scorer.library_missing",
+      message:
+        "no scorer library is configured; set GLYPH_SCORER_LIB or reinstall glyph-miner with install.sh",
+    });
     running = false;
     return;
   }
+  const failures: string[] = [];
+  let loaded: ScorerLibrary | null = null;
+  let lastFailure: { code: string; message: string } | null = null;
+  for (const candidate of libraryCandidates) {
+    try {
+      loaded = await loadScorerLibrary(candidate);
+      break;
+    } catch (error) {
+      lastFailure = describe(error);
+      failures.push(`${candidate}: ${lastFailure.message}`);
+    }
+  }
+  if (loaded === null) {
+    scope.postMessage({
+      type: "unavailable",
+      code:
+        libraryCandidates.length === 1
+          ? (lastFailure?.code ?? "scorer.unavailable")
+          : "scorer.unavailable",
+      message: `cannot load the scorer library; tried ${failures.join("; ")}`,
+    });
+    running = false;
+    return;
+  }
+  library = loaded;
   if (input.miningSeed.length !== 32) {
     scope.postMessage({
       type: "fatal",
@@ -57,7 +86,14 @@ async function run(start: ScorerWorkerStart): Promise<void> {
     running = false;
     return;
   }
-  scope.postMessage({ type: "ready", version: library.version, libraryPath: library.path });
+  scope.postMessage({
+    type: "ready",
+    version: library.version,
+    libraryPath: library.path,
+    abiVersion: library.abiVersion,
+    backend: library.backend,
+    featureMask: library.featureMask,
+  });
 
   let threshold: bigint;
   let acceptThreshold: bigint;
@@ -108,6 +144,7 @@ async function run(start: ScorerWorkerStart): Promise<void> {
           shiftLimit: input.shiftLimit,
           parentAnn: input.parentAnn,
           parentShift: input.parentShift,
+          parentIsRoot: input.parentIsRoot,
           publicKey: input.publicKey,
           nonce: attemptNonce.bytes,
           anchorDigest: input.anchorDigest,
@@ -120,23 +157,45 @@ async function run(start: ScorerWorkerStart): Promise<void> {
       }
       attempts += 1;
       const numericDecimal = attemptNonce.numericDecimal;
-      if (best === null || result.ranking < best.ranking) {
-        best = {
-          score: result.score,
-          shift: result.shift,
-          ranking: result.ranking,
-          nonce: numericDecimal,
-        };
+      const gate = evaluateCandidate({
+        rating: result,
+        shiftLimit: input.shiftLimit,
+        threshold: acceptThreshold,
+        parentIsRoot: input.parentIsRoot,
+        jobParentShift: input.parentShift,
+      });
+      if (!gate.ok && gate.reason === "parent_shift_mismatch") {
+        // The scorer rated a different parent shift than the job carries; this
+        // is an ABI/job binding failure, not a share outcome.
+        scope.postMessage({
+          type: "fatal",
+          code: "scorer.parent_shift_mismatch",
+          message: `the scorer returned parent shift ${result.parentShift}, expected ${input.parentShift}`,
+        });
+        break;
       }
-      if (BigInt(result.score) <= acceptThreshold) {
+      if (gate.ok) {
+        if (best === null || candidateBeatsBest(result, best)) {
+          best = {
+            score: result.score,
+            shift: result.shift,
+            ranking: result.ranking,
+            nonce: numericDecimal,
+            parentError: result.parentError,
+            parentShift: result.parentShift,
+          };
+        }
         candidates += 1;
         scope.postMessage({
           type: "candidate",
           nonce: numericDecimal,
-          solution: attemptNonce.bytes.slice(),
+          // The full 32-byte Qubic nonce, never the uint64 search-index hint.
+          solution: attemptNonce.bytes,
           score: result.score,
           shift: result.shift,
           ranking: result.ranking,
+          parentError: result.parentError,
+          parentShift: result.parentShift,
         });
       }
 

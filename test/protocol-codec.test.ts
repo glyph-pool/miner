@@ -143,6 +143,21 @@ describe("GPP/1 MessagePack codec", () => {
     }
   });
 
+  it("accepts parent.shift in range and rejects a shift beyond the cap", () => {
+    const { message } = fixtureMessage("job");
+    if (message.type !== "job") throw new Error("fixture is not a job");
+    expect(
+      JobPayload.safeParse({ ...message.payload, parent: { ...message.payload.parent, shift: 6 } })
+        .success,
+    ).toBe(true);
+    expect(
+      JobPayload.safeParse({
+        ...message.payload,
+        parent: { ...message.payload.parent, shift: 169 },
+      }).success,
+    ).toBe(false);
+  });
+
   it("rejects a parent ANN that is not the canonical 34816 bytes", () => {
     const { message } = fixtureMessage("job");
     if (message.type !== "job") throw new Error("fixture is not a job");

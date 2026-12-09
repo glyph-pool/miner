@@ -12,6 +12,11 @@
   "engines": {
     "bun": ">=1.4.0"
   },
+  "scorer": {
+    "version": "0.1.0",
+    "abi": 2,
+    "repository": "glyph-pool/scorer"
+  },
   "scripts": {
     "dev": "bun --watch src/cli.tsx",
     "start": "bun src/cli.tsx",

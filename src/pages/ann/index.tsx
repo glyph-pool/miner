@@ -133,7 +133,7 @@ export function AnnPage({
         <span fg={theme.fg}>
           {snapshot.ann.root === null
             ? "—"
-            : `${snapshot.ann.root.id} · error ${snapshot.ann.root.score}`}
+            : `${snapshot.ann.root.id} · error ${snapshot.ann.root.score} · shift ${snapshot.ann.root.shift ?? "—"}/168`}
         </span>
         <span fg={theme.muted}>{`  ANN ${snapshot.ann.annBytes} bytes`}</span>
       </text>

@@ -22,7 +22,7 @@ a silent fallback.
 ```sh
 glyph-miner --api-url http://127.0.0.1:4000 \
             --ws-url ws://127.0.0.1:4000 \
-            --scorer /opt/glyph/bin/glyph-scorer \
+            --scorer /opt/glyph/bin/libglyph_scorer.so \
             --channel beta
 ```
 
@@ -32,7 +32,8 @@ glyph-miner --api-url http://127.0.0.1:4000 \
 | --- | --- | --- |
 | `GLYPH_POOL_API_URL` | `https://api.pool.glyphq.org` | Origin only; no path, credentials, query, or fragment |
 | `GLYPH_POOL_WS_URL` | `wss://api.pool.glyphq.org` | Origin only; the miner appends `/gpp/v1` |
-| `GLYPH_SCORER_PATH` | `glyph-scorer` | Absolute path or a name resolved on `PATH` |
+| `GLYPH_SCORER_PATH` | bundled | Explicit scorer shared-library path override |
+| `GLYPH_SCORER_LIB` | unset | Authoritative scorer library override; no fallback if set |
 | `GLYPH_RIG_ID` | unset | Secret Rig ID credential; persisted to the `0600` file |
 | `GLYPH_MINER_CHANNEL` | `stable` | `stable`, `beta`, or `nightly` |
 | `GLYPH_MINER_AUTO_UPDATE` | `notify` | `notify` or `off` |
@@ -55,7 +56,7 @@ glyph-miner [options]
   --config <path>              Config TOML path (default: XDG config path)
   --api-url <url>              Pool HTTP API origin
   --ws-url <url>               GPP/1 WebSocket origin; /gpp/v1 is appended
-  --scorer <path>              glyph-scorer binary or PATH name
+  --scorer <path>              Scorer shared-library path (default: bundled)
   --rig <id>                   Secret Rig ID credential (or GLYPH_RIG_ID)
   --theme <name>               graphite | monochrome | high-contrast
   --ascii                      ASCII-only borders, sparklines, and tree glyphs
@@ -66,7 +67,7 @@ glyph-miner [options]
   --help                       Print usage and exit 0
   --version                    Print miner version and exit 0
 
-glyph-miner update [--channel <name>] [--check] [--allow-downgrade] [--config <path>]
+glyph-miner update [--channel <name>] [--check] [--allow-downgrade] [--rollback] [--config <path>]
 glyph-miner update --help
 ```
 
@@ -83,7 +84,7 @@ flag required by the rig flow. The parser rejects any argument whose name starts
 
 api_url = "https://api.pool.glyphq.org"
 ws_url = "wss://api.pool.glyphq.org"
-scorer_path = "glyph-scorer"
+# scorer_path = "/opt/glyph/bin/libglyph_scorer.so"  # omit for bundled resolution
 
 theme = "graphite"
 ascii = false
@@ -100,7 +101,7 @@ auto_update = "notify"
 | --- | --- | --- | --- |
 | `api_url` | string | `https://api.pool.glyphq.org` | HTTPS origin; loopback HTTP allowed |
 | `ws_url` | string | `wss://api.pool.glyphq.org` | WSS origin without path; loopback WS allowed |
-| `scorer_path` | string | `glyph-scorer` | Non-empty; executable check at startup |
+| `scorer_path` | string | omitted | Explicit shared-library path; omit the key for bundled resolution |
 | `theme` | string | `graphite` | `graphite`, `monochrome`, `high-contrast` |
 | `ascii` | bool | `false` | Forces ASCII glyph set |
 | `color` | bool | `true` | `false` behaves like monochrome |
@@ -115,8 +116,9 @@ the resolved object is validated with `zod` in `src/lib/config`.
 
 Path values accept a leading `~/` and are expanded against the current user's home
 directory. Relative paths in the config file are resolved against the config file's
-directory. `scorer_path` without a slash is a `PATH` lookup and is not made absolute by the
-miner.
+directory. `scorer_path` is a shared-library path, not a `PATH` lookup; omit the key to use
+bundled resolution (`GLYPH_SCORER_LIB`, executable directory, then XDG cache). A bare name
+is passed to the dynamic loader as-is and normally fails with `scorer.unavailable`.
 
 ### URL rules
 
@@ -145,6 +147,9 @@ config include mechanism.
 | Config | `$XDG_CONFIG_HOME/glyph-pool/config.toml` | `0600`, user-owned |
 | Rig credential | `~/.config/glyph-pool/credentials` | `0600` file, `0700` directory |
 | Update staging | same directory as the installed binary | temporary, `0600` then final mode |
+| Scorer library | beside the binary: `libglyph_scorer.so` / `.dylib` | `0755`, existing mode preserved |
+| Update/rollback | `<file>.rollback` beside each installed file | previous binary/library pair |
+| Scorer cache | `$XDG_CACHE_HOME/glyph-pool/scorer/libglyph_scorer.{so,dylib}` | runtime fallback, not required |
 
 The rig credential JSON is `{ "apiOrigin": "...", "rigId": "..." }`, written through a
 temporary file and atomic rename. A group/world-readable file is refused. The full Rig ID
@@ -188,8 +193,10 @@ Resolved values:
 4. Validate the merged object with the schema, including URL origin/TLS, channel,
    auto-update, and Rig ID length/whitespace.
 5. Resolve paths and check the config file's ownership/permissions.
-6. Check the scorer path is executable.
-7. Load the Rig ID from CLI/env, then the `0600` credential file; if none exists, open the
+6. Load the Rig ID from CLI/env, then the `0600` credential file; if none exists, open the
    rig prompt. A file write failure keeps the current run in memory with a warning.
+7. Start mining; the scorer worker resolves the library candidates and reports version,
+   ABI, and CPU backend. A missing or ABI-mismatched library is an explicit
+   `scorer.unavailable` / `scorer.abi_mismatch`, never a fabricated score.
 8. Start the TUI. If `auto_update = "notify"`, run one notify-only manifest check; never
    download or install without `glyph-miner update`.

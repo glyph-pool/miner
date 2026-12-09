@@ -167,6 +167,8 @@ const ParentSchema = z
     tick: SafeUint64,
     index: Uint32Schema,
     score: Decimal,
+    /** Parent's achieved shift; absent on legacy/root jobs where it means 0. */
+    shift: z.number().int().min(0).max(168).optional(),
     ann: z
       .instanceof(Uint8Array)
       .refine(

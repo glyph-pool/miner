@@ -29,12 +29,16 @@ function deadlineLine(view: MiningView, now: number): string {
   const remaining = view.job.deadline - now;
   if (remaining <= 0) return "deadline passed";
   const seconds = Math.ceil(remaining / 1000);
-  return `deadline ${seconds}s · parent ${view.job.parentTick}/${view.job.parentIndex}`;
+  return `deadline ${seconds}s`;
 }
 
 function scorerLine(view: MiningView): string {
   if (view.scorer.state === "ready") {
-    return `scorer ${view.scorer.version ?? "ready"} · ${view.scorer.libraryPath ?? "library"}`;
+    const backend = view.scorer.backend === null ? "" : ` · ${view.scorer.backend}`;
+    const abi = view.scorer.abiVersion === null ? "" : ` · ABI ${view.scorer.abiVersion}`;
+    return `scorer ${view.scorer.version ?? "ready"}${backend}${abi} · ${
+      view.scorer.libraryPath ?? "library"
+    }`;
   }
   if (view.scorer.state === "unavailable") {
     return `scorer unavailable · ${view.scorer.error?.code ?? "scorer.unavailable"}`;
@@ -70,6 +74,12 @@ export function MiningPage({
   }, []);
 
   const best = snapshot.worker.best;
+  const bestParent =
+    best === null || best.parentError === null
+      ? ""
+      : best.parentError === 0xffff_ffff
+        ? " · parent unrated"
+        : ` · parent error ${best.parentError} · shift ${best.parentShift ?? "—"}`;
   const error = snapshot.errors[0] ?? null;
   const rate =
     snapshot.worker.attemptsPerSecond === null
@@ -119,6 +129,14 @@ export function MiningPage({
         )}
       </text>
       <text fg={theme.dim} wrapMode="none" truncate>
+        {" parent      "}
+        <span fg={theme.fg}>
+          {snapshot.job === null
+            ? "—"
+            : `${snapshot.job.parentTick}/${snapshot.job.parentIndex} · error ${snapshot.job.parentScore} · shift ${snapshot.job.parentShift ?? "—"}/168`}
+        </span>
+      </text>
+      <text fg={theme.dim} wrapMode="none" truncate>
         {" task        "}
         <span fg={theme.fg}>{artifact}</span>
         {snapshot.artifact.state === "error" ? (
@@ -142,7 +160,7 @@ export function MiningPage({
         <span fg={theme.fg}>
           {best === null
             ? "—"
-            : `error ${best.score} (lower is better) · shift ${best.shift}/168 · ranking ${best.ranking} · nonce ${best.nonce}`}
+            : `error ${best.score} (lower is better) · shift ${best.shift}/168 · ranking ${best.ranking} · nonce ${best.nonce}${bestParent}`}
         </span>
       </text>
       <text fg={theme.dim} wrapMode="none" truncate>

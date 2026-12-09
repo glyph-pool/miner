@@ -1,12 +1,15 @@
 #!/bin/sh
 # Glyph Pool miner installer.
-# Downloads a verified binary from GitHub Releases without requiring root.
+# Downloads a checksum-verified Bun binary and the matching native scorer
+# library from GitHub Releases without requiring root. Installs both beside
+# each other, keeps the previous pair for rollback, and never invokes sudo.
 set -eu
 
 CHANNEL="stable"
 VERSION=""
 PREFIX="${PREFIX:-$HOME/.local/bin}"
 DRY_RUN=0
+ROLLBACK=0
 BASE_URL="${GLYPH_MINER_RELEASES_BASE_URL:-https://github.com/glyph-pool/miner/releases}"
 
 usage() {
@@ -20,22 +23,32 @@ Options:
   --channel <name>   stable | beta | nightly (default: stable)
   --version <ver>    Install a pinned version, e.g. 0.1.0 or v0.1.0
   --prefix <dir>     Install directory (default: ${PREFIX:-$HOME/.local/bin})
-  --dry-run          Print the resolved source and destination; no network, no writes
+  --dry-run          Print resolved sources, destinations, and cache; no network/writes
+  --rollback         Restore the binary and scorer library from the previous install
+  --no-sudo          Accepted for clarity; the installer never uses sudo
   --help             Show this help
 
-The installer detects linux x64/arm64 and darwin arm64, downloads the binary and
-SHA256SUMS, verifies SHA-256, and atomically installs <prefix>/glyph-miner (0755).
-It never uses sudo. Re-running is idempotent and preserves the config file and
-stored Rig ID.
+Supported platforms: Linux x86_64, Linux aarch64, macOS arm64.
+
+The installer downloads the miner binary and the matching scorer library, verifies
+both SHA-256 values against SHA256SUMS, and stages both beside the destination:
+  <prefix>/glyph-miner
+  <prefix>/libglyph_scorer.so   (Linux)
+  <prefix>/libglyph_scorer.dylib (macOS)
+Each file is replaced by an atomic rename in the install directory; the previous
+pair is kept as <file>.rollback for explicit rollback. Re-running is idempotent
+and preserves config.toml and the stored Rig ID.
 
 Channel switching:
   install.sh --channel beta
 
 Pinned rollback:
   install.sh --version 0.1.0
+  install.sh --rollback
 
 Advanced:
   GLYPH_MINER_RELEASES_BASE_URL  Release base URL (default GitHub Releases)
+  GLYPH_SCORER_LIB               Runtime-only library override (not used by install)
 EOF
 }
 
@@ -81,6 +94,14 @@ while [ "$#" -gt 0 ]; do
       DRY_RUN=1
       shift
       ;;
+    --rollback)
+      ROLLBACK=1
+      shift
+      ;;
+    --no-sudo)
+      # Documented no-op: this installer never calls sudo.
+      shift
+      ;;
     --help|-h)
       usage
       exit 0
@@ -110,13 +131,34 @@ fi
 OS="$(uname -s)"
 ARCH="$(uname -m)"
 case "$OS:$ARCH" in
-  Linux:x86_64|Linux:amd64) PLATFORM="linux-x64" ;;
-  Linux:aarch64|Linux:arm64) PLATFORM="linux-arm64" ;;
-  Darwin:arm64|Darwin:aarch64) PLATFORM="darwin-arm64" ;;
-  *) die "unsupported platform: $OS/$ARCH (supported: linux x64, linux arm64, darwin arm64)" ;;
+  Linux:x86_64|Linux:amd64)
+    PLATFORM="linux-x64"
+    LIB_EXT="so"
+    ;;
+  Linux:aarch64|Linux:arm64)
+    PLATFORM="linux-arm64"
+    LIB_EXT="so"
+    ;;
+  Darwin:arm64|Darwin:aarch64)
+    PLATFORM="darwin-arm64"
+    LIB_EXT="dylib"
+    ;;
+  Darwin:x86_64|Darwin:amd64)
+    die "unsupported platform: macOS x86_64 (the miner publishes darwin-arm64 only; the scorer has a darwin-x64 library for future targets)"
+    ;;
+  *)
+    die "unsupported platform: $OS/$ARCH (supported: linux x86_64, linux aarch64, macOS arm64)"
+    ;;
 esac
 
-ASSET="glyph-miner-$PLATFORM"
+BINARY_ASSET="glyph-miner-$PLATFORM"
+LIBRARY_ASSET="libglyph_scorer-$PLATFORM.$LIB_EXT"
+LIBRARY_LOCAL="libglyph_scorer.$LIB_EXT"
+DESTINATION="$PREFIX/glyph-miner"
+LIBRARY_DESTINATION="$PREFIX/$LIBRARY_LOCAL"
+BINARY_ROLLBACK="$DESTINATION.rollback"
+LIBRARY_ROLLBACK="$LIBRARY_DESTINATION.rollback"
+
 if [ -n "$VERSION" ]; then
   RELEASE_URL="$BASE_URL/download/v$VERSION"
   VERSION_LABEL="$VERSION"
@@ -127,19 +169,49 @@ else
   esac
   VERSION_LABEL="latest $CHANNEL"
 fi
-BINARY_URL="$RELEASE_URL/$ASSET"
+BINARY_URL="$RELEASE_URL/$BINARY_ASSET"
+LIBRARY_URL="$RELEASE_URL/$LIBRARY_ASSET"
 SUMS_URL="$RELEASE_URL/SHA256SUMS"
-DESTINATION="$PREFIX/glyph-miner"
+
+if [ -n "${XDG_CACHE_HOME:-}" ] && [ "${XDG_CACHE_HOME#/}" != "$XDG_CACHE_HOME" ]; then
+  CACHE_ROOT="$XDG_CACHE_HOME"
+else
+  CACHE_ROOT="$HOME/.cache"
+fi
+CACHE_LIBRARY="$CACHE_ROOT/glyph-pool/scorer/$LIBRARY_LOCAL"
+
+if [ "$ROLLBACK" -eq 1 ]; then
+  if [ "$DRY_RUN" -eq 1 ]; then
+    printf 'glyph-miner installer rollback (dry run)\n'
+    printf '  binary     %s -> %s\n' "$BINARY_ROLLBACK" "$DESTINATION"
+    printf '  library    %s -> %s\n' "$LIBRARY_ROLLBACK" "$LIBRARY_DESTINATION"
+    printf 'nothing restored; no network used\n'
+    exit 0
+  fi
+  [ -f "$BINARY_ROLLBACK" ] || die "no rollback binary at $BINARY_ROLLBACK; use --version to reinstall a pinned release"
+  [ -f "$LIBRARY_ROLLBACK" ] || die "no rollback scorer library at $LIBRARY_ROLLBACK; refusing to restore a mismatched pair"
+  [ -w "$PREFIX" ] || die "$PREFIX is not writable; choose --prefix or fix permissions (no sudo is used)"
+  mv -f "$BINARY_ROLLBACK" "$DESTINATION" || die "cannot restore $DESTINATION"
+  mv -f "$LIBRARY_ROLLBACK" "$LIBRARY_DESTINATION" || die "cannot restore $LIBRARY_DESTINATION"
+  printf 'rolled back glyph-miner\n'
+  printf '  binary  %s\n' "$DESTINATION"
+  printf '  library %s\n' "$LIBRARY_DESTINATION"
+  exit 0
+fi
 
 if [ "$DRY_RUN" -eq 1 ]; then
   printf 'glyph-miner installer (dry run)\n'
   printf '  platform   %s (%s/%s)\n' "$PLATFORM" "$OS" "$ARCH"
   printf '  channel    %s\n' "$CHANNEL"
   printf '  version    %s\n' "$VERSION_LABEL"
-  printf '  source     %s\n' "$BINARY_URL"
+  printf '  binary     %s\n' "$BINARY_URL"
+  printf '  library    %s\n' "$LIBRARY_URL"
   printf '  checksum   %s\n' "$SUMS_URL"
   printf '  install    %s\n' "$DESTINATION"
-  printf '  mode       0755\n'
+  printf '  install    %s\n' "$LIBRARY_DESTINATION"
+  printf '  mode       0755 (binary), 0755 (library); existing modes preserved on update\n'
+  printf '  rollback   %s, %s\n' "$BINARY_ROLLBACK" "$LIBRARY_ROLLBACK"
+  printf '  cache      %s\n' "$CACHE_LIBRARY"
   printf 'nothing downloaded; nothing written\n'
   exit 0
 fi
@@ -168,34 +240,85 @@ else
   die "sha256sum or shasum is required"
 fi
 
+file_mode() {
+  if stat -c '%a' "$1" >/dev/null 2>&1; then
+    stat -c '%a' "$1"
+  else
+    stat -f '%Lp' "$1"
+  fi
+}
+
 mkdir -p "$PREFIX" || die "cannot create $PREFIX"
 [ -w "$PREFIX" ] || die "$PREFIX is not writable; choose --prefix or fix permissions (no sudo is used)"
 
 TEMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/glyph-miner-install.XXXXXX")" || die "cannot create a temporary directory"
-STAGE="$(mktemp "$PREFIX/.glyph-miner.XXXXXX")" || die "cannot create a staging file in $PREFIX"
+BINARY_STAGE="$(mktemp "$PREFIX/.glyph-miner.XXXXXX")" || die "cannot create a staging file in $PREFIX"
+LIBRARY_STAGE="$(mktemp "$PREFIX/.glyph-scorer.XXXXXX")" || die "cannot create a library staging file in $PREFIX"
 cleanup() {
   rm -rf "$TEMP_DIR"
-  if [ -n "${STAGE:-}" ]; then rm -f "$STAGE"; fi
+  if [ -n "${BINARY_STAGE:-}" ]; then rm -f "$BINARY_STAGE"; fi
+  if [ -n "${LIBRARY_STAGE:-}" ]; then rm -f "$LIBRARY_STAGE"; fi
+  return 0
 }
 trap cleanup EXIT HUP INT TERM
 
+BINARY_MODE=0755
+LIBRARY_MODE=0755
+if [ -f "$DESTINATION" ]; then
+  BINARY_MODE="$(file_mode "$DESTINATION")"
+fi
+if [ -f "$LIBRARY_DESTINATION" ]; then
+  LIBRARY_MODE="$(file_mode "$LIBRARY_DESTINATION")"
+fi
+
 printf 'fetching %s (%s)\n' "$VERSION_LABEL" "$PLATFORM"
-download "$BINARY_URL" "$STAGE" || die "cannot download $BINARY_URL"
+download "$BINARY_URL" "$BINARY_STAGE" || die "cannot download $BINARY_URL"
+download "$LIBRARY_URL" "$LIBRARY_STAGE" || die "cannot download $LIBRARY_URL"
 download "$SUMS_URL" "$TEMP_DIR/SHA256SUMS" || die "cannot download $SUMS_URL"
 
-EXPECTED="$(awk -v name="$ASSET" '$2 == name { print tolower($1); exit }' "$TEMP_DIR/SHA256SUMS")"
-[ -n "$EXPECTED" ] || die "SHA256SUMS does not list $ASSET"
-ACTUAL="$(sha256_file "$STAGE" | tr '[:upper:]' '[:lower:]')"
-[ "$EXPECTED" = "$ACTUAL" ] || die "SHA-256 mismatch for $ASSET (expected $EXPECTED, got $ACTUAL)"
+verify_staged() {
+  name="$1"
+  path="$2"
+  expected="$(awk -v name="$name" '$2 == name { print tolower($1); exit }' "$TEMP_DIR/SHA256SUMS")"
+  [ -n "$expected" ] || die "SHA256SUMS does not list $name"
+  actual="$(sha256_file "$path" | tr '[:upper:]' '[:lower:]')"
+  [ "$expected" = "$actual" ] || die "SHA-256 mismatch for $name (expected $expected, got $actual)"
+  printf '%s' "$actual"
+}
 
-chmod 0755 "$STAGE"
-mv -f "$STAGE" "$DESTINATION"
-STAGE=""
+BINARY_SHA="$(verify_staged "$BINARY_ASSET" "$BINARY_STAGE")"
+LIBRARY_SHA="$(verify_staged "$LIBRARY_ASSET" "$LIBRARY_STAGE")"
+chmod "$BINARY_MODE" "$BINARY_STAGE"
+chmod "$LIBRARY_MODE" "$LIBRARY_STAGE"
+
+# Keep the previous pair for explicit rollback. Copies, not renames, so a
+# failure below still has the installed files in place until the final rename.
+if [ -f "$DESTINATION" ]; then
+  cp -p "$DESTINATION" "$BINARY_ROLLBACK" || die "cannot back up $DESTINATION"
+fi
+if [ -f "$LIBRARY_DESTINATION" ]; then
+  cp -p "$LIBRARY_DESTINATION" "$LIBRARY_ROLLBACK" || die "cannot back up $LIBRARY_DESTINATION"
+fi
+
+if ! mv -f "$BINARY_STAGE" "$DESTINATION"; then
+  die "cannot install $DESTINATION"
+fi
+BINARY_STAGE=""
+if ! mv -f "$LIBRARY_STAGE" "$LIBRARY_DESTINATION"; then
+  if [ -f "$BINARY_ROLLBACK" ]; then
+    cp -p "$BINARY_ROLLBACK" "$DESTINATION" || true
+  fi
+  die "cannot install $LIBRARY_DESTINATION; restored the previous binary"
+fi
+LIBRARY_STAGE=""
 
 printf 'installed glyph-miner %s\n' "$VERSION_LABEL"
-printf '  binary %s\n' "$DESTINATION"
-printf '  source %s\n' "$BINARY_URL"
-printf '  sha256 %s\n' "$ACTUAL"
+printf '  binary  %s (mode %s)\n' "$DESTINATION" "$BINARY_MODE"
+printf '  library %s (mode %s)\n' "$LIBRARY_DESTINATION" "$LIBRARY_MODE"
+printf '  sha256  %s\n' "$BINARY_SHA"
+printf '  sha256  %s\n' "$LIBRARY_SHA"
+printf '  source  %s\n' "$RELEASE_URL"
+printf '  cache   %s\n' "$CACHE_LIBRARY"
 REPORTED="$("$DESTINATION" --version 2>/dev/null || true)"
 if [ -n "$REPORTED" ]; then
   printf '  version %s\n' "$REPORTED"

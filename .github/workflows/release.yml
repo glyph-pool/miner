@@ -43,6 +43,16 @@ jobs:
             echo "::error::tag v$TAG_VERSION does not match package.json version $PACKAGE_VERSION"
             exit 1
           fi
+          SCORER_VERSION="$(jq -r '.scorer.version' package.json)"
+          SCORER_ABI="$(jq -r '.scorer.abi' package.json)"
+          if [ -z "$SCORER_VERSION" ] || [ "$SCORER_VERSION" = "null" ]; then
+            echo "::error::package.json must pin scorer.version"
+            exit 1
+          fi
+          if [ -z "$SCORER_ABI" ] || [ "$SCORER_ABI" = "null" ]; then
+            echo "::error::package.json must pin scorer.abi"
+            exit 1
+          fi
 
   build:
     name: Build ${{ matrix.target }}
@@ -81,11 +91,77 @@ jobs:
           test -x "dist/glyph-miner-${{ matrix.target }}"
           "dist/glyph-miner-${{ matrix.target }}" --version
 
-      - name: Upload binary
+      - name: Bundle the matching scorer library
+        env:
+          GH_TOKEN: ${{ secrets.SCORER_RELEASE_TOKEN || secrets.GITHUB_TOKEN }}
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          SCORER_VERSION="$(jq -r '.scorer.version' package.json)"
+          SCORER_ABI="$(jq -r '.scorer.abi' package.json)"
+          SCORER_REPOSITORY="$(jq -r '.scorer.repository' package.json)"
+          SCORER_TAG="scorer-v${SCORER_VERSION}"
+          BUNDLE="dist/bundle-${TARGET}"
+          mkdir -p "$BUNDLE"
+          mv "dist/glyph-miner-${TARGET}" "$BUNDLE/glyph-miner"
+
+          case "$TARGET" in
+            linux-*) LIB_LOCAL="libglyph_scorer.so" ;;
+            darwin-*) LIB_LOCAL="libglyph_scorer.dylib" ;;
+            *) echo "::error::unsupported target $TARGET"; exit 1 ;;
+          esac
+
+          SCORER_DIR="$RUNNER_TEMP/scorer-${SCORER_VERSION}"
+          mkdir -p "$SCORER_DIR"
+          gh release download "$SCORER_TAG" \
+            --repo "$SCORER_REPOSITORY" \
+            --pattern manifest.json \
+            --dir "$SCORER_DIR"
+
+          MANIFEST="$SCORER_DIR/manifest.json"
+          jq -e --arg version "$SCORER_VERSION" '.version == $version' "$MANIFEST" >/dev/null
+          jq -e --argjson abi "$SCORER_ABI" '.abiVersion == $abi' "$MANIFEST" >/dev/null
+          jq -e --arg target "$TARGET" '.platforms[$target] != null' "$MANIFEST" >/dev/null
+
+          LIB_ASSET="$(jq -r --arg target "$TARGET" '.platforms[$target].library' "$MANIFEST")"
+          LIB_SHA="$(jq -r --arg target "$TARGET" '.platforms[$target].librarySha256' "$MANIFEST")"
+          test -n "$LIB_ASSET" && test "$LIB_ASSET" != "null"
+          test -n "$LIB_SHA" && test "$LIB_SHA" != "null"
+
+          gh release download "$SCORER_TAG" \
+            --repo "$SCORER_REPOSITORY" \
+            --pattern "$LIB_ASSET" \
+            --dir "$SCORER_DIR"
+
+          if command -v sha256sum >/dev/null 2>&1; then
+            ACTUAL_SHA="$(sha256sum "$SCORER_DIR/$LIB_ASSET" | cut -d ' ' -f1)"
+          else
+            ACTUAL_SHA="$(shasum -a 256 "$SCORER_DIR/$LIB_ASSET" | cut -d ' ' -f1)"
+          fi
+          if [ "$ACTUAL_SHA" != "$LIB_SHA" ]; then
+            echo "::error::scorer library SHA-256 mismatch: expected $LIB_SHA, got $ACTUAL_SHA"
+            exit 1
+          fi
+          cp "$SCORER_DIR/$LIB_ASSET" "$BUNDLE/$LIB_LOCAL"
+          chmod 0755 "$BUNDLE/glyph-miner" "$BUNDLE/$LIB_LOCAL"
+
+          # Record the pinned identity for the manifest assembly step.
+          jq -n \
+            --arg version "$SCORER_VERSION" \
+            --argjson abi "$SCORER_ABI" \
+            --arg file "$LIB_LOCAL" \
+            --arg asset "$LIB_ASSET" \
+            --arg sha256 "$LIB_SHA" \
+            '{version: $version, abi: $abi, file: $file, asset: $asset, sha256: $sha256}' \
+            > "$BUNDLE/scorer.json"
+
+          ls -l "$BUNDLE"
+
+      - name: Upload binary and scorer bundle
         uses: actions/upload-artifact@v4
         with:
-          name: glyph-miner-${{ matrix.target }}
-          path: dist/glyph-miner-${{ matrix.target }}
+          name: miner-bundle-${{ matrix.target }}
+          path: dist/bundle-${{ matrix.target }}
           if-no-files-found: error
 
   release:
@@ -93,13 +169,15 @@ jobs:
     needs: build
     runs-on: ubuntu-latest
     steps:
-      - name: Download binaries
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Download bundles
         uses: actions/download-artifact@v4
         with:
           path: dist
-          merge-multiple: true
 
-      - name: Generate SHA256SUMS and manifest
+      - name: Assemble release files, checksums, and manifest
         env:
           TAG: ${{ github.ref_name }}
           REPOSITORY: ${{ github.repository }}
@@ -116,31 +194,100 @@ jobs:
           echo "channel=$CHANNEL" >> "$GITHUB_ENV"
           echo "version=$VERSION" >> "$GITHUB_ENV"
 
-          cd dist
-          chmod 0755 glyph-miner-*
-          sha256sum glyph-miner-* > SHA256SUMS
+          SCORER_VERSION="$(jq -r '.scorer.version' package.json)"
+          SCORER_ABI="$(jq -r '.scorer.abi' package.json)"
+          echo "scorer_version=$SCORER_VERSION" >> "$GITHUB_ENV"
 
+          mkdir -p release
+          for target in linux-x64 linux-arm64 darwin-arm64; do
+            case "$target" in
+              linux-*) ext=so; lib_local=libglyph_scorer.so ;;
+              darwin-*) ext=dylib; lib_local=libglyph_scorer.dylib ;;
+            esac
+            source="dist/miner-bundle-${target}"
+            test -x "$source/glyph-miner"
+            test -s "$source/$lib_local"
+            cp "$source/glyph-miner" "release/glyph-miner-${target}"
+            cp "$source/$lib_local" "release/libglyph_scorer-${target}.${ext}"
+            chmod 0755 "release/glyph-miner-${target}" "release/libglyph_scorer-${target}.${ext}"
+          done
+
+          cd release
+          sha256sum \
+            glyph-miner-linux-x64 libglyph_scorer-linux-x64.so \
+            glyph-miner-linux-arm64 libglyph_scorer-linux-arm64.so \
+            glyph-miner-darwin-arm64 libglyph_scorer-darwin-arm64.dylib \
+            > SHA256SUMS
+
+          sha() { sha256sum "$1" | cut -d ' ' -f1; }
+          size() { wc -c < "$1" | tr -d ' '; }
           BASE="https://github.com/${REPOSITORY}/releases/download/${TAG}"
-          LINUX_X64="$(sha256sum glyph-miner-linux-x64 | cut -d ' ' -f1)"
-          LINUX_ARM64="$(sha256sum glyph-miner-linux-arm64 | cut -d ' ' -f1)"
-          DARWIN_ARM64="$(sha256sum glyph-miner-darwin-arm64 | cut -d ' ' -f1)"
 
           jq -n \
             --arg version "$VERSION" \
             --arg channel "$CHANNEL" \
             --arg publishedAt "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
             --arg base "$BASE" \
-            --arg linuxX64 "$LINUX_X64" \
-            --arg linuxArm64 "$LINUX_ARM64" \
-            --arg darwinArm64 "$DARWIN_ARM64" \
+            --arg scorerVersion "$SCORER_VERSION" \
+            --argjson scorerAbi "$SCORER_ABI" \
+            --arg lxSha "$(sha glyph-miner-linux-x64)" \
+            --arg lxSize "$(size glyph-miner-linux-x64)" \
+            --arg lxLibSha "$(sha libglyph_scorer-linux-x64.so)" \
+            --arg lxLibSize "$(size libglyph_scorer-linux-x64.so)" \
+            --arg laSha "$(sha glyph-miner-linux-arm64)" \
+            --arg laSize "$(size glyph-miner-linux-arm64)" \
+            --arg laLibSha "$(sha libglyph_scorer-linux-arm64.so)" \
+            --arg laLibSize "$(size libglyph_scorer-linux-arm64.so)" \
+            --arg daSha "$(sha glyph-miner-darwin-arm64)" \
+            --arg daSize "$(size glyph-miner-darwin-arm64)" \
+            --arg daLibSha "$(sha libglyph_scorer-darwin-arm64.dylib)" \
+            --arg daLibSize "$(size libglyph_scorer-darwin-arm64.dylib)" \
             '{
               version: $version,
               channel: $channel,
               publishedAt: $publishedAt,
+              scorerVersion: $scorerVersion,
+              scorerAbi: $scorerAbi,
               assets: {
-                "linux-x64": { url: ($base + "/glyph-miner-linux-x64"), sha256: $linuxX64 },
-                "linux-arm64": { url: ($base + "/glyph-miner-linux-arm64"), sha256: $linuxArm64 },
-                "darwin-arm64": { url: ($base + "/glyph-miner-darwin-arm64"), sha256: $darwinArm64 }
+                "linux-x64": {
+                  url: ($base + "/glyph-miner-linux-x64"),
+                  sha256: $lxSha,
+                  size: ($lxSize | tonumber),
+                  scorer: {
+                    url: ($base + "/libglyph_scorer-linux-x64.so"),
+                    sha256: $lxLibSha,
+                    size: ($lxLibSize | tonumber),
+                    version: $scorerVersion,
+                    abi: $scorerAbi,
+                    file: "libglyph_scorer.so"
+                  }
+                },
+                "linux-arm64": {
+                  url: ($base + "/glyph-miner-linux-arm64"),
+                  sha256: $laSha,
+                  size: ($laSize | tonumber),
+                  scorer: {
+                    url: ($base + "/libglyph_scorer-linux-arm64.so"),
+                    sha256: $laLibSha,
+                    size: ($laLibSize | tonumber),
+                    version: $scorerVersion,
+                    abi: $scorerAbi,
+                    file: "libglyph_scorer.so"
+                  }
+                },
+                "darwin-arm64": {
+                  url: ($base + "/glyph-miner-darwin-arm64"),
+                  sha256: $daSha,
+                  size: ($daSize | tonumber),
+                  scorer: {
+                    url: ($base + "/libglyph_scorer-darwin-arm64.dylib"),
+                    sha256: $daLibSha,
+                    size: ($daLibSize | tonumber),
+                    version: $scorerVersion,
+                    abi: $scorerAbi,
+                    file: "libglyph_scorer.dylib"
+                  }
+                }
               }
             }' > manifest.json
 
@@ -153,18 +300,21 @@ jobs:
           TAG: ${{ github.ref_name }}
         run: |
           set -euo pipefail
-          ARGS=(--title "Glyph Pool miner $TAG" --notes "Channel: $CHANNEL" --verify-tag)
+          ARGS=(--title "Glyph Pool miner $TAG" --notes "Channel: $CHANNEL. Scorer: $SCORER_VERSION (ABI 2). Each platform ships the Bun binary and the matching platform-local scorer library; see manifest.json for both checksums." --verify-tag)
           if [ "$CHANNEL" = "stable" ]; then
             ARGS+=(--latest)
           else
             ARGS+=(--prerelease)
           fi
           gh release create "$TAG" "${ARGS[@]}" \
-            dist/glyph-miner-linux-x64 \
-            dist/glyph-miner-linux-arm64 \
-            dist/glyph-miner-darwin-arm64 \
-            dist/SHA256SUMS \
-            dist/manifest.json
+            release/glyph-miner-linux-x64 \
+            release/libglyph_scorer-linux-x64.so \
+            release/glyph-miner-linux-arm64 \
+            release/libglyph_scorer-linux-arm64.so \
+            release/glyph-miner-darwin-arm64 \
+            release/libglyph_scorer-darwin-arm64.dylib \
+            release/SHA256SUMS \
+            release/manifest.json
 
       - name: Update rolling channel manifest
         env:
@@ -174,23 +324,23 @@ jobs:
           if [ "$CHANNEL" = "stable" ]; then
             exit 0
           fi
+          FILES=(
+            release/manifest.json
+            release/SHA256SUMS
+            release/glyph-miner-linux-x64
+            release/libglyph_scorer-linux-x64.so
+            release/glyph-miner-linux-arm64
+            release/libglyph_scorer-linux-arm64.so
+            release/glyph-miner-darwin-arm64
+            release/libglyph_scorer-darwin-arm64.dylib
+          )
           if gh release view "$CHANNEL" >/dev/null 2>&1; then
-            gh release upload "$CHANNEL" \
-              dist/manifest.json \
-              dist/SHA256SUMS \
-              dist/glyph-miner-linux-x64 \
-              dist/glyph-miner-linux-arm64 \
-              dist/glyph-miner-darwin-arm64 \
-              --clobber
+            gh release upload "$CHANNEL" "${FILES[@]}" --clobber
           else
             gh release create "$CHANNEL" \
               --prerelease \
               --title "Glyph Pool miner $CHANNEL channel" \
               --notes "Rolling $CHANNEL channel release. Points at the latest verified $CHANNEL build." \
               --target "$GITHUB_SHA" \
-              dist/manifest.json \
-              dist/SHA256SUMS \
-              dist/glyph-miner-linux-x64 \
-              dist/glyph-miner-linux-arm64 \
-              dist/glyph-miner-darwin-arm64
+              "${FILES[@]}"
           fi

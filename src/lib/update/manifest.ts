@@ -3,16 +3,28 @@ import { CHANNELS, type Channel, channelAcceptsVersion } from "./channels";
 import { UpdateError } from "./errors";
 import { compareVersions, parseSemver } from "./semver";
 
+export interface ScorerAsset {
+  readonly url: string;
+  readonly sha256: string;
+  readonly size: number | null;
+  readonly version: string;
+  readonly abi: number;
+  readonly file: string | null;
+}
+
 export interface ReleaseAsset {
   readonly url: string;
   readonly sha256: string;
   readonly size: number | null;
+  readonly scorer: ScorerAsset | null;
 }
 
 export interface Release {
   readonly version: string;
   readonly channel: Channel;
   readonly publishedAt: string | null;
+  readonly scorerVersion: string | null;
+  readonly scorerAbi: number | null;
   readonly assets: Readonly<Record<string, ReleaseAsset>>;
 }
 
@@ -20,11 +32,23 @@ export interface Manifest {
   readonly releases: readonly Release[];
 }
 
+const scorerAssetSchema = z
+  .object({
+    url: z.string().min(1),
+    sha256: z.string().regex(/^[0-9a-fA-F]{64}$/),
+    size: z.number().int().positive().optional(),
+    version: z.string().min(1),
+    abi: z.number().int().positive(),
+    file: z.string().min(1).optional(),
+  })
+  .strict();
+
 const assetSchema = z
   .object({
     url: z.string().min(1),
     sha256: z.string().regex(/^[0-9a-fA-F]{64}$/),
     size: z.number().int().positive().optional(),
+    scorer: scorerAssetSchema.optional(),
   })
   .strict();
 
@@ -33,6 +57,8 @@ const releaseSchema = z
     version: z.string().min(1),
     channel: z.enum(CHANNELS),
     publishedAt: z.string().min(1).optional(),
+    scorerVersion: z.string().min(1).optional(),
+    scorerAbi: z.number().int().positive().optional(),
     assets: z.record(z.string().min(1), assetSchema),
   })
   .strict();
@@ -98,14 +124,47 @@ export function parseManifest(raw: unknown): Manifest {
       throw manifestInvalid(`publishedAt: not a valid date: ${rawRelease.publishedAt}`);
     }
 
+    let scorerVersion: string | null = null;
+    if (rawRelease.scorerVersion !== undefined) {
+      try {
+        scorerVersion = parseSemver(rawRelease.scorerVersion).raw;
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        throw manifestInvalid(`scorerVersion: ${message}`);
+      }
+    }
+
     const assets: Record<string, ReleaseAsset> = {};
     const assetEntries = Object.entries(rawRelease.assets);
     if (assetEntries.length === 0) throw manifestInvalid("assets: at least one asset is required");
     for (const [key, asset] of assetEntries) {
+      let scorer: ScorerAsset | null = null;
+      if (asset.scorer !== undefined) {
+        let scorerVersion: string;
+        try {
+          scorerVersion = parseSemver(asset.scorer.version).raw;
+        } catch (error) {
+          const message = error instanceof Error ? error.message : String(error);
+          throw manifestInvalid(`asset ${key}.scorer.version: ${message}`);
+        }
+        scorer = {
+          url: validateRemoteUrl(
+            asset.scorer.url,
+            "update.manifest_invalid",
+            `asset ${key}.scorer`,
+          ),
+          sha256: asset.scorer.sha256.toLowerCase(),
+          size: asset.scorer.size ?? null,
+          version: scorerVersion,
+          abi: asset.scorer.abi,
+          file: asset.scorer.file ?? null,
+        };
+      }
       assets[key] = {
         url: validateRemoteUrl(asset.url, "update.manifest_invalid", `asset ${key}`),
         sha256: asset.sha256.toLowerCase(),
         size: asset.size ?? null,
+        scorer,
       };
     }
 
@@ -113,6 +172,8 @@ export function parseManifest(raw: unknown): Manifest {
       version,
       channel: rawRelease.channel,
       publishedAt: rawRelease.publishedAt ?? null,
+      scorerVersion,
+      scorerAbi: rawRelease.scorerAbi ?? null,
       assets,
     });
   }

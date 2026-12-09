@@ -1,4 +1,4 @@
-import { chmod, readFile, rename, stat, unlink, writeFile } from "node:fs/promises";
+import { chmod, copyFile, readFile, rename, stat, unlink, writeFile } from "node:fs/promises";
 
 export interface FileStat {
   readonly mode: number;
@@ -7,6 +7,7 @@ export interface FileStat {
 export interface UpdateFs {
   readFile(path: string): Promise<Uint8Array>;
   writeFile(path: string, data: Uint8Array, mode: number): Promise<void>;
+  copyFile(from: string, to: string): Promise<void>;
   chmod(path: string, mode: number): Promise<void>;
   rename(from: string, to: string): Promise<void>;
   stat(path: string): Promise<FileStat | null>;
@@ -22,6 +23,7 @@ export const nodeUpdateFs: UpdateFs = {
   writeFile: async (path, data, mode) => {
     await writeFile(path, data, { mode });
   },
+  copyFile: (from, to) => copyFile(from, to),
   chmod: (path, mode) => chmod(path, mode),
   rename: (from, to) => rename(from, to),
   stat: async (path) => {

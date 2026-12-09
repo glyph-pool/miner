@@ -1,13 +1,20 @@
 export interface ScorerWorkerStart {
   type: "start";
   input: {
-    libraryPath: string;
+    /**
+     * Ordered shared-library candidates: GLYPH_SCORER_LIB, explicit config,
+     * the executable directory, then the XDG cache. The first that loads and
+     * reports the expected ABI wins.
+     */
+    libraryPaths: string[];
     jobId: string;
     miningSeed: Uint8Array;
     targets: Uint8Array;
     shiftLimit: number;
     parentAnn: Uint8Array;
     parentShift: number;
+    /** True for the virtual root `(tick=0, index=0xffffffff)` parent. */
+    parentIsRoot: boolean;
     publicKey: Uint8Array;
     anchorDigest: Uint8Array;
     threshold: string;
@@ -29,11 +36,21 @@ export interface ScorerBest {
   shift: number;
   ranking: number;
   nonce: string;
+  /** Parent re-rating on the same task data; null on the root fallback. */
+  parentError: number | null;
+  parentShift: number | null;
 }
 
 export type ScorerWorkerOutbound =
   | { type: "initializing"; message: string }
-  | { type: "ready"; version: string; libraryPath: string }
+  | {
+      type: "ready";
+      version: string;
+      libraryPath: string;
+      abiVersion: number;
+      backend: string;
+      featureMask: number | null;
+    }
   | { type: "unavailable"; code: string; message: string }
   | {
       type: "progress";
@@ -50,6 +67,8 @@ export type ScorerWorkerOutbound =
       score: number;
       shift: number;
       ranking: number;
+      parentError: number | null;
+      parentShift: number | null;
     }
   | { type: "fatal"; code: string; message: string }
   | {

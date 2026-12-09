@@ -11,7 +11,7 @@ export interface DecodedTaskArtifact {
   source: "json" | "msgpack" | "raw";
 }
 
-const WINDOW_WIDTH = 8760;
+export const TASK_WINDOW_WIDTH = 8760;
 const MAX_TARGET_LENGTH = 65536;
 const MAX_SHIFT_LIMIT = 168;
 const BASE64_PATTERN = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/;
@@ -31,7 +31,7 @@ function decodeBase64(value: string, field: string): Uint8Array {
 }
 
 function tritString(value: string): Uint8Array | null {
-  if (value.length < WINDOW_WIDTH) return null;
+  if (value.length < TASK_WINDOW_WIDTH) return null;
   const out = new Uint8Array(value.length);
   for (let index = 0; index < value.length; index += 1) {
     const code = value.charCodeAt(index);
@@ -110,8 +110,8 @@ function finish(
   epoch: number | null,
   source: DecodedTaskArtifact["source"],
 ): DecodedTaskArtifact {
-  if (targets.length < WINDOW_WIDTH) {
-    invalid(`targets length ${targets.length} is below the ${WINDOW_WIDTH}-trit window`);
+  if (targets.length < TASK_WINDOW_WIDTH) {
+    invalid(`targets length ${targets.length} is below the ${TASK_WINDOW_WIDTH}-trit window`);
   }
   if (targets.length > MAX_TARGET_LENGTH) invalid("targets exceed the length cap");
   for (let index = 0; index < targets.length; index += 1) {
@@ -120,7 +120,7 @@ function finish(
       invalid(`targets[${index}] is not a trit`);
     }
   }
-  const derived = targets.length > WINDOW_WIDTH ? targets.length - WINDOW_WIDTH : 0;
+  const derived = targets.length > TASK_WINDOW_WIDTH ? targets.length - TASK_WINDOW_WIDTH : 0;
   const shiftLimit = shiftLimitValue ?? derived;
   if (shiftLimit > MAX_SHIFT_LIMIT) {
     invalid(`shiftLimit ${shiftLimit} exceeds the scoring cap ${MAX_SHIFT_LIMIT}`);
@@ -181,7 +181,7 @@ function looksLikeMessagePackMap(bytes: Uint8Array): boolean {
 }
 
 function asciiTrits(bytes: Uint8Array): Uint8Array | null {
-  if (bytes.length < WINDOW_WIDTH) return null;
+  if (bytes.length < TASK_WINDOW_WIDTH) return null;
   const out = new Uint8Array(bytes.length);
   for (let index = 0; index < bytes.length; index += 1) {
     const byte = bytes[index] ?? 0;

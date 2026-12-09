@@ -59,7 +59,9 @@ export class ConfigError extends Error {
 const DEFAULTS: ConfigValues = {
   apiUrl: "https://api.pool.glyphq.org",
   wsUrl: "wss://api.pool.glyphq.org",
-  scorerPath: "glyph-scorer",
+  // Empty means resolve GLYPH_SCORER_LIB, the executable directory, then the
+  // XDG cache. A value here is an explicit library-path override.
+  scorerPath: "",
   rigId: "",
   theme: "graphite",
   ascii: false,
@@ -311,9 +313,6 @@ export function resolveConfig(input: ConfigInput): ResolvedConfig {
   const apiUrl = normalizeUrl(values.apiUrl, "api");
   const wsUrl = normalizeUrl(values.wsUrl, "ws");
 
-  if (values.scorerPath.trim().length === 0) {
-    throw new ConfigError("config.invalid_scorer", "scorer path must not be empty");
-  }
   if (values.rigId.length > RIG_ID_MAX_LENGTH) {
     throw new ConfigError(
       "config.invalid_rig",
@@ -444,7 +443,7 @@ export function configHelp(): string {
     "  --config <path>          Config TOML path (default: XDG config path)",
     "  --api-url <url>          Pool HTTP API origin",
     "  --ws-url <url>           GPP/1 WebSocket origin",
-    "  --scorer <path>          glyph-scorer binary or PATH name",
+    "  --scorer <path>          Scorer shared-library path (default: bundled)",
     "  --rig <id>               Rig ID credential (or GLYPH_RIG_ID)",
     "  --theme <name>           graphite | monochrome | high-contrast",
     "  --ascii                  ASCII-only borders and glyphs",
@@ -455,6 +454,6 @@ export function configHelp(): string {
     "  --help                   Print usage and exit",
     "  --version                Print version and exit",
     "",
-    "  glyph-miner update [--channel <name>] [--check] [--allow-downgrade]",
+    "  glyph-miner update [--channel <name>] [--check] [--allow-downgrade] [--rollback]",
   ].join("\n");
 }

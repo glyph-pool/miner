@@ -3,7 +3,7 @@
 Terminal miner for the Glyph Pool Qubic mining pool, built with Bun and OpenTUI
 (`@opentui/core` + `@opentui/react`). It connects to the pool with a secret Rig ID,
 speaks GPP/1 over WSS + MessagePack, and delegates all scoring to the native
-`glyph-scorer` library.
+`libglyph_scorer` shared library.
 
 **Status:** the rig-credential and release slices are implemented. There is no account
 login: a user creates a rig in the pool dashboard and enters the Rig ID once. The shell has
@@ -18,7 +18,7 @@ features remain explicit empty states until the pool sends real events.
   sessions, receive epoch phase and job pushes, and submit shares with idempotency keys.
 - Render a multi-page TUI for dashboard, mining, ANN colony tree, payouts, and settings at
   a minimum 80×24 terminal.
-- Load and supervise the `glyph-scorer` native library; never implement scoring in the
+- Load and supervise the `libglyph_scorer` native library; never implement scoring in the
   TypeScript hot path.
 - Keep all mining lifecycle traffic going through the pool. The miner never contacts a
   Qubic node.
@@ -29,13 +29,15 @@ features remain explicit empty states until the pool sends real events.
 - Bun `>= 1.4.0`
 - A terminal of at least 80 columns × 24 rows
 - A platform build: Linux x64, Linux arm64, or macOS arm64
-- `glyph-scorer` on `PATH`, or configured via `GLYPH_SCORER_PATH` / config / CLI
+- The bundled `libglyph_scorer` shared library beside the binary; for source runs, set
+  `GLYPH_SCORER_LIB` or `scorer_path` to a release library
 - Network access to `https://api.pool.glyphq.org` and `wss://api.pool.glyphq.org/gpp/v1`
 
 ## Install
 
-The installer detects the platform, downloads the binary and `SHA256SUMS`, verifies
-SHA-256, and installs atomically without `sudo`.
+The installer detects the platform, downloads the binary, the matching scorer library, and
+`SHA256SUMS`, verifies both SHA-256 values, and replaces each installed file atomically
+without `sudo`.
 
 ```sh
 sh install.sh
@@ -45,9 +47,11 @@ sh install.sh --prefix /opt/glyph/bin
 sh install.sh --dry-run
 ```
 
-It installs to `${PREFIX:-$HOME/.local/bin}/glyph-miner` and prints PATH guidance when the
-directory is not on `PATH`. Re-running is idempotent and preserves the config file and
-stored Rig ID. See [`docs/RELEASE.md`](docs/RELEASE.md) for channels and pinned rollback.
+It installs `${PREFIX:-$HOME/.local/bin}/glyph-miner` and
+`${PREFIX:-$HOME/.local/bin}/libglyph_scorer.{so,dylib}`, keeping the previous pair as
+`<file>.rollback` for `install.sh --rollback`, and prints PATH guidance when the directory
+is not on `PATH`. Re-running is idempotent and preserves the config file and stored Rig ID.
+See [`docs/RELEASE.md`](docs/RELEASE.md) for channels, the manifest, and pinned rollback.
 
 ## First run
 
@@ -101,7 +105,8 @@ defaults.
 | --- | --- | --- |
 | `GLYPH_POOL_API_URL` | `https://api.pool.glyphq.org` | Pool HTTP API base |
 | `GLYPH_POOL_WS_URL` | `wss://api.pool.glyphq.org` | GPP/1 WebSocket origin |
-| `GLYPH_SCORER_PATH` | `glyph-scorer` | Native scorer binary or library path |
+| `GLYPH_SCORER_PATH` | bundled | Explicit scorer shared-library path override |
+| `GLYPH_SCORER_LIB` | unset | Authoritative scorer library override (no fallback) |
 | `GLYPH_RIG_ID` | unset | Secret Rig ID credential |
 | `GLYPH_MINER_CHANNEL` | `stable` | `stable`, `beta`, or `nightly` |
 | `GLYPH_MINER_AUTO_UPDATE` | `notify` | `notify` or `off` |
@@ -114,9 +119,10 @@ arguments; `--rig` exists for automation but exposes the value to the process li
 
 ## Releases and updates
 
-`glyph-miner update` verifies the manifest and SHA-256, downloads to a temporary file, and
-atomically replaces the installed binary while preserving its mode. Checksum or download
-failures leave the installed binary untouched. Startup checks are notify-only.
+`glyph-miner update` verifies the manifest and both SHA-256 values, downloads the binary and
+scorer library to temporary files, and installs both while preserving their modes. A
+checksum, ABI, or download failure leaves the installed pair untouched; the previous pair
+is available through `glyph-miner update --rollback`. Startup checks are notify-only.
 
 See [`docs/RELEASE.md`](docs/RELEASE.md) for channels, the manifest schema, the release
 workflow, and pinned rollback.
@@ -146,7 +152,7 @@ miner/
 │   ├── CONFIG.md       # CLI/env/TOML precedence and keys
 │   ├── PROTOCOL.md     # GPP/1 client implementation notes
 │   ├── RELEASE.md      # channels, manifest, installer, updater, rollback
-│   ├── SCORER.md       # glyph-scorer library lifecycle
+│   ├── SCORER.md       # scorer shared-library loading, ABI, resolution
 │   └── TUI.md          # navigation, 80×24 layout, wireframes, states
 ├── install.sh          # no-sudo, checksum-verified installer
 ├── src/

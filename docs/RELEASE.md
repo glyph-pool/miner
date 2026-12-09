@@ -2,6 +2,7 @@
 
 The miner version is `0.1.0` for the first distributable build. `package.json` is the
 single source of truth: `glyph-miner --version` and `glyph-miner update --version` print it.
+`package.json.scorer` pins the matching scorer release (`version`, `abi`, `repository`).
 
 ## Channels
 
@@ -17,6 +18,26 @@ The channel is TUI configuration (`channel = "stable"`), a CLI flag
 (or the environment) to make it the persistent channel. Changing channels does not change
 the stored Rig ID.
 
+## Release artifact names
+
+Each miner release publishes the Bun binary and the matching platform-local scorer
+library:
+
+| Platform | Miner binary | Scorer library (release) | Installed library name |
+| --- | --- | --- | --- |
+| `linux-x64` | `glyph-miner-linux-x64` | `libglyph_scorer-linux-x64.so` | `libglyph_scorer.so` |
+| `linux-arm64` | `glyph-miner-linux-arm64` | `libglyph_scorer-linux-arm64.so` | `libglyph_scorer.so` |
+| `darwin-arm64` | `glyph-miner-darwin-arm64` | `libglyph_scorer-darwin-arm64.dylib` | `libglyph_scorer.dylib` |
+
+`darwin-x64` has a scorer-release library (`libglyph_scorer-darwin-x64.dylib`) but no miner
+build; the installer rejects it explicitly. The `linux-arm64` and `darwin-arm64` libraries
+are scalar-only (no NEON kernel); the x86 libraries use AVX-512/AVX2/scalar dispatch.
+
+The release also contains `SHA256SUMS` (all binary and library assets) and
+`manifest.json`. The scorer source release is a separate repository tag
+`scorer-v<version>`; the miner workflow downloads and checksum-verifies the pinned asset
+before bundling it.
+
 ## Manifest
 
 The release workflow publishes `manifest.json` on each versioned release. A manifest is
@@ -28,10 +49,24 @@ a hosted R2 index can replace GitHub Releases without changing the contract):
   "version": "0.1.0",
   "channel": "stable",
   "publishedAt": "2026-12-09T00:00:00Z",
+  "scorerVersion": "0.1.0",
+  "scorerAbi": 2,
   "assets": {
-    "linux-x64": { "url": "https://…/glyph-miner-linux-x64", "sha256": "…" },
-    "linux-arm64": { "url": "https://…/glyph-miner-linux-arm64", "sha256": "…" },
-    "darwin-arm64": { "url": "https://…/glyph-miner-darwin-arm64", "sha256": "…" }
+    "linux-x64": {
+      "url": "https://…/glyph-miner-linux-x64",
+      "sha256": "…",
+      "size": 12345,
+      "scorer": {
+        "url": "https://…/libglyph_scorer-linux-x64.so",
+        "sha256": "…",
+        "size": 456789,
+        "version": "0.1.0",
+        "abi": 2,
+        "file": "libglyph_scorer.so"
+      }
+    },
+    "linux-arm64": { "url": "…", "sha256": "…", "scorer": { "…": "…" } },
+    "darwin-arm64": { "url": "…", "sha256": "…", "scorer": { "…": "…" } }
   }
 }
 ```
@@ -42,6 +77,10 @@ Channel selection rules:
 - `beta` requires a prerelease version whose first identifier is not `nightly`.
 - `nightly` requires a prerelease version whose first identifier starts with `nightly`.
 - The release's `channel` field must also match the requested channel.
+
+The miner refuses to install a release whose per-platform `scorer` block is missing, whose
+`scorer.abi` is not `2`, or whose scorer library checksum does not verify. Both the binary
+and library SHA-256 values are checked.
 
 The manifest URL is `GLYPH_MINER_MANIFEST_URL` when set. Otherwise the client resolves:
 
@@ -57,10 +96,20 @@ characters.
 
 ## Installer
 
-`install.sh` detects Linux x64/arm64 and macOS arm64, downloads the binary and
-`SHA256SUMS`, verifies SHA-256, and atomically installs `${PREFIX:-$HOME/.local/bin}/glyph-miner`
-with mode `0755`. It never invokes `sudo`; if the prefix is not writable it stops with a
-message. Re-running is idempotent and does not touch `config.toml` or the stored Rig ID.
+`install.sh` detects Linux x64/arm64 and macOS arm64, downloads the binary, the matching
+scorer library, and `SHA256SUMS`, verifies both SHA-256 values, and installs:
+
+```text
+${PREFIX:-$HOME/.local/bin}/glyph-miner
+${PREFIX:-$HOME/.local/bin}/libglyph_scorer.so       # Linux
+${PREFIX:-$HOME/.local/bin}/libglyph_scorer.dylib    # macOS
+```
+
+The binary is mode `0755`; the library is `0755`, and an update preserves each file's
+existing mode. Both are staged in the prefix and renamed into place; the previous pair is
+kept as `<file>.rollback`. It never invokes `sudo`; if the prefix is not writable it stops
+with a message. Re-running is idempotent and does not touch `config.toml` or the stored Rig
+ID.
 
 ```sh
 sh install.sh
@@ -68,11 +117,26 @@ sh install.sh --channel beta
 sh install.sh --version 0.1.0          # pinned install
 sh install.sh --prefix /opt/glyph/bin
 sh install.sh --dry-run
+sh install.sh --rollback               # restore the previous binary/library pair
+sh install.sh --no-sudo                # accepted; installing without sudo is the default
 ```
 
-`--dry-run` resolves the platform, channel, source URLs, and destination without network
-access or writes. The release base can be overridden with
-`GLYPH_MINER_RELEASES_BASE_URL`.
+`--dry-run` resolves the platform, channel, source URLs, destination files, rollback
+paths, and cache path without network access or writes. The release base can be overridden
+with `GLYPH_MINER_RELEASES_BASE_URL`.
+
+## Runtime library resolution
+
+The running miner tries, in order:
+
+1. `GLYPH_SCORER_LIB`
+2. the explicit `scorer_path` / `--scorer` / `GLYPH_SCORER_PATH` value
+3. `libglyph_scorer.{so,dylib}` beside the compiled binary
+4. `$XDG_CACHE_HOME/glyph-pool/scorer/libglyph_scorer.{so,dylib}` (or `~/.cache/…`)
+
+The first library that exports ABI 2 and a known CPU backend is used. The UI reports the
+resolved version, ABI, backend, and path. A missing library is an explicit
+`scorer.unavailable`, never a fabricated score. See [`SCORER.md`](SCORER.md).
 
 ## Updating
 
@@ -81,6 +145,7 @@ glyph-miner update --check
 glyph-miner update
 glyph-miner update --channel beta
 glyph-miner update --allow-downgrade
+glyph-miner update --rollback
 ```
 
 The update path:
@@ -88,17 +153,35 @@ The update path:
 1. Fetch and validate the channel manifest.
 2. Select the highest matching semver release and the platform asset.
 3. Refuse a downgrade unless `--allow-downgrade` is set.
-4. Download the asset to a temporary file in the install directory.
-5. Verify SHA-256 before touching the installed binary.
-6. Preserve the existing mode, then `rename` over the installed path atomically.
-7. Print the previous and new versions and the installed path.
+4. Download the binary and scorer library to temporary files in the install directory.
+5. Verify both SHA-256 values and the scorer ABI before touching the installed files.
+6. Preserve each existing mode, back up the current pair to `<file>.rollback`, then
+   `rename` both staged files over the installed paths atomically per file.
+7. Print the previous and new versions, both installed paths, and both modes.
 
-A manifest, download, or checksum failure leaves the installed binary untouched. No
-signature scheme exists yet; SHA-256 is the current integrity check.
+A manifest, download, checksum, or ABI failure leaves the installed pair untouched. A
+failure between the two renames restores the previous binary. `--rollback` restores the
+`.rollback` pair; it requires both rollback files so a mismatched binary/library is never
+installed.
+
+No signature scheme exists yet; SHA-256 is the current integrity check.
 
 The install path is `process.execPath` for a compiled binary or
 `GLYPH_MINER_INSTALL_PATH` when set. Running from source cannot self-replace Bun; use the
 installer for that case.
+
+## Cache path
+
+The loader's writable fallback is:
+
+```text
+$XDG_CACHE_HOME/glyph-pool/scorer/libglyph_scorer.so       # Linux
+$XDG_CACHE_HOME/glyph-pool/scorer/libglyph_scorer.dylib    # macOS
+```
+
+`XDG_CACHE_HOME` is honored only when absolute; otherwise `$HOME/.cache` is used. The
+installer prints the effective path in `--dry-run` and after install. A future embedded
+Bun extraction will write to this path after checksum verification.
 
 ## Startup notification
 
@@ -115,16 +198,28 @@ not reachable from `main`, or whose base version does not match `package.json`.
 1. Build native binaries on `ubuntu-latest` (linux x64), `ubuntu-24.04-arm` (linux arm64),
    and `macos-14` (darwin arm64).
 2. Verify each binary runs `--version`.
-3. Generate `SHA256SUMS` and `manifest.json`.
-4. Publish the versioned GitHub release with all assets. Prereleases are marked
-   prerelease; only stable releases become latest.
-5. For beta and nightly, update the rolling `beta`/`nightly` release with the current
-   binaries, `SHA256SUMS`, and manifest so channel installs resolve to the newest verified
-   build.
+3. Download the pinned `scorer-v<version>` release, verify the scorer manifest version/ABI,
+   and verify the selected library SHA-256 against that manifest. The workflow uses
+   `secrets.SCORER_RELEASE_TOKEN` when set (required if the scorer repository is private)
+   and otherwise `github.token` for the public scorer repository.
+4. Bundle the binary plus the platform-local library, generate `SHA256SUMS` and
+   `manifest.json`, and publish the versioned GitHub release.
+5. Prereleases are marked prerelease; only stable releases become latest.
+6. For beta and nightly, update the rolling `beta`/`nightly` release with the current
+   binaries, libraries, `SHA256SUMS`, and manifest so channel installs resolve to the
+   newest verified build.
 
 ## Rollback
 
-Pinned reinstall is the supported rollback:
+Quick rollback of the last update:
+
+```sh
+glyph-miner update --rollback
+# or, without the installed binary:
+sh install.sh --rollback
+```
+
+Pinned reinstall is the durable rollback:
 
 ```sh
 sh install.sh --version 0.1.0
@@ -134,3 +229,12 @@ To stay on a pinned version, do not run `glyph-miner update` and set
 `auto_update = "off"` if the startup check should be silent. `glyph-miner update
 --allow-downgrade` can reinstall an older manifest release, but the installer is the
 explicit, version-pinned path.
+
+## Licensing
+
+The miner repository is Apache-2.0. The scorer release contains vendored `qubic/core`
+scoring kernels under the **Anti-Military License**, which is source-available, not
+Apache-2.0, and not OSI-approved. Scorer releases ship `QUBIC-CORE-LICENSE.md` and
+`THIRD_PARTY.md`; the miner binary bundles only the compiled library and does not relicense
+it. GPU support is future work: the current scorer advertises CPU only and a GPU request
+fails explicitly.

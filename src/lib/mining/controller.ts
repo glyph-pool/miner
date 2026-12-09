@@ -1,3 +1,4 @@
+import { homedir } from "node:os";
 import {
   type FetchLike,
   loadVerifiedTaskArtifact,
@@ -12,7 +13,7 @@ import {
 } from "../protocol/client";
 import { GppError } from "../protocol/errors";
 import type { JobPayload, VerdictPayload } from "../protocol/messages";
-import { type DecodedTaskArtifact, decodeTaskArtifact } from "../protocol/task";
+import { type DecodedTaskArtifact, decodeTaskArtifact, TASK_WINDOW_WIDTH } from "../protocol/task";
 import { maskRigId } from "../rig/credentials";
 import { scorerLibraryCandidates } from "../scorer/abi";
 import type { ScorerWorkerInbound, ScorerWorkerOutbound } from "../scorer/worker-protocol";
@@ -43,6 +44,12 @@ export interface MiningRuntimeOptions {
   wsUrl: string;
   rigId: string;
   scorerPath: string;
+  /** Compiled executable path; defaults to process.execPath. */
+  execPath?: string;
+  /** Home directory for the XDG scorer cache; defaults to the OS home. */
+  home?: string;
+  /** Runtime platform; defaults to process.platform. */
+  platform?: string;
   clientVersion?: string;
   env?: Record<string, string | undefined>;
   fetchImpl?: FetchLike;
@@ -75,21 +82,34 @@ function gppEndpoint(wsUrl: string): string {
   return base.endsWith("/gpp/v1") ? base : `${base}/gpp/v1`;
 }
 
-function parentShiftOf(job: JobPayload): number | null {
-  const parent = job.parent as unknown as Record<string, unknown>;
-  const shift = parent.shift;
-  if (typeof shift === "number" && Number.isInteger(shift) && shift >= 0 && shift <= 168) {
-    return shift;
+const MAX_SHIFT = 168;
+
+/**
+ * The parent shift and root identity carried by the job. The root's shift is
+ * the protocol constant 0; a non-root job without a valid shift fails closed
+ * rather than being inferred or repaired.
+ */
+function parentRatingOf(job: JobPayload): { shift: number; root: boolean } | null {
+  const root = job.parent.tick === 0 && job.parent.index === 0xffff_ffff;
+  const raw = (job.parent as unknown as Record<string, unknown>).shift;
+  const shift = raw === undefined ? (root ? 0 : null) : raw;
+  if (
+    typeof shift !== "number" ||
+    !Number.isInteger(shift) ||
+    shift < 0 ||
+    shift > MAX_SHIFT ||
+    (root && shift !== 0)
+  ) {
+    return null;
   }
-  // A root job has parentTick=0 / parentIndex=0xffffffff and starts at shift 0.
-  if (job.parent.tick === 0 && job.parent.index === 0xffff_ffff) return 0;
-  return null;
+  return { shift, root };
 }
 
 export class MiningSession implements MiningRuntime {
   private readonly client: GppClient | null;
   private readonly workerFactory: MiningWorkerFactory;
   private readonly scorerLibraryPath: string;
+  private readonly scorerLibraryPaths: string[];
   private readonly fetchImpl: FetchLike | undefined;
   private readonly cacheDir: string | undefined;
   private readonly now: () => number;
@@ -100,6 +120,7 @@ export class MiningSession implements MiningRuntime {
   private started = false;
   private currentJob: { payload: JobPayload; extensions: JobExtensions } | null = null;
   private currentParentShift: number | null = null;
+  private currentParentIsRoot = false;
   private decodedTask: DecodedTaskArtifact | null = null;
   private nextNumericNonce: bigint | null = null;
 
@@ -113,7 +134,12 @@ export class MiningSession implements MiningRuntime {
   constructor(options: MiningRuntimeOptions) {
     const env = options.env ?? process.env;
     this.workerFactory = options.workerFactory ?? defaultWorkerFactory;
-    this.scorerLibraryPath = scorerLibraryCandidates(env, options.scorerPath)[0] ?? "";
+    this.scorerLibraryPaths = scorerLibraryCandidates(env, options.scorerPath, {
+      execPath: options.execPath ?? process.execPath,
+      platform: options.platform ?? process.platform,
+      home: options.home ?? homedir(),
+    });
+    this.scorerLibraryPath = this.scorerLibraryPaths[0] ?? "";
     this.fetchImpl = options.fetchImpl;
     this.cacheDir = options.cacheDir;
     this.now = options.now ?? Date.now;
@@ -249,6 +275,7 @@ export class MiningSession implements MiningRuntime {
       this.currentJob.payload.seed,
       this.currentJob.extensions.shiftLimit ?? this.decodedTask.shiftLimit,
       this.currentParentShift,
+      this.currentParentIsRoot,
     );
   }
 
@@ -371,7 +398,9 @@ export class MiningSession implements MiningRuntime {
   private async acceptJob(job: { payload: JobPayload; extensions: JobExtensions }): Promise<void> {
     this.stopWorker("job_changed");
     this.currentJob = job;
-    this.currentParentShift = parentShiftOf(job.payload);
+    const parentRating = parentRatingOf(job.payload);
+    this.currentParentShift = parentRating?.shift ?? null;
+    this.currentParentIsRoot = parentRating?.root ?? false;
     this.decodedTask = null;
     this.nextNumericNonce = BigInt(job.payload.nonce.min);
     this.verdicts.clear();
@@ -456,6 +485,24 @@ export class MiningSession implements MiningRuntime {
     if (generation !== this.jobGeneration) return;
     this.decodedTask = decoded;
     const shiftLimit = job.extensions.shiftLimit ?? decoded.shiftLimit;
+    if (decoded.targets.length !== TASK_WINDOW_WIDTH + shiftLimit) {
+      const failure = new GppError(
+        "artifact.targets_length",
+        `the task carries ${decoded.targets.length} targets but shift limit ${shiftLimit} requires ${TASK_WINDOW_WIDTH + shiftLimit}`,
+        { category: "artifact" },
+      );
+      this.appendError(failure);
+      this.patch({
+        artifact: {
+          ...emptyArtifact(),
+          state: "error",
+          fromCache: verified.fromCache,
+          error: errorView(failure, this.now()),
+        },
+        worker: { ...emptyWorker(), state: "error", error: errorView(failure, this.now()) },
+      });
+      return;
+    }
     this.patch({
       artifact: {
         state: "verified",
@@ -486,7 +533,7 @@ export class MiningSession implements MiningRuntime {
     if (this.currentParentShift === null) {
       const failure = new GppError(
         "mining.parent_shift",
-        "the job did not supply a parent shift and is not a root job",
+        "the job parent shift is missing or invalid (root shift is 0; non-root jobs must send parent.shift)",
         { category: "mining" },
       );
       this.appendError(failure);
@@ -500,7 +547,31 @@ export class MiningSession implements MiningRuntime {
       });
       return;
     }
-    this.startWorker(job, decoded, job.payload.seed, shiftLimit, this.currentParentShift);
+    if (this.currentParentShift > shiftLimit) {
+      const failure = new GppError(
+        "mining.parent_shift",
+        `the parent shift ${this.currentParentShift} exceeds the task shift limit ${shiftLimit}`,
+        { category: "mining" },
+      );
+      this.appendError(failure);
+      this.patch({
+        worker: {
+          ...emptyWorker(),
+          state: "error",
+          stopReason: "parent shift exceeds the task shift limit",
+          error: errorView(failure, this.now()),
+        },
+      });
+      return;
+    }
+    this.startWorker(
+      job,
+      decoded,
+      job.payload.seed,
+      shiftLimit,
+      this.currentParentShift,
+      this.currentParentIsRoot,
+    );
   }
 
   private startWorker(
@@ -509,6 +580,7 @@ export class MiningSession implements MiningRuntime {
     publicKey: Uint8Array,
     shiftLimit: number,
     parentShift: number,
+    parentIsRoot: boolean,
   ): void {
     this.stopWorker("restart");
     if (this.stopped || job.payload.deadline <= this.now()) return;
@@ -558,13 +630,14 @@ export class MiningSession implements MiningRuntime {
     worker.postMessage({
       type: "start",
       input: {
-        libraryPath: this.scorerLibraryPath,
+        libraryPaths: this.scorerLibraryPaths,
         jobId: job.payload.jobId,
         miningSeed: decoded.miningSeed,
         targets: decoded.targets,
         shiftLimit,
         parentAnn: job.payload.parent.ann,
         parentShift,
+        parentIsRoot,
         publicKey,
         anchorDigest: job.payload.anchor.digest,
         threshold: job.payload.thresholds.pool,
@@ -606,6 +679,9 @@ export class MiningSession implements MiningRuntime {
             state: "ready",
             version: message.version,
             libraryPath: message.libraryPath,
+            abiVersion: message.abiVersion,
+            backend: message.backend,
+            featureMask: message.featureMask,
             error: null,
           },
           worker: { ...this.view.worker, state: "running" },
@@ -619,6 +695,9 @@ export class MiningSession implements MiningRuntime {
             state: "unavailable",
             version: null,
             libraryPath: this.scorerLibraryPath,
+            abiVersion: null,
+            backend: null,
+            featureMask: null,
             error: errorView(failure, this.now()),
           },
           worker: {
@@ -742,6 +821,7 @@ export class MiningSession implements MiningRuntime {
     this.currentJob = null;
     this.decodedTask = null;
     this.currentParentShift = null;
+    this.currentParentIsRoot = false;
     this.nextNumericNonce = null;
     this.jobGeneration += 1;
     this.patch({

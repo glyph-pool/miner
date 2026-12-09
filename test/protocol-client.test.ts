@@ -79,8 +79,14 @@ function jobPayload(): JobPayload {
   };
 }
 
-function startServer(options: { closeFirst?: boolean; verdicts?: boolean }): TestServer {
+function startServer(options: {
+  closeFirst?: boolean;
+  verdicts?: boolean;
+  conflictParentShift?: boolean;
+}): TestServer {
   const state: TestServer["state"] = { connections: 0, hellos: [], shares: [] };
+  const job = jobPayload();
+  let sentConflict = false;
   let firstToken = "";
   const server = Bun.serve({
     port: 0,
@@ -102,7 +108,11 @@ function startServer(options: { closeFirst?: boolean; verdicts?: boolean }): Tes
           if (!resumed) firstToken = token;
           ws.send(encodeEnvelope("welcome", welcomePayload(token, resumed)));
           ws.send(encodeEnvelope("epoch", epochPayload()));
-          ws.send(encodeEnvelope("job", jobPayload()));
+          ws.send(encodeEnvelope("job", job));
+          if (options.conflictParentShift === true && !sentConflict) {
+            sentConflict = true;
+            ws.send(encodeEnvelope("job", { ...job, parent: { ...job.parent, shift: 5 } }));
+          }
           if (options.closeFirst === true && state.connections === 1) {
             ws.close(4006, "test restart");
           }
@@ -189,6 +199,9 @@ describe("GPP/1 client", () => {
     expect(client.snapshot.state).toBe("ready");
 
     const verdict = nextEvent(client, (event) => event.type === "verdict" && event.payload.final);
+    expect(() => client.submitShare({ nonce: "1", solution: new Uint8Array(31) })).toThrowError(
+      /full 32-byte Qubic nonce/,
+    );
     const submitted = client.submitShare({
       nonce: "1",
       solution: new Uint8Array(32).fill(4),
@@ -199,6 +212,17 @@ describe("GPP/1 client", () => {
     expect(settled.payload.credit).toBe("100");
     expect(server.state.shares[0]?.jobId).toBe((jobEvent.payload as JobPayload).jobId);
     expect(client.snapshot.inflightShares).toBe(0);
+    client.stop();
+  });
+
+  it("treats a re-issued job with a changed parent shift as a protocol violation", async () => {
+    const server = startServer({ conflictParentShift: true });
+    const client = clientFor(server.port);
+    const error = nextEvent(client, (event) => event.type === "error");
+    client.start();
+    const failure = (await error) as Extract<GppClientEvent, { type: "error" }>;
+    expect(failure.error.code).toBe("protocol.violation");
+    expect(failure.error.message).toMatch(/job fields changed/);
     client.stop();
   });
 

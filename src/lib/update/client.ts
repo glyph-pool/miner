@@ -1,8 +1,10 @@
+import { dirname, join } from "node:path";
+import { SCORER_ABI_VERSION } from "../scorer/constants";
 import type { Channel } from "./channels";
 import { verifyChecksum } from "./checksum";
 import { UpdateError } from "./errors";
 import { nodeUpdateFs, type UpdateFs } from "./fs";
-import { applyUpdateBytes } from "./install";
+import { applyBundleUpdate, rollbackBundle } from "./install";
 import {
   type Manifest,
   parseManifestJson,
@@ -10,7 +12,7 @@ import {
   type ReleaseAsset,
   selectRelease,
 } from "./manifest";
-import { type PlatformAsset, platformAsset } from "./platform";
+import { type PlatformAsset, platformAsset, platformKey, scorerLibraryFileName } from "./platform";
 import { compareSemver, parseSemver } from "./semver";
 
 export type FetchLike = (input: string, init?: RequestInit) => Promise<Response>;
@@ -130,7 +132,10 @@ export interface UpdateCheck {
   readonly downgrade: boolean;
 }
 
-async function downloadAsset(asset: ReleaseAsset, fetchImpl: FetchLike): Promise<Uint8Array> {
+async function downloadAsset(
+  asset: Pick<ReleaseAsset, "url" | "sha256">,
+  fetchImpl: FetchLike,
+): Promise<Uint8Array> {
   const url = secureUrl(asset.url, "update.asset_insecure", "asset");
   let response: Response;
   try {
@@ -184,6 +189,7 @@ export interface PerformOptions extends CheckOptions {
   installPath: string;
   allowDowngrade?: boolean;
   dryRun?: boolean;
+  rollback?: boolean;
   fs?: UpdateFs;
 }
 
@@ -194,11 +200,37 @@ export type UpdateResult =
       status: "updated";
       check: UpdateCheck;
       installPath: string;
+      libraryPath: string;
       previousVersion: string;
-      mode: number;
+      binaryMode: number;
+      libraryMode: number;
+    }
+  | {
+      status: "rolled-back";
+      installPath: string;
+      libraryPath: string;
+      binaryMode: number;
+      libraryMode: number;
     };
 
 export async function performUpdate(options: PerformOptions): Promise<UpdateResult> {
+  const fs = options.fs ?? nodeUpdateFs;
+  const libraryPath = join(
+    dirname(options.installPath),
+    scorerLibraryFileName(
+      platformKey(options.platform ?? process.platform, options.arch ?? process.arch),
+    ),
+  );
+
+  if (options.rollback === true) {
+    const restored = await rollbackBundle({
+      installPath: options.installPath,
+      libraryPath,
+      fs,
+    });
+    return { status: "rolled-back", installPath: options.installPath, libraryPath, ...restored };
+  }
+
   const check = await checkForUpdate(options);
   if (check.comparison === 0) return { status: "up-to-date", check };
   if (check.comparison < 0 && options.allowDowngrade !== true) {
@@ -211,7 +243,6 @@ export async function performUpdate(options: PerformOptions): Promise<UpdateResu
     return { status: "would-update", check, installPath: options.installPath };
   }
 
-  const fs = options.fs ?? nodeUpdateFs;
   const existing = await fs.stat(options.installPath);
   if (existing === null) {
     throw new UpdateError(
@@ -220,13 +251,40 @@ export async function performUpdate(options: PerformOptions): Promise<UpdateResu
     );
   }
 
+  const scorerAsset = check.platform.asset.scorer;
+  if (scorerAsset === null) {
+    throw new UpdateError(
+      "update.scorer_missing",
+      `release ${check.release.version} has no scorer library asset for ${check.platform.key}; refusing to install a binary without its scorer`,
+    );
+  }
+  if (scorerAsset.abi !== SCORER_ABI_VERSION) {
+    throw new UpdateError(
+      "update.scorer_abi_mismatch",
+      `scorer ${scorerAsset.version} has ABI ${scorerAsset.abi}; this miner requires ABI ${SCORER_ABI_VERSION}`,
+    );
+  }
+  try {
+    parseSemver(scorerAsset.version);
+  } catch (error) {
+    throw new UpdateError(
+      "update.scorer_version_invalid",
+      error instanceof Error ? error.message : "invalid scorer version",
+    );
+  }
+
   const fetchImpl = options.fetchImpl ?? ((input, init) => globalThis.fetch(input, init));
-  const bytes = await downloadAsset(check.platform.asset, fetchImpl);
-  verifyChecksum(bytes, check.platform.asset.sha256);
-  const applied = await applyUpdateBytes({
+  const [binaryBytes, libraryBytes] = await Promise.all([
+    downloadAsset(check.platform.asset, fetchImpl),
+    downloadAsset(scorerAsset, fetchImpl),
+  ]);
+  verifyChecksum(binaryBytes, check.platform.asset.sha256);
+  verifyChecksum(libraryBytes, scorerAsset.sha256);
+  const applied = await applyBundleUpdate({
     installPath: options.installPath,
-    bytes,
-    expectedSha256: check.platform.asset.sha256,
+    libraryPath,
+    binary: { bytes: binaryBytes, expectedSha256: check.platform.asset.sha256 },
+    library: { bytes: libraryBytes, expectedSha256: scorerAsset.sha256 },
     fs,
   });
 
@@ -234,7 +292,9 @@ export async function performUpdate(options: PerformOptions): Promise<UpdateResu
     status: "updated",
     check,
     installPath: options.installPath,
+    libraryPath,
     previousVersion: options.currentVersion,
-    mode: applied.mode,
+    binaryMode: applied.binaryMode,
+    libraryMode: applied.libraryMode,
   };
 }

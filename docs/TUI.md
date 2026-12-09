@@ -2,7 +2,7 @@
 
 The miner is a keyboard-driven terminal application rendered with OpenTUI React. It uses
 the alternate screen, a single full-window layout, and no mouse interaction. All values are
-live pool/sidecar data or explicit empty/stale placeholders; the UI never synthesizes
+live pool/scorer data or explicit empty/stale placeholders; the UI never synthesizes
 numbers, nodes, sparklines, or verdicts.
 
 ## Minimum terminal and grid
@@ -237,7 +237,7 @@ summary, and hashrate sparkline.
  hashrate <rate> H/s  <sparkline>   redraw <n>fps  motion <on|reduced>
  selected <node>  children <n>  sampled score <n>  shift <n>
  no tree yet: awaiting the provider's root/parent ANN
- note  provider scores are authoritative; the local sidecar is advisory
+ note  provider scores are authoritative; the local scorer is advisory
  legend  path double line · selected [ ] · hidden +n · depth window <d>
  source  <provider snapshot|partial>   refreshed <hh:mm:ss>   stale <yes|no>
  status  <phase>  walk <v>/<t>  sampled <s>/<t>  scorer <ok|down>
@@ -450,7 +450,7 @@ Pages receive store selectors and dispatch intents; network and scorer lifecycle
 ## Rules against fake data
 
 - A value is rendered only after it arrives from auth, the pool/provider projection, or the
-  sidecar. Absent values are `—`, `awaiting <thing>`, or an explicit empty-state line.
+  scorer worker. Absent values are `—`, `awaiting <thing>`, or an explicit empty-state line.
 - Progress is determinate only when start/end (or equivalent provider values) are known.
   Otherwise it is indeterminate and labeled `unknown`.
 - Sparklines draw only real samples. With fewer than two samples, show `no samples yet`;

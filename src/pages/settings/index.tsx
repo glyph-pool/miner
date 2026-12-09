@@ -82,7 +82,7 @@ export function SettingsPage({
       <ConfigRow
         theme={theme}
         label="scorer"
-        value={config.scorerPath}
+        value={config.scorerPath.length > 0 ? config.scorerPath : "bundled (beside executable)"}
         source={config.sources.scorerPath}
       />
       <text fg={theme.dim} wrapMode="none" truncate>

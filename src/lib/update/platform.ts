@@ -45,3 +45,8 @@ export function platformAsset(release: Release, platform: string, arch: string):
   }
   return { key, asset };
 }
+
+/** Platform-local file name installed beside the miner binary. */
+export function scorerLibraryFileName(key: PlatformKey): string {
+  return key.startsWith("darwin-") ? "libglyph_scorer.dylib" : "libglyph_scorer.so";
+}

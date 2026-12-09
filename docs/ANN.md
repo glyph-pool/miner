@@ -2,7 +2,7 @@
 
 The ANN page renders the provider's colony tree and the current walk. It is a read-only,
 sampled view: every node, edge, score, shift, phase, and hashrate sample comes from the pool
-projection, the local sidecar, or the session store. The canvas never fabricates nodes to
+projection, the local scorer, or the session store. The canvas never fabricates nodes to
 fill space, never interpolates unseen children, and never displays a random or placeholder
 tree.
 
@@ -11,7 +11,7 @@ Canonical scoring facts used by the view (see `scorer/docs/INTERFACE.md`):
 - `shift` is the rolling-frame position, `0..168`; higher is better and wins first.
 - `score` is the number of wrong outputs in the graded frame, `0..8760`; lower is better.
 - `ranking_key = ((0xFFFF - shift) << 16) | score`; lower is better. The provider verdict
-  remains authoritative; the local sidecar result is advisory.
+  remains authoritative; the local scorer result is advisory.
 - GPP/1 `job.parent.ann` is the canonical 34,816-byte parent network (6,144 packed,
   1,024 start trits, 27,648 LUT trits). It is the same bytes the scorer consumes; the
   miner passes them verbatim and never parses, resizes, re-encodes, or displays ANN bytes.
@@ -37,7 +37,7 @@ AnnNode
   `state` is a view label, not an invented protocol value; `predicted` is used only for a
   node explicitly marked as such by the provider's tree/prediction data.
 - `source` is always visible in the node detail. Provider score/shift are never overwritten
-  by the local sidecar result; the sidecar is shown as a separate "local advisory" line.
+  by the local scorer result; the scorer is shown as a separate "local advisory" line.
 - Missing fields render as `?`. They are not imputed from siblings, averages, or ranking
   keys.
 - The root is the provider's root for the active job/epoch. A root hash change invalidates
@@ -169,7 +169,7 @@ phase [##########----------] <pct>%   walk <visited>/<total>   shift <n>
   node is known, show `walk: <node>` and no fraction. Do not infer total leaves from the
   sampled canvas.
 - The current node, path, visited count, and shift come from the tree/prediction
-  projection. A local sidecar result may show a different advisory score/shift for the same
+  projection. A local scorer result may show a different advisory score/shift for the same
   node; display it on a separate `local` line and label it advisory.
 - If the walk changes, the canvas re-centers only when "follow" is on. Follow is on by
   default on the ANN page until the user pans; panning turns it off and shows `follow off`

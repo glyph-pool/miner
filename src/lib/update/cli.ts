@@ -15,6 +15,7 @@ export interface UpdateCliOptions {
   configPath: string | null;
   check: boolean;
   allowDowngrade: boolean;
+  rollback: boolean;
   help: boolean;
   version: boolean;
 }
@@ -27,6 +28,7 @@ export function parseUpdateArgs(argv: string[]): UpdateCliOptions {
     configPath: null,
     check: false,
     allowDowngrade: false,
+    rollback: false,
     help: false,
     version: false,
   };
@@ -83,6 +85,9 @@ export function parseUpdateArgs(argv: string[]): UpdateCliOptions {
       case "--allow-downgrade":
         options.allowDowngrade = true;
         break;
+      case "--rollback":
+        options.rollback = true;
+        break;
       case "--help":
         options.help = true;
         break;
@@ -104,12 +109,14 @@ export function updateHelp(): string {
     "  --channel <name>     stable | beta | nightly (default: config channel)",
     "  --check              Check for an update without downloading",
     "  --allow-downgrade    Allow installing an older release",
+    "  --rollback           Restore the binary and scorer library from the previous update",
     "  --config <path>      Config TOML path (default: XDG config path)",
     "  --help               Print usage and exit",
     "  --version            Print installed version and exit",
     "",
-    "The update verifies SHA-256 and replaces the installed binary atomically.",
-    "Set GLYPH_MINER_MANIFEST_URL to use a hosted manifest instead of GitHub Releases.",
+    "The update verifies both the miner binary and the scorer library SHA-256",
+    "and installs them together atomically. Set GLYPH_MINER_MANIFEST_URL to use",
+    "a hosted manifest instead of GitHub Releases.",
   ].join("\n");
 }
 
@@ -133,6 +140,30 @@ export async function runUpdateCommand(argv: string[], deps: UpdateCommandDeps):
   }
   if (parsed.version) {
     deps.stdout(`glyph-miner ${deps.currentVersion}`);
+    return 0;
+  }
+
+  if (parsed.rollback) {
+    const installPath = resolveInstallPath({ env: deps.env, execPath: deps.execPath });
+    const result = await performUpdate({
+      manifestUrl: "",
+      channel: parsed.channel ?? "stable",
+      currentVersion: deps.currentVersion,
+      installPath,
+      rollback: true,
+      platform: deps.platform ?? process.platform,
+      arch: deps.arch ?? process.arch,
+    });
+    if (result.status !== "rolled-back") {
+      throw new UpdateError("update.rollback_failed", "rollback did not restore the pair");
+    }
+    deps.stdout(`rolled back ${result.installPath}`);
+    deps.stdout(
+      `installed ${result.installPath} (mode ${result.binaryMode.toString(8).padStart(4, "0")})`,
+    );
+    deps.stdout(
+      `installed ${result.libraryPath} (mode ${result.libraryMode.toString(8).padStart(4, "0")})`,
+    );
     return 0;
   }
 
@@ -181,6 +212,10 @@ export async function runUpdateCommand(argv: string[], deps: UpdateCommandDeps):
     allowDowngrade: parsed.allowDowngrade,
   });
 
+  if (result.status === "rolled-back") {
+    throw new UpdateError("update.rollback_failed", "rollback did not restore the pair");
+  }
+
   if (result.status === "up-to-date") {
     deps.stdout(`glyph-miner ${result.check.currentVersion} is up to date (${channel})`);
   } else if (result.status === "updated") {
@@ -188,7 +223,10 @@ export async function runUpdateCommand(argv: string[], deps: UpdateCommandDeps):
       `updated glyph-miner ${result.previousVersion} -> ${result.check.release.version} (${channel})`,
     );
     deps.stdout(
-      `installed ${result.installPath} (mode ${result.mode.toString(8).padStart(4, "0")})`,
+      `installed ${result.installPath} (mode ${result.binaryMode.toString(8).padStart(4, "0")})`,
+    );
+    deps.stdout(
+      `installed ${result.libraryPath} (mode ${result.libraryMode.toString(8).padStart(4, "0")})`,
     );
   } else {
     deps.stdout(

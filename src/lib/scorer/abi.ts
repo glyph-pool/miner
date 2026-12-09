@@ -1,11 +1,18 @@
 import { dlopen } from "bun:ffi";
+import { homedir } from "node:os";
+import { basename, dirname, isAbsolute, join } from "node:path";
 import { GppError } from "../protocol/errors";
+import { SCORER_ABI_VERSION, SCORER_SOLUTION_THRESHOLD } from "./constants";
+
+export { SCORER_ABI_VERSION, SCORER_SOLUTION_THRESHOLD };
 
 export interface ScorerScoreInput {
   targets: Uint8Array;
   shiftLimit: number;
   parentAnn: Uint8Array;
   parentShift: number;
+  /** The virtual root has no parent rating to compare against. */
+  parentIsRoot: boolean;
   publicKey: Uint8Array;
   nonce: Uint8Array;
   anchorDigest: Uint8Array;
@@ -17,11 +24,23 @@ export interface ScorerScore {
   score: number;
   shift: number;
   ranking: number;
+  /**
+   * Parent network rating on the child's task frames, before mutation.
+   * `null` only when the loaded library lacks `glyph_score_with_parent` and the
+   * root fallback `glyph_score` was used. `0xffff_ffff` is core's sentinel for
+   * "parent could not be rated" and must reject the candidate.
+   */
+  parentError: number | null;
+  /** Parent shift from the same re-rating; `null` on the root fallback. */
+  parentShift: number | null;
 }
 
 export interface ScorerLibrary {
   readonly path: string;
   readonly version: string;
+  readonly abiVersion: number;
+  readonly backend: string;
+  readonly featureMask: number | null;
   init(miningSeed: Uint8Array): void;
   score(input: ScorerScoreInput): ScorerScore;
   shutdown(): void;
@@ -45,7 +64,6 @@ export interface LoadScorerOptions {
 }
 
 const ERROR_CAPACITY = 512;
-export const SCORER_SOLUTION_THRESHOLD = 4350;
 
 const SCORER_ERROR_CODES: Record<number, string> = {
   [-1]: "scorer.invalid_argument",
@@ -60,12 +78,38 @@ const SCORER_ERROR_CODES: Record<number, string> = {
   [-10]: "scorer.walk_timeout",
   [-11]: "scorer.internal",
   [-12]: "scorer.busy",
+  [-13]: "scorer.backend_unavailable",
 };
 
 const SYMBOLS = {
   glyph_scorer_version: { args: [], returns: "cstring" },
+  glyph_scorer_abi_version: { args: [], returns: "u32" },
+  glyph_scorer_cpu_backend: { args: [], returns: "cstring" },
+  glyph_scorer_cpu_feature_mask: { args: [], returns: "u32" },
   glyph_scorer_init: { args: ["ptr", "u64", "ptr", "u64"], returns: "i32" },
   glyph_scorer_shutdown: { args: [], returns: "void" },
+  glyph_score_with_parent: {
+    args: [
+      "ptr",
+      "u64",
+      "u32",
+      "ptr",
+      "u64",
+      "u32",
+      "ptr",
+      "ptr",
+      "ptr",
+      "u32",
+      "ptr",
+      "ptr",
+      "ptr",
+      "ptr",
+      "ptr",
+      "ptr",
+      "u64",
+    ],
+    returns: "i32",
+  },
   glyph_score: {
     args: [
       "ptr",
@@ -105,23 +149,30 @@ function readErrorBuffer(buffer: Uint8Array): string {
  * Loads the C++ scorer with bun:ffi. There is no subprocess and no sidecar: the
  * same shared library is called by the TUI worker and by the pool.
  *
- * ABI assumed by the miner (slice-4):
+ * ABI assumed by the miner (ABI v2):
  *   const char *glyph_scorer_version(void);
  *   int32_t glyph_scorer_init(const uint8_t *mining_seed, size_t seed_len,
  *                             char *error, size_t error_len);
- *   int32_t glyph_score(const uint8_t *targets, size_t targets_len,
+ *   int32_t glyph_score_with_parent(
+ *                       const uint8_t *targets, size_t targets_len,
  *                       uint32_t shift_limit,
  *                       const uint8_t *parent_ann, size_t parent_ann_len,
  *                       uint32_t parent_shift,
  *                       const uint8_t *public_key, const uint8_t *nonce,
  *                       const uint8_t *anchor_digest, uint32_t threshold,
  *                       uint32_t *out_score, uint32_t *out_shift,
- *                       uint32_t *out_ranking, char *error, size_t error_len);
+ *                       uint32_t *out_ranking, uint32_t *out_parent_error,
+ *                       uint32_t *out_parent_shift, char *error,
+ *                       size_t error_len);
+ *   int32_t glyph_score(same inputs, three outputs, error, error_len);
  *   void glyph_scorer_shutdown(void);
  * Returns 0 on success, negative on failure. The active context from
- * glyph_scorer_init carries the mining seed; threshold is the pinned bpp9000
- * solution threshold. The ABI is pinned with the scorer library; changing it is
- * a versioned operational change, never a silent shim.
+ * glyph_scorer_init carries the mining seed; threshold is the provider's
+ * maximum allowed error count (pool threshold). `glyph_score_with_parent` is
+ * the normal path because the depth gate needs the parent re-rating;
+ * `glyph_score` remains only as a root fallback when that symbol is absent.
+ * The ABI is pinned with the scorer library; changing it is a versioned
+ * operational change, never a silent shim.
  */
 export async function loadScorerLibrary(
   path: string,
@@ -148,19 +199,70 @@ export async function loadScorerLibrary(
   }
 
   const versionSymbol = handle.symbols.glyph_scorer_version;
+  const abiSymbol = handle.symbols.glyph_scorer_abi_version;
+  const backendSymbol = handle.symbols.glyph_scorer_cpu_backend;
+  const featureMaskSymbol = handle.symbols.glyph_scorer_cpu_feature_mask;
   const initSymbol = handle.symbols.glyph_scorer_init;
   const shutdownSymbol = handle.symbols.glyph_scorer_shutdown;
+  const scoreWithParentSymbol = handle.symbols.glyph_score_with_parent;
   const scoreSymbol = handle.symbols.glyph_score;
+  const scoreWithParent =
+    typeof scoreWithParentSymbol === "function" ? scoreWithParentSymbol : null;
+  const scoreOnly = typeof scoreSymbol === "function" ? scoreSymbol : null;
   if (
     typeof versionSymbol !== "function" ||
+    typeof abiSymbol !== "function" ||
+    typeof backendSymbol !== "function" ||
     typeof initSymbol !== "function" ||
-    typeof scoreSymbol !== "function"
+    (scoreWithParent === null && scoreOnly === null)
   ) {
     handle.close();
     throw libraryError(
       "scorer.abi_mismatch",
-      "the scorer library does not export glyph_scorer_version, glyph_scorer_init and glyph_score",
+      "the scorer library does not export glyph_scorer_version, glyph_scorer_abi_version, glyph_scorer_cpu_backend, glyph_scorer_init and glyph_score_with_parent (or a root-only glyph_score fallback)",
     );
+  }
+
+  let abiVersion: number;
+  try {
+    const raw = abiSymbol();
+    abiVersion = typeof raw === "number" ? raw : Number(raw);
+  } catch (error) {
+    handle.close();
+    throw libraryError("scorer.version_unreadable", "glyph_scorer_abi_version failed", error);
+  }
+  if (abiVersion !== SCORER_ABI_VERSION) {
+    handle.close();
+    throw libraryError(
+      "scorer.abi_mismatch",
+      `the scorer library exports ABI ${abiVersion}; this miner requires ABI ${SCORER_ABI_VERSION}`,
+    );
+  }
+
+  let backend: string;
+  try {
+    const raw = backendSymbol();
+    backend = typeof raw === "string" ? raw.trim() : "";
+  } catch (error) {
+    handle.close();
+    throw libraryError("scorer.version_unreadable", "glyph_scorer_cpu_backend failed", error);
+  }
+  if (backend !== "avx512" && backend !== "avx2" && backend !== "scalar") {
+    handle.close();
+    throw libraryError(
+      "scorer.abi_mismatch",
+      `the scorer library reported an unknown CPU backend: ${backend.length > 0 ? backend : "(empty)"}`,
+    );
+  }
+
+  let featureMask: number | null = null;
+  if (typeof featureMaskSymbol === "function") {
+    try {
+      const raw = featureMaskSymbol();
+      featureMask = typeof raw === "number" ? raw : Number(raw);
+    } catch {
+      featureMask = null;
+    }
   }
 
   let version: string;
@@ -179,6 +281,9 @@ export async function loadScorerLibrary(
   return {
     path,
     version,
+    abiVersion,
+    backend,
+    featureMask,
     init(miningSeed: Uint8Array): void {
       if (miningSeed.length !== 32) {
         throw libraryError("scorer.invalid_input", "mining seed must be 32 bytes");
@@ -220,50 +325,112 @@ export async function loadScorerLibrary(
       if (!Number.isInteger(input.shiftLimit) || input.shiftLimit < 0) {
         throw libraryError("scorer.invalid_input", "shiftLimit must be a non-negative integer");
       }
+      if (
+        !Number.isInteger(input.parentShift) ||
+        input.parentShift < 0 ||
+        input.parentShift > 168
+      ) {
+        throw libraryError("scorer.invalid_parent_shift", "parentShift must be in 0..168");
+      }
+      if (input.parentShift > input.shiftLimit) {
+        throw libraryError("scorer.invalid_parent_shift", "parentShift must not exceed shiftLimit");
+      }
+      if (scoreWithParent === null && !input.parentIsRoot) {
+        throw libraryError(
+          "scorer.abi_mismatch",
+          "glyph_score_with_parent is unavailable; refusing to score a non-root parent without a parent rating",
+        );
+      }
       if (input.threshold < 0n || input.threshold > 0xffff_ffffn) {
         throw libraryError("scorer.threshold", "the scoring threshold does not fit uint32");
       }
       const outScore = new Uint32Array(1);
       const outShift = new Uint32Array(1);
       const outRanking = new Uint32Array(1);
+      const outParentError = new Uint32Array(1);
+      const outParentShift = new Uint32Array(1);
       const errorBuffer = new Uint8Array(ERROR_CAPACITY);
       let status: unknown;
-      try {
-        status = scoreSymbol(
-          input.targets,
-          BigInt(input.targets.length),
-          input.shiftLimit,
-          input.parentAnn,
-          BigInt(input.parentAnn.length),
-          input.parentShift,
-          input.publicKey,
-          input.nonce,
-          input.anchorDigest,
-          Number(input.threshold),
-          outScore,
-          outShift,
-          outRanking,
-          errorBuffer,
-          BigInt(ERROR_CAPACITY),
-        );
-      } catch (error) {
-        throw libraryError("scorer.call_failed", "glyph_score raised inside the FFI call", error);
+      let callName: string;
+      if (scoreWithParent !== null) {
+        callName = "glyph_score_with_parent";
+        try {
+          status = scoreWithParent(
+            input.targets,
+            BigInt(input.targets.length),
+            input.shiftLimit,
+            input.parentAnn,
+            BigInt(input.parentAnn.length),
+            input.parentShift,
+            input.publicKey,
+            input.nonce,
+            input.anchorDigest,
+            Number(input.threshold),
+            outScore,
+            outShift,
+            outRanking,
+            outParentError,
+            outParentShift,
+            errorBuffer,
+            BigInt(ERROR_CAPACITY),
+          );
+        } catch (error) {
+          throw libraryError(
+            "scorer.call_failed",
+            "glyph_score_with_parent raised inside the FFI call",
+            error,
+          );
+        }
+      } else {
+        if (scoreOnly === null) {
+          throw libraryError("scorer.abi_mismatch", "no glyph_score symbol is available");
+        }
+        callName = "glyph_score";
+        try {
+          status = scoreOnly(
+            input.targets,
+            BigInt(input.targets.length),
+            input.shiftLimit,
+            input.parentAnn,
+            BigInt(input.parentAnn.length),
+            input.parentShift,
+            input.publicKey,
+            input.nonce,
+            input.anchorDigest,
+            Number(input.threshold),
+            outScore,
+            outShift,
+            outRanking,
+            errorBuffer,
+            BigInt(ERROR_CAPACITY),
+          );
+        } catch (error) {
+          throw libraryError("scorer.call_failed", "glyph_score raised inside the FFI call", error);
+        }
       }
       const numericStatus = typeof status === "number" ? status : Number(status);
       if (numericStatus !== 0) {
         const detail = readErrorBuffer(errorBuffer);
         throw libraryError(
           SCORER_ERROR_CODES[numericStatus] ?? "scorer.score_failed",
-          detail.length > 0 ? detail : `glyph_score returned ${numericStatus}`,
+          detail.length > 0 ? detail : `${callName} returned ${numericStatus}`,
         );
       }
       const score = outScore[0] ?? 0;
       const shift = outShift[0] ?? 0;
       const ranking = outRanking[0] ?? 0;
-      if (score > 0xffff || shift > 0xffff || ranking > 0xffff_ffff) {
-        throw libraryError("scorer.invalid_result", "glyph_score returned out-of-range outputs");
+      const parentError = scoreWithParent === null ? null : (outParentError[0] ?? 0);
+      const parentShift = scoreWithParent === null ? null : (outParentShift[0] ?? 0);
+      const parentUnrated = parentError === 0xffff_ffff;
+      if (
+        score > 0xffff ||
+        shift > 0xffff ||
+        ranking > 0xffff_ffff ||
+        (parentShift !== null && !parentUnrated && parentShift > 168)
+      ) {
+        throw libraryError("scorer.invalid_result", `${callName} returned out-of-range outputs`);
       }
-      return { score, shift, ranking };
+      return { score, shift, ranking, parentError, parentShift };
     },
     shutdown(): void {
       if (typeof shutdownSymbol === "function") shutdownSymbol();
@@ -274,12 +441,71 @@ export async function loadScorerLibrary(
   };
 }
 
+export interface ScorerLibrarySearch {
+  /** Compiled miner path. When set, the executable directory is searched. */
+  execPath?: string;
+  /** `process.platform` value; libglyph_scorer.so on Linux, .dylib on macOS. */
+  platform?: string;
+  /** Home directory used for the XDG cache fallback. */
+  home?: string;
+}
+
+function scorerLibraryFileNameFor(platform: string): string | null {
+  if (platform === "linux") return "libglyph_scorer.so";
+  if (platform === "darwin") return "libglyph_scorer.dylib";
+  return null;
+}
+
+/**
+ * Writable cache fallback used by the installer/updater and a future embedded
+ * extraction path:
+ *   $XDG_CACHE_HOME/glyph-pool/scorer/libglyph_scorer.{so,dylib}
+ * or ~/.cache/... when XDG_CACHE_HOME is unset or relative.
+ */
+export function scorerCacheLibraryPath(
+  env: Record<string, string | undefined>,
+  home: string,
+  platform: string,
+): string | null {
+  const name = scorerLibraryFileNameFor(platform);
+  if (name === null) return null;
+  const xdg = env.XDG_CACHE_HOME?.trim();
+  const base = xdg !== undefined && xdg.length > 0 && isAbsolute(xdg) ? xdg : join(home, ".cache");
+  return join(base, "glyph-pool", "scorer", name);
+}
+
+/**
+ * Ordered scorer library candidates. `GLYPH_SCORER_LIB` is authoritative and
+ * never falls back; an explicit `scorer_path` is tried next. With a compiled
+ * executable context, the library beside the binary is preferred, then the
+ * XDG cache. Missing candidates are not an error here; the worker reports
+ * `scorer.unavailable` only after every candidate fails to load.
+ */
 export function scorerLibraryCandidates(
   env: Record<string, string | undefined>,
   configPath: string,
+  search: ScorerLibrarySearch = {},
 ): string[] {
-  const configured = env.GLYPH_SCORER_LIB;
-  if (configured !== undefined && configured.trim().length > 0) return [configured.trim()];
-  const path = configPath.trim();
-  return path.length > 0 ? [path] : [];
+  const override = env.GLYPH_SCORER_LIB?.trim();
+  if (override !== undefined && override.length > 0) return [override];
+
+  const candidates: string[] = [];
+  const configured = configPath.trim();
+  if (configured.length > 0) candidates.push(configured);
+
+  if (search.execPath !== undefined) {
+    const platform = search.platform ?? process.platform;
+    const name = scorerLibraryFileNameFor(platform);
+    if (name !== null) {
+      const executable = basename(search.execPath).toLowerCase();
+      if (!/^(bun|node)(-debug)?(\.exe)?$/.test(executable)) {
+        candidates.push(join(dirname(search.execPath), name));
+      }
+      const home = search.home ?? env.HOME ?? homedir();
+      const cached = scorerCacheLibraryPath(env, home, platform);
+      if (cached !== null) candidates.push(cached);
+    }
+  }
+
+  return [...new Set(candidates)];
 }

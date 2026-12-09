@@ -24,7 +24,7 @@ describe("config resolution", () => {
     const config = resolve();
     expect(config.apiUrl).toBe("https://api.pool.glyphq.org");
     expect(config.wsUrl).toBe("wss://api.pool.glyphq.org");
-    expect(config.scorerPath).toBe("glyph-scorer");
+    expect(config.scorerPath).toBe("");
     expect(config.rigId).toBe("");
     expect(config.theme).toBe("graphite");
     expect(config.channel).toBe("stable");

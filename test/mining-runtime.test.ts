@@ -45,8 +45,9 @@ function artifactBundle(includeSeed = true): Uint8Array {
   );
 }
 
-function job(artifact: Uint8Array): JobPayload {
+function job(artifact: Uint8Array, parent: { shift?: number; root?: boolean } = {}): JobPayload {
   const now = Date.now();
+  const root = parent.root ?? true;
   return {
     jobId: ulid(),
     epoch: 42,
@@ -54,7 +55,13 @@ function job(artifact: Uint8Array): JobPayload {
     deadline: now + 60_000,
     anchor: { tick: 10, digest: new Uint8Array(32).fill(1) },
     seed: new Uint8Array(32).fill(2),
-    parent: { tick: 0, index: 0xffff_ffff, score: "0", ann: new Uint8Array(34_816) },
+    parent: {
+      tick: root ? 0 : 9,
+      index: root ? 0xffff_ffff : 7,
+      score: "0",
+      ...(parent.shift === undefined ? {} : { shift: parent.shift }),
+      ann: new Uint8Array(34_816),
+    },
     task: {
       topologyHash: new Uint8Array(32),
       dataHash: new Uint8Array(32),
@@ -197,13 +204,23 @@ describe("mining runtime", () => {
       workerEmit(worker, {
         type: "ready",
         version: "test-version",
-        libraryPath: start.input.libraryPath,
+        libraryPath: start.input.libraryPaths[0] ?? "",
+        abiVersion: 2,
+        backend: "avx2",
+        featureMask: 2,
       });
       workerEmit(worker, {
         type: "progress",
         attempts: 4,
         elapsedMs: 1000,
-        best: { score: 10, shift: 6, ranking: 12, nonce: "1" },
+        best: {
+          score: 10,
+          shift: 6,
+          ranking: 12,
+          nonce: "1",
+          parentError: 20,
+          parentShift: 5,
+        },
         candidates: 1,
         nextNonce: "8",
       });
@@ -214,6 +231,8 @@ describe("mining runtime", () => {
         score: 10,
         shift: 6,
         ranking: 12,
+        parentError: 20,
+        parentShift: 5,
       });
     });
     const fetchImpl: FetchLike = async () => new Response(body(bytes));
@@ -242,6 +261,8 @@ describe("mining runtime", () => {
     const start = workers[0]?.inbound.find((message) => message.type === "start");
     if (start?.type !== "start") throw new Error("worker was not started");
     expect(start.input.shiftLimit).toBe(6);
+    expect(start.input.parentShift).toBe(0);
+    expect(start.input.parentIsRoot).toBe(true);
     expect(start.input.targets.length).toBe(8766);
     expect(start.input.miningSeed).toEqual(new Uint8Array(32).fill(0xab));
     expect(start.input.publicKey).toEqual(jobPayload.seed);
@@ -255,6 +276,123 @@ describe("mining runtime", () => {
     expect(settled.worker.best?.score).toBe(10);
     runtime.stop();
     expect(workers[0]?.terminated).toBe(true);
+  });
+
+  it("passes a non-root parent shift to the worker", async () => {
+    const bytes = artifactBundle();
+    const jobPayload = job(bytes, { root: false, shift: 4 });
+    const server = startServer(jobPayload);
+    const cacheDir = await mkdtemp(join(tmpdir(), "glyph-runtime-"));
+    temporary.push(cacheDir);
+    const { factory, workers } = fakeWorkerFactory((worker, start) => {
+      workerEmit(worker, {
+        type: "ready",
+        version: "test-version",
+        libraryPath: start.input.libraryPaths[0] ?? "",
+        abiVersion: 2,
+        backend: "avx2",
+        featureMask: 2,
+      });
+    });
+    const runtime = createMiningRuntime({
+      wsUrl: `ws://127.0.0.1:${server.port}`,
+      rigId: "rig-token",
+      scorerPath: "/tmp/libglyph_scorer.so",
+      env: {},
+      fetchImpl: async () => new Response(body(bytes)),
+      cacheDir,
+      workerFactory: factory,
+    });
+    cleanups.push(() => runtime.stop());
+    runtime.start();
+    const view = await waitForView(
+      runtime,
+      (state) => state.worker.state === "running" && state.job !== null,
+    );
+    expect(view.job?.parentShift).toBe(4);
+    const start = workers[0]?.inbound.find((message) => message.type === "start");
+    if (start?.type !== "start") throw new Error("worker was not started");
+    expect(start.input.parentShift).toBe(4);
+    expect(start.input.parentIsRoot).toBe(false);
+  });
+
+  it("fails closed when a non-root job omits the parent shift", async () => {
+    const bytes = artifactBundle();
+    const jobPayload = job(bytes, { root: false });
+    const server = startServer(jobPayload);
+    const cacheDir = await mkdtemp(join(tmpdir(), "glyph-runtime-"));
+    temporary.push(cacheDir);
+    const { factory, workers } = fakeWorkerFactory(() => undefined);
+    const runtime = createMiningRuntime({
+      wsUrl: `ws://127.0.0.1:${server.port}`,
+      rigId: "rig-token",
+      scorerPath: "/tmp/libglyph_scorer.so",
+      env: {},
+      fetchImpl: async () => new Response(body(bytes)),
+      cacheDir,
+      workerFactory: factory,
+    });
+    cleanups.push(() => runtime.stop());
+    runtime.start();
+    const view = await waitForView(
+      runtime,
+      (state) => state.worker.stopReason === "parent shift unavailable",
+    );
+    expect(view.errors[0]?.code).toBe("mining.parent_shift");
+    expect(workers.length).toBe(0);
+    expect(view.worker.best).toBeNull();
+  });
+
+  it("fails closed when the root parent carries a non-zero shift", async () => {
+    const bytes = artifactBundle();
+    const jobPayload = job(bytes, { root: true, shift: 3 });
+    const server = startServer(jobPayload);
+    const cacheDir = await mkdtemp(join(tmpdir(), "glyph-runtime-"));
+    temporary.push(cacheDir);
+    const { factory, workers } = fakeWorkerFactory(() => undefined);
+    const runtime = createMiningRuntime({
+      wsUrl: `ws://127.0.0.1:${server.port}`,
+      rigId: "rig-token",
+      scorerPath: "/tmp/libglyph_scorer.so",
+      env: {},
+      fetchImpl: async () => new Response(body(bytes)),
+      cacheDir,
+      workerFactory: factory,
+    });
+    cleanups.push(() => runtime.stop());
+    runtime.start();
+    const view = await waitForView(
+      runtime,
+      (state) => state.worker.stopReason === "parent shift unavailable",
+    );
+    expect(view.errors[0]?.code).toBe("mining.parent_shift");
+    expect(workers.length).toBe(0);
+  });
+
+  it("rejects a parent shift above the task shift limit", async () => {
+    const bytes = artifactBundle();
+    const jobPayload = job(bytes, { root: false, shift: 7 });
+    const server = startServer(jobPayload);
+    const cacheDir = await mkdtemp(join(tmpdir(), "glyph-runtime-"));
+    temporary.push(cacheDir);
+    const { factory, workers } = fakeWorkerFactory(() => undefined);
+    const runtime = createMiningRuntime({
+      wsUrl: `ws://127.0.0.1:${server.port}`,
+      rigId: "rig-token",
+      scorerPath: "/tmp/libglyph_scorer.so",
+      env: {},
+      fetchImpl: async () => new Response(body(bytes)),
+      cacheDir,
+      workerFactory: factory,
+    });
+    cleanups.push(() => runtime.stop());
+    runtime.start();
+    const view = await waitForView(
+      runtime,
+      (state) => state.worker.stopReason === "parent shift exceeds the task shift limit",
+    );
+    expect(view.errors[0]?.code).toBe("mining.parent_shift");
+    expect(workers.length).toBe(0);
   });
 
   it("refuses to score when the artifact has no epoch mining seed", async () => {

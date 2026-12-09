@@ -151,6 +151,8 @@ function sameJob(left: JobPayload, right: JobPayload): boolean {
     equalBytes(left.seed, right.seed) &&
     left.parent.tick === right.parent.tick &&
     left.parent.index === right.parent.index &&
+    left.parent.score === right.parent.score &&
+    left.parent.shift === right.parent.shift &&
     equalBytes(left.parent.ann, right.parent.ann) &&
     left.task.artifactSha256.length === right.task.artifactSha256.length &&
     equalBytes(left.task.artifactSha256, right.task.artifactSha256) &&
