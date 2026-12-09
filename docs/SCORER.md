@@ -99,7 +99,7 @@ A score request carries the HTTP `/v1/score` fields plus the sidecar envelope:
     "epoch": 1234,
     "mining_seed": "<bin(32)>",
     "anchor_tick_digest": "<bin(32)>",
-    "targets": "<bin(8856)>"
+    "targets": "<bin(8928)>"
   },
   "parent": { "ann": "<bin(34816)>", "shift": 37 },
   "public_key": "<bin(32)>",
@@ -111,13 +111,12 @@ A score request carries the HTTP `/v1/score` fields plus the sidecar envelope:
 - `task_id`, `task_hash`, `epoch`, `mining_seed`, `anchor_tick_digest`, and `targets` form
   the task descriptor. Byte fields are MessagePack `bin`, never hex or base64. The
   descriptor hash is recomputed by the scorer; a mismatch is `task_hash_mismatch`.
-- `parent.ann` is the parent ANN input required by the scorer's canonical bpp9000 layout
-  (the scorer contract specifies 34 816 bytes); `parent.shift` is `0..168`. GPP/1
-  `job.parent.ann` is opaque provider data bounded to 1–4096 bytes, and the miner must not
-  parse, resize, or re-encode it. If the received parent bytes are not accepted by the
-  scorer, the request returns `invalid_ann`; the miner reports `scorer.invalid_ann` and
-  pauses instead of converting ANN in TypeScript. `public_key` and `nonce` are exactly 32
-  bytes.
+- `parent.ann` is the canonical 34,816-byte parent network required by the scorer's
+  bpp9000 layout; `parent.shift` is `0..168`. GPP/1 `job.parent.ann` carries exactly those
+  bytes. The miner passes them verbatim and must not parse, resize, or re-encode them. If
+  the received parent bytes are not accepted by the scorer, the request returns
+  `invalid_ann`; the miner reports `scorer.invalid_ann` and pauses instead of converting
+  ANN in TypeScript. `public_key` and `nonce` are exactly 32 bytes.
 - `deadline_ms` is optional, `1..30000`; the miner derives it from the job's remaining TTL,
   capped at 2 s. The sidecar abandons the walk and returns `deadline_exceeded` rather than
   blocking the UI.

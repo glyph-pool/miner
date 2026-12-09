@@ -12,11 +12,11 @@ Canonical scoring facts used by the view (see `scorer/docs/INTERFACE.md`):
 - `score` is the number of wrong outputs in the graded frame, `0..8760`; lower is better.
 - `ranking_key = ((0xFFFF - shift) << 16) | score`; lower is better. The provider verdict
   remains authoritative; the local sidecar result is advisory.
-- GPP/1 `job.parent.ann` is opaque provider data with a protocol bound of 1–4096 bytes. The
-  miner never parses, resizes, re-encodes, or displays ANN bytes. The scorer's canonical
-  parent ANN input is a separate, scorer-defined shape (34 816 bytes in the bpp9000
-  interface); mapping job bytes to the scorer is an integration concern, and an
-  incompatible shape surfaces as `invalid_ann`, never as TypeScript-side conversion.
+- GPP/1 `job.parent.ann` is the canonical 34,816-byte parent network (6,144 packed,
+  1,024 start trits, 27,648 LUT trits). It is the same bytes the scorer consumes; the
+  miner passes them verbatim and never parses, resizes, re-encodes, or displays ANN bytes.
+  A non-34,816-byte payload is a protocol violation or `invalid_ann`, never something the
+  TypeScript layer repairs.
 
 ## Data model
 
