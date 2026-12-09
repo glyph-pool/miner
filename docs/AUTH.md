@@ -31,7 +31,8 @@ cookies, no browser session, and no OAuth.
 4. Validate the token with `GET /api/auth/get-session` and
    `Authorization: Bearer <token>`. A `200` with a session and the expected username
    completes login. A `401` clears the token and returns to the login page.
-5. Persist the token with `Bun.secrets` (see below), then open the GPP/1 connection.
+5. Persist the token with `Bun.secrets`; when the OS keyring is unavailable, use the
+   `0600` credentials-file fallback described below. Then open the GPP/1 connection.
 
 The login form accepts `Tab`/`Shift+Tab` between the username and password fields,
 `Enter` to submit, and shows the server's error code and message. Password characters are
@@ -64,7 +65,8 @@ retry, because retrying cannot succeed without a browser.
 ## Token storage
 
 Use `Bun.secrets` with a stable service/name pair. The stored value is JSON so a token is
-bound to the API origin and username it was issued for:
+bound to the API origin and username it was issued for. If the keyring is unavailable, the
+same JSON is written to `~/.config/glyph-pool/credentials` with mode `0600`.
 
 ```ts
 const service = "glyph-pool-miner";
@@ -86,9 +88,12 @@ Rules:
   `set-auth-token`, and `hello.payload.auth`.
 - If the configured API origin differs from the stored `apiOrigin`, do not send the token.
   Keep it unused, prompt for login, and replace it after a successful sign-in.
-- If `Bun.secrets` is unavailable (for example a Linux host without a Secret Service), keep
-  the session in memory for that run and show a warning. Do not fall back to a plaintext
-  file.
+- If `Bun.secrets` is unavailable (for example a Linux host without a Secret Service), fall
+  back to `~/.config/glyph-pool/credentials`. Create the directory with mode `0700` and the
+  file with mode `0600`, write it atomically, and never place the token anywhere else. A
+  successful keyring write removes the fallback file so there is only one stored copy.
+- If both the keyring and the fallback file are unwritable, keep the session in memory for
+  the current run and report a storage warning; never write the token to the config file.
 - The GPP/1 resume token is separate from the session token. It is scoped to a session, kept
   in memory only (single-use, five-minute lifetime), and never accepted as an auth
   credential.
@@ -119,7 +124,7 @@ At startup, if a stored token exists, call `get-session` before connecting to GP
 ## Logout
 
 1. Send `POST /api/auth/sign-out` with the bearer token, with a short (3 s) timeout.
-2. Delete the `Bun.secrets` entry regardless of the revoke result.
+2. Delete the `Bun.secrets` entry and the fallback credentials file regardless of the revoke result.
 3. Close the GPP/1 connection with a normal close and clear in-memory credentials,
    decoded job data, and the in-memory resume token.
 4. If the revoke request failed, report `auth.local_signout` and note that the server-side
@@ -136,7 +141,7 @@ Rotation is re-authentication, not token refresh:
 1. Prompt for the password again (the username is prefilled and read-only).
 2. Sign in to obtain a new session token and validate it with `get-session`.
 3. Best-effort `sign-out` with the old token to revoke the previous session.
-4. Replace the `Bun.secrets` value atomically with the new token and expiry.
+4. Replace the `Bun.secrets` value (or fallback file) atomically with the new token and expiry.
 5. If revocation failed, keep the new token and report `auth.old_session_not_revoked`; the
    old session still expires on its own.
 
@@ -154,7 +159,7 @@ run two rotations concurrently.
 | `auth.session_expired` | Stored session rejected | Clear secret, prefill username |
 | `auth.local_signout` | Remote revoke failed during logout | Local credentials are gone; report only |
 | `auth.old_session_not_revoked` | Rotation revoke failed | New token active; old session expires naturally |
-| `auth.keyring_unavailable` | `Bun.secrets` unavailable | Memory-only session, visible warning |
+| `auth.keyring_unavailable` | `Bun.secrets` unavailable | Session stored in the `0600` credentials file, visible warning |
 | `auth.network` | DNS/TLS/connect failure | Keep token, offer retry, offline mode |
 
 The password field is cleared after every attempt, successful or not. The token is never

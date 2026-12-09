@@ -62,7 +62,8 @@ glyph-miner [options]
 
 There are intentionally no password, token, session-cookie, or API-key flags. The parser
 rejects any argument whose name starts with `--password`, `--token`, `--secret`, or
-`--bearer` with `config.secret_on_cli`; secrets belong in `Bun.secrets` only (see
+`--bearer` with `config.secret_on_cli`; secrets belong in `Bun.secrets` or the `0600`
+fallback credentials file only (see
 [`AUTH.md`](AUTH.md)).
 
 ## Config file
@@ -144,7 +145,7 @@ config include mechanism.
 | Config | `$XDG_CONFIG_HOME/glyph-pool/config.toml` | `0600`, user-owned |
 | Verified artifacts | `$XDG_CACHE_HOME/glyph-pool/artifacts/<sha256>` | `0700` dirs, `0600` files |
 | Bounded share queue and cached read-only snapshots | `$XDG_STATE_HOME/glyph-pool/` | `0700` dir, `0600` files |
-| Session token | `Bun.secrets`, service `glyph-pool-miner`, name `session` | OS keyring |
+| Session token | `Bun.secrets`, service `glyph-pool-miner`, name `session`; fallback `~/.config/glyph-pool/credentials` | OS keyring, else `0600` file |
 | Optional log file | `log_file` / `--log-file` | `0600`, user-owned |
 
 When `XDG_CONFIG_HOME`, `XDG_CACHE_HOME`, or `XDG_STATE_HOME` is unset or not absolute,
@@ -155,7 +156,8 @@ renamed only after the SHA-256 matches.
 
 The bounded share queue and cached read-only snapshots contain no credentials. They are
 scoped to the API origin and username, and are cleared on logout or when a different user
-signs in. The bearer token is only in `Bun.secrets`.
+signs in. The bearer token is only in `Bun.secrets` or the `0600` fallback credentials
+file.
 
 ## Precedence example
 
@@ -190,5 +192,6 @@ Resolved values:
 4. Validate the merged object with the schema, including URL origin/TLS and ranges.
 5. Resolve paths and check the config file's ownership/permissions.
 6. Check the scorer path is executable and, if `scorer_sha256` is set, compare the file hash.
-7. Open `Bun.secrets` and load the session (failure is a warning, not fatal).
+7. Open `Bun.secrets`, then the fallback credentials file, and load the session (failure is
+a warning, not fatal).
 8. Start the TUI; runtime failures (DNS, TLS, scorer crash) render as recoverable states.

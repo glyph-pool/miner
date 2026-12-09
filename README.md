@@ -5,10 +5,12 @@ Terminal miner for the Glyph Pool Qubic mining pool, built with Bun and OpenTUI
 persistent session with the pool, and delegates all scoring to the native `glyph-scorer`
 stdio sidecar.
 
-**Scaffold status:** no implementation yet. This repository currently contains the package
-manifest, TypeScript/Biome/commit tooling configuration, the source directory layout, the
-Docker build stage, and the design documents that the implementation will follow. Scripts
-name the future entrypoint `src/cli.tsx`; the file intentionally does not exist yet.
+**Status:** the local auth vertical slice is implemented. The TUI signs in with username and
+password against the pool, validates the better-auth bearer session, stores the token in
+`Bun.secrets`, and falls back to `~/.config/glyph-pool/credentials` with mode `0600` when no
+OS keyring is available. The authenticated shell has dashboard, mining, ANN, payouts, and
+settings pages; mining, protocol, scoring, and ledger features remain unimplemented and show
+explicit empty states.
 
 ## Purpose
 
@@ -34,8 +36,8 @@ name the future entrypoint `src/cli.tsx`; the file intentionally does not exist 
 
 ```sh
 bun install            # install dependencies, commit bun.lock
-bun run dev            # run the future TUI entrypoint with watch mode
-bun run start          # run the future TUI entrypoint
+bun run dev            # run the TUI with watch mode
+bun run start          # run the TUI
 bun run typecheck      # tsc --noEmit
 bun run test           # vitest (passes with no tests in the scaffold)
 bun run lint           # biome check
@@ -46,8 +48,8 @@ bun run build:darwin-arm64
 ```
 
 Build scripts compile `src/cli.tsx` into a standalone binary under `dist/` using
-`bun build --compile`. They are wired for the future entrypoint and are not expected to
-run until implementation starts.
+`bun build --compile`. The Linux x64 build was verified locally; the other targets require
+their platform-specific OpenTUI native package.
 
 ## Layout
 
@@ -110,8 +112,8 @@ tokens never belong in `.env`, the TOML file, or CLI arguments. See
 The `Dockerfile` pins a Bun version, installs with `--frozen-lockfile`, compiles a
 self-contained binary, and copies only that binary and CA certificates into a non-root
 runtime image. It is a reproducible compile stage, not a production deployment recipe for
-a TUI; run it with an attached TTY. The scaffold does not build yet because the entrypoint
-is intentionally absent.
+a TUI; run it with an attached TTY. The Docker build stage compiles the real
+`src/cli.tsx` entrypoint.
 
 ## License
 

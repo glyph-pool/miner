@@ -115,8 +115,8 @@ usable on retryable failures.
   banner, then clears the focused field.
 - Submit disables while the request is in flight and shows `signing in…`; it re-enables on
   failure. `auth.rate_limited` shows the retry window and disables submit.
-- The keyring/API line is diagnostic: `keyring unavailable` means the session is memory-only
-  for this run; `api down` means the last reachability probe failed.
+- The keyring/API line is diagnostic: `keyring unavailable` means the token uses the `0600`
+  credentials-file fallback; `api down` means the last reachability probe failed.
 - Signup is not implemented in the TUI. The link points at the web app; the synthetic
   `.invalid` email policy is documented in [`AUTH.md`](AUTH.md).
 
@@ -325,7 +325,7 @@ editable here.
  config       <path>              state <path>
  cache        <size>/2 GiB        logs <path|off>
  auth         keyring <ok|unavailable>   session expires <time>
- secrets      Bun.secrets only; never in this file or logs
+ secrets      Bun.secrets, else ~/.config/glyph-pool/credentials (0600); never in this file or logs
  changes      URL changes require a reconnect; display changes apply now
  status  config <path>  session <valid|expired>  scorer <ok|down>  clock +<n>ms
  j/k move  enter edit/toggle  s save  esc revert  R retry  ? keys  q quit
