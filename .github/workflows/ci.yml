@@ -17,7 +17,7 @@ jobs:
   ci:
     uses: glyph-pool/.github/.github/workflows/ci-bun.yml@main
     with:
-      working-directory: miner
+      working-directory: .
       run-build: false
       # The reusable workflow runs `bun test` directly; the scaffold has no test files,
       # so tests re-enable when the protocol/scorer test suites land.
