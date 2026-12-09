@@ -18,6 +18,7 @@ RUN bun build src/cli.tsx \
       --compile \
       --minify \
       --target="${TARGET}" \
+      --define 'process.env.OPENTUI_LIBC="glibc"' \
       --outfile /out/glyph-miner
 
 FROM debian:bookworm-slim AS runtime
