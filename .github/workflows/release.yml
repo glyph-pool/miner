@@ -222,13 +222,13 @@ jobs:
           else
             CHANNEL="stable"
           fi
-          echo "channel=$CHANNEL" >> "$GITHUB_ENV"
-          echo "version=$VERSION" >> "$GITHUB_ENV"
+          echo "CHANNEL=$CHANNEL" >> "$GITHUB_ENV"
+          echo "VERSION=$VERSION" >> "$GITHUB_ENV"
 
           SCORER_VERSION="$(jq -r '.scorer.version' package.json)"
           SCORER_ABI="$(jq -r '.scorer.abi' package.json)"
-          echo "scorer_version=$SCORER_VERSION" >> "$GITHUB_ENV"
-          echo "scorer_abi=$SCORER_ABI" >> "$GITHUB_ENV"
+          echo "SCORER_VERSION=$SCORER_VERSION" >> "$GITHUB_ENV"
+          echo "SCORER_ABI=$SCORER_ABI" >> "$GITHUB_ENV"
 
           mkdir -p release
           for target in linux-x64 linux-arm64 darwin-arm64; do
