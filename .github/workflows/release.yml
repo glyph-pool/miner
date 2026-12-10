@@ -106,11 +106,13 @@ jobs:
         if: matrix.target == 'linux-x64'
         run: |
           set -euo pipefail
-          docker run --rm -v "$PWD:/src" -w /src rust:1.90-bookworm bash -lc '
+          docker run --rm -v "$PWD:/src" -w /src ubuntu:20.04 bash -lc '
             apt-get update -qq
             apt-get install -y -qq build-essential curl unzip ca-certificates
+            curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain 1.90.0
+            . "$HOME/.cargo/env"
             scripts/fetch-opentui.sh --platform linux-x64
-            /usr/local/cargo/bin/cargo build --release --locked --package glyph-miner --target x86_64-unknown-linux-gnu
+            cargo build --release --locked --package glyph-miner --target x86_64-unknown-linux-gnu
           '
 
       - name: Build Windows binary
@@ -138,8 +140,8 @@ jobs:
             exit 1
           else
             MAX_GLIBC="$(objdump -T "$BINARY" | grep -o 'GLIBC_[0-9.]*' | sed 's/GLIBC_//' | sort -V | tail -1)"
-            if [ "$(printf '%s\n2.35\n' "$MAX_GLIBC" | sort -V | tail -1)" != "2.35" ]; then
-              echo "::error::linux-x64 requires GLIBC_${MAX_GLIBC}; build against the 2.35 baseline"
+            if [ "$(printf '%s\n2.29\n' "$MAX_GLIBC" | sort -V | tail -1)" != "2.29" ]; then
+              echo "::error::linux-x64 requires GLIBC_${MAX_GLIBC}; build against the 2.29 baseline"
               exit 1
             fi
           fi

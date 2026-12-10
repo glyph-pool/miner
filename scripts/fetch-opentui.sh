@@ -146,6 +146,13 @@ extract() {
     # bsdtar (Windows runners) reads zip archives; GNU tar does not, so the
     # check above proves it worked.
     :
+  elif command -v powershell.exe >/dev/null 2>&1; then
+    # Git Bash on Windows has neither unzip nor a zip-capable tar in some
+    # runner images; PowerShell is always present there.
+    archive_win=$(cygpath -w "$archive" 2>/dev/null || printf '%s' "$archive")
+    dir_win=$(cygpath -w "$dir" 2>/dev/null || printf '%s' "$dir")
+    powershell.exe -NoProfile -NonInteractive -Command \
+      "Expand-Archive -LiteralPath '$archive_win' -DestinationPath '$dir_win' -Force"
   else
     echo "fetch-opentui: need unzip, or a tar that reads zip archives, to extract $archive" >&2
     exit 1
