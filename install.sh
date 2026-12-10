@@ -150,19 +150,8 @@ case "$OS:$ARCH" in
     PLATFORM="linux-x64"
     LIB_EXT="so"
     ;;
-  Linux:aarch64|Linux:arm64)
-    PLATFORM="linux-arm64"
-    LIB_EXT="so"
-    ;;
-  Darwin:arm64|Darwin:aarch64)
-    PLATFORM="darwin-arm64"
-    LIB_EXT="dylib"
-    ;;
-  Darwin:x86_64|Darwin:amd64)
-    die "unsupported platform: macOS x86_64 (the miner publishes darwin-arm64 only; the scorer has a darwin-x64 library for future targets)"
-    ;;
   *)
-    die "unsupported platform: $OS/$ARCH (supported: linux x86_64, linux aarch64, macOS arm64)"
+    die "unsupported platform: $OS/$ARCH (supported: Linux x86_64; use install.ps1 on Windows)"
     ;;
 esac
 

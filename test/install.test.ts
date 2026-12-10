@@ -271,19 +271,12 @@ describeInstall("install.sh", () => {
     expect(run.stdout).not.toContain("glyph//");
   });
 
-  it("resolves darwin arm64 and rejects darwin x64", () => {
-    const arm = runInstaller(["--dry-run"], {
+  it("rejects non-Linux hosts", () => {
+    const run = runInstaller(["--dry-run"], {
       platform: { os: "Darwin", arch: "arm64" },
     });
-    expect(arm.status).toBe(0);
-    expect(arm.stdout).toContain("platform   darwin-arm64");
-    expect(arm.stdout).toContain("libglyph_scorer.dylib");
-
-    const intel = runInstaller(["--dry-run"], {
-      platform: { os: "Darwin", arch: "x86_64" },
-    });
-    expect(intel.status).toBe(1);
-    expect(intel.stderr).toContain("unsupported platform");
+    expect(run.status).toBe(1);
+    expect(run.stderr).toContain("supported: Linux x86_64");
   });
 
   it("uses the default prefix from HOME", () => {

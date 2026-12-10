@@ -526,7 +526,7 @@ export async function loadScorerLibrary(
 export interface ScorerLibrarySearch {
   /** Compiled miner path. When set, the executable directory is searched. */
   execPath?: string;
-  /** `process.platform` value; libglyph_scorer.so on Linux, .dylib on macOS. */
+  /** `process.platform` value; libglyph_scorer.so on Linux, .dll on Windows. */
   platform?: string;
   /** Home directory used for the XDG cache fallback. */
   home?: string;
@@ -534,7 +534,7 @@ export interface ScorerLibrarySearch {
 
 function scorerLibraryFileNameFor(platform: string): string | null {
   if (platform === "linux") return "libglyph_scorer.so";
-  if (platform === "darwin") return "libglyph_scorer.dylib";
+  if (platform === "win32") return "libglyph_scorer.dll";
   return null;
 }
 

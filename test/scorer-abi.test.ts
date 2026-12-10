@@ -330,12 +330,12 @@ describe("scorer FFI adapter", () => {
     expect(
       scorerLibraryCandidates({ XDG_CACHE_HOME: "/cache" }, "", {
         execPath: "/opt/glyph/bin/glyph-miner",
-        platform: "darwin",
+        platform: "win32",
         home: "/home/tester",
       }),
     ).toEqual([
-      "/opt/glyph/bin/libglyph_scorer.dylib",
-      "/cache/glyph-pool/scorer/libglyph_scorer.dylib",
+      "/opt/glyph/bin/libglyph_scorer.dll",
+      "/cache/glyph-pool/scorer/libglyph_scorer.dll",
     ]);
     // Running from source must not treat the Bun directory as an install dir.
     expect(

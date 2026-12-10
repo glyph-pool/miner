@@ -29,12 +29,9 @@ library:
 | Platform | Miner binary | Scorer library (release) | Installed library name |
 | --- | --- | --- | --- |
 | `linux-x64` | `glyph-miner-linux-x64` | `libglyph_scorer-linux-x64.so` | `libglyph_scorer.so` |
-| `linux-arm64` | `glyph-miner-linux-arm64` | `libglyph_scorer-linux-arm64.so` | `libglyph_scorer.so` |
-| `darwin-arm64` | `glyph-miner-darwin-arm64` | `libglyph_scorer-darwin-arm64.dylib` | `libglyph_scorer.dylib` |
+| `windows-x64` | `glyph-miner-windows-x64.exe` | `libglyph_scorer-windows-x64.dll` | `libglyph_scorer.dll` |
 
-`darwin-x64` has a scorer-release library (`libglyph_scorer-darwin-x64.dylib`) but no miner
-build; the installer rejects it explicitly. The `linux-arm64` and `darwin-arm64` libraries
-are scalar-only (no NEON kernel); the x86 libraries use AVX-512/AVX2/scalar dispatch.
+The release ships only x86-64 targets: Linux and Windows. Both libraries use AVX-512/AVX2/scalar runtime dispatch.
 
 The release also contains `SHA256SUMS` (checksums for every published asset),
 an SPDX SBOM per platform (`glyph-miner-<target>.spdx.json`), build-provenance
@@ -69,8 +66,7 @@ a hosted R2 index can replace GitHub Releases without changing the contract):
         "file": "libglyph_scorer.so"
       }
     },
-    "linux-arm64": { "url": "…", "sha256": "…", "scorer": { "…": "…" } },
-    "darwin-arm64": { "url": "…", "sha256": "…", "scorer": { "…": "…" } }
+    "windows-x64": { "url": "…", "sha256": "…", "scorer": { "…": "…" } }
   }
 }
 ```
@@ -100,13 +96,13 @@ characters.
 
 ## Installer
 
-`install.sh` detects Linux x64/arm64 and macOS arm64, downloads the binary, the matching
-scorer library, and `SHA256SUMS`, verifies both SHA-256 values, and installs:
+`install.sh` handles Linux x86_64; `install.ps1` handles Windows x64. Both download the
+binary, the matching scorer library, and `SHA256SUMS`, verify both SHA-256 values, and install:
 
 ```text
 ${PREFIX:-$HOME/.local/bin}/glyph-miner
 ${PREFIX:-$HOME/.local/bin}/libglyph_scorer.so       # Linux
-${PREFIX:-$HOME/.local/bin}/libglyph_scorer.dylib    # macOS
+%LOCALAPPDATA%\GlyphPool\libglyph_scorer.dll         # Windows
 ```
 
 The binary is mode `0755`; the library is `0755`, and an update preserves each file's
@@ -137,8 +133,8 @@ The running miner tries, in order:
 
 1. `GLYPH_SCORER_LIB`
 2. the explicit `scorer_path` / `--scorer` / `GLYPH_SCORER_PATH` value
-3. `libglyph_scorer.{so,dylib}` beside the compiled binary
-4. `$XDG_CACHE_HOME/glyph-pool/scorer/libglyph_scorer.{so,dylib}` (or `~/.cache/…`)
+3. `libglyph_scorer.{so,dll}` beside the compiled binary
+4. `$XDG_CACHE_HOME/glyph-pool/scorer/libglyph_scorer.{so,dll}` (or `~/.cache/…`)
 
 The first library that exports ABI 2 and a known CPU backend is used. The UI reports the
 resolved version, ABI, backend, and path. A missing library is an explicit
@@ -182,7 +178,7 @@ The loader's writable fallback is:
 
 ```text
 $XDG_CACHE_HOME/glyph-pool/scorer/libglyph_scorer.so       # Linux
-$XDG_CACHE_HOME/glyph-pool/scorer/libglyph_scorer.dylib    # macOS
+%LOCALAPPDATA%\GlyphPool\libglyph_scorer.dll                # Windows
 ```
 
 `XDG_CACHE_HOME` is honored only when absolute; otherwise `$HOME/.cache` is used. The
@@ -201,10 +197,8 @@ the manual check in Settings (`u`) still works.
 `.github/workflows/release.yml` runs on `v*` tags and refuses tags that are not semver,
 not reachable from `main`, or whose base version does not match `package.json`.
 
-1. Build native binaries on `ubuntu-latest` (linux x64), `ubuntu-24.04-arm` (linux arm64),
-   and `macos-15` (darwin arm64; the scorer library targets macOS 13+, so the
-   newer runner build remains loadable on older supported systems).
-2. Verify each binary reports the tag version via `--version`.
+1. Build native binaries on `ubuntu-latest` (Linux x64) and cross-compile Windows x64.
+2. Verify the Linux binary reports the tag version via `--version`; verify the Windows binary is a PE32+ executable.
 3. Download the pinned `scorer-v<version>` release, verify the scorer manifest version/ABI,
    and verify the selected library SHA-256 against that manifest. The workflow uses
    `secrets.SCORER_RELEASE_TOKEN` when set (required if the scorer repository is private)

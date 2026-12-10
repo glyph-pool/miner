@@ -43,7 +43,7 @@ Remaining gaps:
 
 - Bun `>= 1.4.0`
 - A terminal of at least 80 columns × 24 rows
-- A platform build: Linux x64, Linux arm64, or macOS arm64
+- A platform build: Linux x86_64 or Windows x64
 - The bundled `libglyph_scorer` shared library beside the binary; for source runs, set
   `GLYPH_SCORER_LIB` or `scorer_path` to a release library
 - Network access to `https://api.pool.glyphq.org` and `wss://api.pool.glyphq.org/gpp/v1`
@@ -63,7 +63,7 @@ sh install.sh --dry-run
 ```
 
 It installs `${PREFIX:-$HOME/.local/bin}/glyph-miner` and
-`${PREFIX:-$HOME/.local/bin}/libglyph_scorer.{so,dylib}`, keeping the previous pair as
+`${PREFIX:-$HOME/.local/bin}/libglyph_scorer.{so,dll}`, keeping the previous pair as
 `<file>.rollback` for `install.sh --rollback`, and prints PATH guidance when the directory
 is not on `PATH`. Re-running is idempotent and preserves the config file and stored Rig ID.
 See [`docs/RELEASE.md`](docs/RELEASE.md) for channels, the manifest, and pinned rollback.
@@ -96,8 +96,7 @@ bun run test           # test suite
 bun run lint           # biome check
 bun run format         # biome check --write
 bun run build:linux-x64
-bun run build:linux-arm64
-bun run build:darwin-arm64
+bun run build:windows-x64
 
 glyph-miner --version
 glyph-miner --help

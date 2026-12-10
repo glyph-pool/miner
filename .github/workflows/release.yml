@@ -69,12 +69,9 @@ jobs:
           - runner: ubuntu-latest
             target: linux-x64
             script: build:linux-x64
-          - runner: ubuntu-24.04-arm
-            target: linux-arm64
-            script: build:linux-arm64
-          - runner: macos-15
-            target: darwin-arm64
-            script: build:darwin-arm64
+          - runner: ubuntu-latest
+            target: windows-x64
+            script: build:windows-x64
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -87,6 +84,14 @@ jobs:
       - name: Install dependencies
         run: bun install --frozen-lockfile
 
+      - name: Install Windows TUI runtime
+        if: matrix.target == 'windows-x64'
+        run: |
+          set -euo pipefail
+          mkdir -p node_modules/@opentui/core-win32-x64
+          npm pack @opentui/core-win32-x64@0.9.17 --silent >/dev/null
+          tar -xzf opentui-core-win32-x64-0.9.17.tgz             -C node_modules/@opentui/core-win32-x64 --strip-components=1
+
       - name: Build native binary
         run: bun run ${{ matrix.script }}
 
@@ -96,15 +101,22 @@ jobs:
           TARGET: ${{ matrix.target }}
         run: |
           set -euo pipefail
-          BINARY="dist/glyph-miner-${TARGET}"
-          test -x "$BINARY"
-          ACTUAL="$("$BINARY" --version)"
-          EXPECTED="glyph-miner ${TAG#v}"
-          if [ "$ACTUAL" != "$EXPECTED" ]; then
-            echo "::error::${TARGET} reports '$ACTUAL', expected '$EXPECTED'"
-            exit 1
+          if [ "$TARGET" = "windows-x64" ]; then
+            BINARY="dist/glyph-miner-${TARGET}.exe"
+            test -s "$BINARY"
+            file "$BINARY" | grep -q "PE32+ executable"
+            echo "$BINARY (cross-compiled)"
+          else
+            BINARY="dist/glyph-miner-${TARGET}"
+            test -x "$BINARY"
+            ACTUAL="$("$BINARY" --version)"
+            EXPECTED="glyph-miner ${TAG#v}"
+            if [ "$ACTUAL" != "$EXPECTED" ]; then
+              echo "::error::${TARGET} reports '$ACTUAL', expected '$EXPECTED'"
+              exit 1
+            fi
+            echo "$ACTUAL"
           fi
-          echo "$ACTUAL"
 
       - name: Bundle the matching scorer library
         env:
@@ -118,11 +130,15 @@ jobs:
           SCORER_TAG="scorer-v${SCORER_VERSION}"
           BUNDLE="dist/bundle-${TARGET}"
           mkdir -p "$BUNDLE"
-          mv "dist/glyph-miner-${TARGET}" "$BUNDLE/glyph-miner"
-
           case "$TARGET" in
-            linux-*) LIB_LOCAL="libglyph_scorer.so" ;;
-            darwin-*) LIB_LOCAL="libglyph_scorer.dylib" ;;
+            linux-x64)
+              LIB_LOCAL="libglyph_scorer.so"
+              mv "dist/glyph-miner-${TARGET}" "$BUNDLE/glyph-miner"
+              ;;
+            windows-x64)
+              LIB_LOCAL="libglyph_scorer.dll"
+              mv "dist/glyph-miner-${TARGET}.exe" "$BUNDLE/glyph-miner.exe"
+              ;;
             *) echo "::error::unsupported target $TARGET"; exit 1 ;;
           esac
 
@@ -159,7 +175,7 @@ jobs:
           fi
           cp "$SCORER_DIR/$LIB_ASSET" "$BUNDLE/$LIB_LOCAL"
           chmod 0755 "$BUNDLE/glyph-miner" "$BUNDLE/$LIB_LOCAL"
-          test -s "$BUNDLE/glyph-miner"
+          test -s "$BUNDLE/glyph-miner" 2>/dev/null || test -s "$BUNDLE/glyph-miner.exe"
           test -s "$BUNDLE/$LIB_LOCAL"
 
           # Record the pinned identity for the manifest assembly step.
@@ -231,28 +247,37 @@ jobs:
           echo "SCORER_ABI=$SCORER_ABI" >> "$GITHUB_ENV"
 
           mkdir -p release
-          for target in linux-x64 linux-arm64 darwin-arm64; do
+          for target in linux-x64 windows-x64; do
             case "$target" in
-              linux-*) ext=so; lib_local=libglyph_scorer.so ;;
-              darwin-*) ext=dylib; lib_local=libglyph_scorer.dylib ;;
+              linux-x64)
+                ext=so
+                lib_local=libglyph_scorer.so
+                miner_local=glyph-miner
+                miner_asset=glyph-miner-linux-x64
+                ;;
+              windows-x64)
+                ext=dll
+                lib_local=libglyph_scorer.dll
+                miner_local=glyph-miner.exe
+                miner_asset=glyph-miner-windows-x64.exe
+                ;;
             esac
             source="dist/miner-bundle-${target}"
             # Artifact download does not preserve the executable bit; the copy
             # below is chmod 0755. Check size, not mode.
-            test -s "$source/glyph-miner"
+            test -s "$source/$miner_local"
             test -s "$source/$lib_local"
             test -s "$source/sbom.spdx.json"
-            cp "$source/glyph-miner" "release/glyph-miner-${target}"
+            cp "$source/$miner_local" "release/${miner_asset}"
             cp "$source/$lib_local" "release/libglyph_scorer-${target}.${ext}"
             cp "$source/sbom.spdx.json" "release/glyph-miner-${target}.spdx.json"
-            chmod 0755 "release/glyph-miner-${target}" "release/libglyph_scorer-${target}.${ext}"
+            chmod 0755 "release/${miner_asset}" "release/libglyph_scorer-${target}.${ext}"
           done
 
           cd release
           sha256sum \
             glyph-miner-linux-x64 libglyph_scorer-linux-x64.so glyph-miner-linux-x64.spdx.json \
-            glyph-miner-linux-arm64 libglyph_scorer-linux-arm64.so glyph-miner-linux-arm64.spdx.json \
-            glyph-miner-darwin-arm64 libglyph_scorer-darwin-arm64.dylib glyph-miner-darwin-arm64.spdx.json \
+            glyph-miner-windows-x64.exe libglyph_scorer-windows-x64.dll glyph-miner-windows-x64.spdx.json \
             > SHA256SUMS
           sha256sum -c SHA256SUMS
 
@@ -271,14 +296,10 @@ jobs:
             --arg lxSize "$(size glyph-miner-linux-x64)" \
             --arg lxLibSha "$(sha libglyph_scorer-linux-x64.so)" \
             --arg lxLibSize "$(size libglyph_scorer-linux-x64.so)" \
-            --arg laSha "$(sha glyph-miner-linux-arm64)" \
-            --arg laSize "$(size glyph-miner-linux-arm64)" \
-            --arg laLibSha "$(sha libglyph_scorer-linux-arm64.so)" \
-            --arg laLibSize "$(size libglyph_scorer-linux-arm64.so)" \
-            --arg daSha "$(sha glyph-miner-darwin-arm64)" \
-            --arg daSize "$(size glyph-miner-darwin-arm64)" \
-            --arg daLibSha "$(sha libglyph_scorer-darwin-arm64.dylib)" \
-            --arg daLibSize "$(size libglyph_scorer-darwin-arm64.dylib)" \
+            --arg wxSha "$(sha glyph-miner-windows-x64.exe)" \
+            --arg wxSize "$(size glyph-miner-windows-x64.exe)" \
+            --arg wxLibSha "$(sha libglyph_scorer-windows-x64.dll)" \
+            --arg wxLibSize "$(size libglyph_scorer-windows-x64.dll)" \
             '{
               version: $version,
               channel: $channel,
@@ -299,30 +320,17 @@ jobs:
                     file: "libglyph_scorer.so"
                   }
                 },
-                "linux-arm64": {
-                  url: ($base + "/glyph-miner-linux-arm64"),
-                  sha256: $laSha,
-                  size: ($laSize | tonumber),
+                "windows-x64": {
+                  url: ($base + "/glyph-miner-windows-x64.exe"),
+                  sha256: $wxSha,
+                  size: ($wxSize | tonumber),
                   scorer: {
-                    url: ($base + "/libglyph_scorer-linux-arm64.so"),
-                    sha256: $laLibSha,
-                    size: ($laLibSize | tonumber),
+                    url: ($base + "/libglyph_scorer-windows-x64.dll"),
+                    sha256: $wxLibSha,
+                    size: ($wxLibSize | tonumber),
                     version: $scorerVersion,
                     abi: $scorerAbi,
-                    file: "libglyph_scorer.so"
-                  }
-                },
-                "darwin-arm64": {
-                  url: ($base + "/glyph-miner-darwin-arm64"),
-                  sha256: $daSha,
-                  size: ($daSize | tonumber),
-                  scorer: {
-                    url: ($base + "/libglyph_scorer-darwin-arm64.dylib"),
-                    sha256: $daLibSha,
-                    size: ($daLibSize | tonumber),
-                    version: $scorerVersion,
-                    abi: $scorerAbi,
-                    file: "libglyph_scorer.dylib"
+                    file: "libglyph_scorer.dll"
                   }
                 }
               }
@@ -338,7 +346,7 @@ jobs:
               .version == $version and
               .channel == $channel and
               .scorerAbi == $abi and
-              (.assets | keys | sort) == ["darwin-arm64", "linux-arm64", "linux-x64"] and
+              (.assets | keys | sort) == ["linux-x64", "windows-x64"] and
               all(.assets[];
                 (.sha256 | length == 64) and
                 (.size > 0) and
@@ -365,12 +373,9 @@ jobs:
             release/glyph-miner-linux-x64 \
             release/libglyph_scorer-linux-x64.so \
             release/glyph-miner-linux-x64.spdx.json \
-            release/glyph-miner-linux-arm64 \
-            release/libglyph_scorer-linux-arm64.so \
-            release/glyph-miner-linux-arm64.spdx.json \
-            release/glyph-miner-darwin-arm64 \
-            release/libglyph_scorer-darwin-arm64.dylib \
-            release/glyph-miner-darwin-arm64.spdx.json \
+            release/glyph-miner-windows-x64.exe \
+            release/libglyph_scorer-windows-x64.dll \
+            release/glyph-miner-windows-x64.spdx.json \
             release/SHA256SUMS \
             release/manifest.json
 

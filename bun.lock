@@ -24,6 +24,9 @@
         "typescript": "^7.0.2",
         "vitest": "^5.1.2",
       },
+      "optionalDependencies": {
+        "@opentui/core-win32-x64": "^0.9.17",
+      },
     },
   },
   "packages": {

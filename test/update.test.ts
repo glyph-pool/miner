@@ -70,8 +70,7 @@ function release(overrides: Record<string, unknown> = {}): Record<string, unknow
     scorerAbi: 2,
     assets: {
       "linux-x64": platformAsset(ASSET_URL, LIBRARY_URL),
-      "linux-arm64": platformAsset(`${ASSET_URL}-arm64`, `${LIBRARY_URL}-arm64`),
-      "darwin-arm64": platformAsset(`${ASSET_URL}-darwin`, `${LIBRARY_URL}-darwin`),
+      "windows-x64": platformAsset(`${ASSET_URL}-windows`, `${LIBRARY_URL}-windows`),
     },
     ...overrides,
   };
@@ -192,13 +191,11 @@ describe("manifest and channel selection", () => {
 
   it("maps supported platforms and rejects others", () => {
     expect(platformKey("linux", "x64")).toBe("linux-x64");
-    expect(platformKey("linux", "aarch64")).toBe("linux-arm64");
-    expect(platformKey("darwin", "arm64")).toBe("darwin-arm64");
+    expect(platformKey("win32", "x64")).toBe("windows-x64");
     expect(scorerLibraryFileName("linux-x64")).toBe("libglyph_scorer.so");
-    expect(scorerLibraryFileName("linux-arm64")).toBe("libglyph_scorer.so");
-    expect(scorerLibraryFileName("darwin-arm64")).toBe("libglyph_scorer.dylib");
-    expect(() => platformKey("darwin", "x64")).toThrowError(/unsupported platform/);
-    expect(() => platformKey("win32", "x64")).toThrowError(/unsupported platform/);
+    expect(scorerLibraryFileName("windows-x64")).toBe("libglyph_scorer.dll");
+    expect(() => platformKey("linux", "aarch64")).toThrowError(/unsupported platform/);
+    expect(() => platformKey("darwin", "arm64")).toThrowError(/unsupported platform/);
   });
 
   it("resolves channel manifest URLs and rejects insecure overrides", () => {
