@@ -170,6 +170,34 @@ pub(crate) fn hashrate_frame(hashrate: &Hashrate, now_ms: u64) -> Result<Vec<u8>
             .collect();
         payload.push(("devices", array(devices)));
     }
+    if let Some(backend) = &hashrate.backend {
+        payload.push(("backend", string(backend.clone())));
+    }
+    if let Some(threads) = hashrate.threads {
+        payload.push(("threads", Value::from(threads)));
+    }
+    if let Some(job_id) = &hashrate.job_id {
+        payload.push(("jobId", string(job_id.clone())));
+    }
+    if let Some(shares) = &hashrate.shares {
+        payload.push((
+            "shares",
+            object(vec![
+                ("submitted", Value::from(shares.submitted)),
+                ("accepted", Value::from(shares.accepted)),
+                ("rejected", Value::from(shares.rejected)),
+            ]),
+        ));
+    }
+    if let Some(state) = &hashrate.state {
+        payload.push(("state", string(state.clone())));
+    }
+    if let Some(code) = &hashrate.error_code {
+        payload.push(("errorCode", string(code.clone())));
+    }
+    if let Some(message) = &hashrate.error_message {
+        payload.push(("errorMessage", string(message.clone())));
+    }
     envelope("hashrate", &new_ulid(), now_ms, object(payload))
 }
 

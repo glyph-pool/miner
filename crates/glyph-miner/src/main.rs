@@ -1,6 +1,7 @@
 //! `glyph-miner` entrypoint: configuration, rig credential resolution, mining
 //! supervisor wiring, and the OpenTUI shell.
 
+mod headless;
 mod update_cli;
 
 use std::collections::HashMap;
@@ -90,9 +91,17 @@ fn run(args: &[String]) -> Result<i32, CliError> {
     }
 
     let mut loaded = config::load(args, &env, home.clone()).map_err(CliError::from_config)?;
-    let rig = resolve_rig(&mut loaded.config, args, &env, &home)?;
+    let no_tui = args.iter().any(|argument| argument == "--no-tui")
+        || env
+            .get("GLYPH_NO_TUI")
+            .is_some_and(|value| matches!(value.as_str(), "1" | "true" | "yes"));
+    let rig = resolve_rig(&mut loaded.config, args, &env, &home, no_tui)?;
     let handle = start_mining(&loaded.config, &env, &home, &rig.id);
     let _ = handle.commands.send(MiningCommand::Start);
+
+    if no_tui {
+        return headless::run(handle).map(|()| 0).map_err(CliError::plain);
+    }
 
     let mut ui_config = ui_config(&loaded.config, &loaded.sources, &rig);
     ui_config.update_available = update_available(&loaded.config, &env);
@@ -118,6 +127,7 @@ fn resolve_rig(
     args: &[String],
     env: &HashMap<String, String>,
     home: &Path,
+    no_tui: bool,
 ) -> Result<Rig, CliError> {
     let storage = config::default_credentials_path(home);
     if let Some(rig_id) = config.rig_id.clone() {
@@ -139,6 +149,10 @@ fn resolve_rig(
 
     match config::read_credentials(&storage).map_err(CliError::from_config)? {
         Some(credentials) => Ok(rig_from(credentials.rig_id, "file", storage)),
+        None if no_tui => Err(CliError::coded(
+            "rig.missing",
+            "no rig ID is configured; pass --rig or write the credentials file before using --no-tui",
+        )),
         None => {
             let defaults = ui::setup::SetupDefaults {
                 rig_id: String::new(),

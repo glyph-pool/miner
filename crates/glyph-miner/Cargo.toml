@@ -11,6 +11,7 @@ path = "src/main.rs"
 
 [dependencies]
 config = { path = "../config" }
+ctrlc = "3"
 directories.workspace = true
 glyph-scorer = { path = "../glyph-scorer" }
 mining = { path = "../mining" }

@@ -451,7 +451,7 @@ impl Session {
             self.snapshot
                 .push_log(at, level, format!("connection {}", state_label(state)));
         }
-        self.client_ready = state == ConnectionState::Ready;
+        self.client_ready = matches!(state, ConnectionState::Ready | ConnectionState::Unassigned);
         self.snapshot.connection = state;
         if state == ConnectionState::Closed {
             self.snapshot.connected_since = None;

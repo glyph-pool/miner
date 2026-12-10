@@ -209,6 +209,7 @@ pub struct ConfigValues {
     pub accounting_mode: Option<String>,
     pub channel: Option<String>,
     pub update_check: Option<bool>,
+    pub no_tui: Option<bool>,
     pub rig_id: Option<String>,
 }
 
@@ -265,6 +266,7 @@ pub fn config_help() -> String {
         "  --accounting-mode <mode> solo | pplns (default: keep the pool's mode)",
         "  --channel <name>         stable | beta | nightly (default: stable)",
         "  --auto-update <mode>     notify | off (default: notify)",
+        "  --no-tui                 line-oriented headless mode (diagnostics on stdout)",
         "  --help                   Print usage and exit",
         "  --version                Print version and exit",
         "",
@@ -376,6 +378,7 @@ pub fn parse_cli_args(argv: &[String]) -> Result<ParsedCli, ConfigError> {
                 }
                 parsed.values.channel = Some(value);
             }
+            "--no-tui" => parsed.values.no_tui = Some(true),
             "--auto-update" => {
                 let value = take_value(name, inline, argv, &mut index)?;
                 if !is_auto_update_mode(&value) {

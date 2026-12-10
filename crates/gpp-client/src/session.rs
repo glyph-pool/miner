@@ -671,7 +671,7 @@ impl Session {
                 false,
             ));
         }
-        if self.state != ConnectionState::Ready {
+        if self.state != ConnectionState::Ready && self.state != ConnectionState::Unassigned {
             return Err(wire::error(
                 "transport.not_ready",
                 "the GPP/1 session is not ready",
