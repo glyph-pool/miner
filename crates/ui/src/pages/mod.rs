@@ -1,124 +1,26 @@
-//! Routes, the display model pages render, and the seam page modules implement.
+//! The display model the shell renders, and the single main page that paints it.
 //!
 //! The shell polls [`mining::MiningHandle`] and maps each snapshot into
-//! [`UiState`], a plain display model. Pages never touch the mining channels
-//! or protocol structs directly; they read [`PageCtx::state`] and add OpenTUI
-//! widgets to the body view they are handed.
+//! [`UiState`], a plain display model. Views never touch the mining channels or
+//! protocol structs directly; they read [`Ctx::state`] and add OpenTUI widgets
+//! to the body view they are handed.
 
 use std::path::PathBuf;
 use std::sync::mpsc::Sender;
 
 pub use ::mining::MiningCommand;
-use opentui::prelude::{App, View};
+use opentui::prelude::App;
 
 use crate::UiConfig;
 use crate::theme::Theme;
 
-pub mod ann;
-pub mod dashboard;
-pub mod mining;
-pub mod payouts;
+pub mod main;
 pub mod settings;
-pub mod workers;
 
-pub use ann::AnnPage;
-pub use dashboard::DashboardPage;
-pub use mining::MiningPage;
-pub use payouts::PayoutsPage;
-pub use settings::SettingsPage;
-pub use workers::WorkersPage;
+pub use main::MainPage;
+pub use settings::{SettingRow, SettingsOverlay};
 
 pub use crate::theme::Tone;
-
-/// One route in the sidebar.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum PageId {
-    Dashboard,
-    Mining,
-    Workers,
-    Ann,
-    Payouts,
-    Settings,
-}
-
-impl PageId {
-    /// Every route, in navigation order.
-    pub const ALL: [PageId; 6] = [
-        PageId::Dashboard,
-        PageId::Mining,
-        PageId::Workers,
-        PageId::Ann,
-        PageId::Payouts,
-        PageId::Settings,
-    ];
-
-    pub const fn index(self) -> usize {
-        match self {
-            Self::Dashboard => 0,
-            Self::Mining => 1,
-            Self::Workers => 2,
-            Self::Ann => 3,
-            Self::Payouts => 4,
-            Self::Settings => 5,
-        }
-    }
-
-    pub const fn label(self) -> &'static str {
-        match self {
-            Self::Dashboard => "dashboard",
-            Self::Mining => "mining",
-            Self::Workers => "workers",
-            Self::Ann => "ann",
-            Self::Payouts => "payouts",
-            Self::Settings => "settings",
-        }
-    }
-
-    pub const fn icon(self) -> &'static str {
-        match self {
-            Self::Dashboard => crate::icons::DASHBOARD,
-            Self::Mining => crate::icons::MINING,
-            Self::Workers => crate::icons::WORKERS,
-            Self::Ann => crate::icons::ANN,
-            Self::Payouts => crate::icons::PAYOUTS,
-            Self::Settings => crate::icons::SETTINGS,
-        }
-    }
-
-    /// The leader-key letter after `g`.
-    pub const fn hotkey(self) -> char {
-        match self {
-            Self::Dashboard => 'd',
-            Self::Mining => 'm',
-            Self::Workers => 'w',
-            Self::Ann => 'a',
-            Self::Payouts => 'p',
-            Self::Settings => 's',
-        }
-    }
-
-    /// A route from a direct number key, `1` through `6`.
-    pub fn from_number(key: char) -> Option<Self> {
-        let index = key.to_digit(10)?;
-        usize::try_from(index)
-            .ok()?
-            .checked_sub(1)
-            .and_then(|index| Self::ALL.get(index))
-            .copied()
-    }
-
-    /// A route from a leader letter.
-    pub fn from_hotkey(key: char) -> Option<Self> {
-        Self::ALL.into_iter().find(|page| page.hotkey() == key)
-    }
-
-    /// The neighbouring route, wrapping.
-    pub fn cycle(self, delta: isize) -> Self {
-        let count = Self::ALL.len() as isize;
-        let index = (self.index() as isize + delta).rem_euclid(count) as usize;
-        Self::ALL[index]
-    }
-}
 
 /// Connection lifecycle, reduced to what the chrome displays.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -284,6 +186,8 @@ pub struct EpochInfo {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct JobInfo {
     pub job_id: String,
+    pub algorithm_id: String,
+    pub algorithm_version: String,
     pub epoch: u64,
     pub issued_at: u64,
     pub deadline: u64,
@@ -425,10 +329,42 @@ pub struct AnnInfo {
     pub preview: Option<std::sync::Arc<Vec<u8>>>,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+/// One hardware device reported to the pool. Every field except the id and
+/// hashrate is optional; `None` means the miner did not observe it.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct DeviceInfo {
+    pub id: String,
+    pub hashes_per_second: String,
+    pub kind: Option<String>,
+    pub model: Option<String>,
+    pub utilization_percent: Option<f64>,
+    pub temperature_c: Option<f64>,
+    pub power_w: Option<f64>,
+    pub fan_percent: Option<f64>,
+    pub fan_rpm: Option<u32>,
+    pub core_clock_mhz: Option<u32>,
+    pub memory_clock_mhz: Option<u32>,
+    pub memory_used_mb: Option<u32>,
+    pub memory_total_mb: Option<u32>,
+    pub threads: Option<u32>,
+}
+
+impl DeviceInfo {
+    /// `cpu`, `gpu`, or inferred from the id when the report omits `kind`.
+    pub fn kind_label(&self) -> &str {
+        match self.kind.as_deref() {
+            Some(kind) if !kind.is_empty() => kind,
+            _ if self.id.eq_ignore_ascii_case("cpu") || self.id.starts_with("cpu") => "cpu",
+            _ => "gpu",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct HashrateInfo {
     pub hashes_per_second: String,
     pub window_ms: u64,
+    pub devices: Vec<DeviceInfo>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -438,7 +374,7 @@ pub struct ErrorInfo {
     pub message: String,
 }
 
-/// Everything the shell and pages display, built from a mining snapshot.
+/// Everything the shell and page display, built from a mining snapshot.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct UiState {
     pub connection: ConnectionKind,
@@ -448,6 +384,8 @@ pub struct UiState {
     pub rig_source: String,
     pub rig_storage: Option<PathBuf>,
     pub endpoint: Option<String>,
+    /// Requested accounting mode, when the rig set one.
+    pub accounting_mode: Option<String>,
     pub device: String,
     pub session_id: Option<String>,
     pub capabilities: Vec<String>,
@@ -483,18 +421,17 @@ impl UiState {
     }
 }
 
-/// Where a page renders.
+/// Where the main page and its overlays render.
 ///
-/// The shell owns the app, theme, and state; a page only paints into `body`.
-/// The body is empty and sized before [`Page::render`] runs.
+/// The shell owns the app, theme, and state; a view only paints into `body`.
+/// The body is empty and sized before [`MainPage::render`] runs.
 pub struct PageCtx<'a> {
     pub app: &'a App,
     pub theme: &'a Theme,
-    /// Content width in cells, excluding the sidebar and padding.
+    /// Content width in cells, excluding the scrollbar and borders.
     pub width: u16,
-    /// Content height in cells, excluding header and footer.
+    /// Visible content height in cells, excluding header and footer.
     pub height: u16,
-    pub page: PageId,
     pub state: &'a UiState,
     pub config: &'a UiConfig,
     /// Commands accepted by the mining supervisor, when it is attached.
@@ -511,33 +448,28 @@ impl PageCtx<'_> {
     }
 }
 
-/// A route module.
-///
-/// Pages are constructed once, so a page may keep render-scoped state (such as
-/// rolling sparkline samples) in `self`. [`Page::render`] rebuilds its widgets
-/// into the body whenever the shell marks the frame dirty.
-pub trait Page {
-    fn id(&self) -> PageId;
-    fn render(&mut self, cx: &PageCtx<'_>, body: &View);
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn routes_cycle_and_keep_their_number_keys() {
-        assert_eq!(PageId::Dashboard.cycle(-1), PageId::Settings);
-        assert_eq!(PageId::Settings.cycle(1), PageId::Dashboard);
-        assert_eq!(PageId::from_number('3'), Some(PageId::Workers));
-        assert_eq!(PageId::from_number('7'), None);
-    }
-
-    #[test]
-    fn leader_letters_round_trip() {
-        for page in PageId::ALL {
-            assert_eq!(PageId::from_hotkey(page.hotkey()), Some(page));
-        }
+    fn device_kind_falls_back_to_the_id() {
+        let cpu = DeviceInfo {
+            id: "cpu".to_owned(),
+            ..DeviceInfo::default()
+        };
+        assert_eq!(cpu.kind_label(), "cpu");
+        let gpu = DeviceInfo {
+            id: "gpu1".to_owned(),
+            ..DeviceInfo::default()
+        };
+        assert_eq!(gpu.kind_label(), "gpu");
+        let explicit = DeviceInfo {
+            id: "nvidia0".to_owned(),
+            kind: Some("gpu".to_owned()),
+            ..DeviceInfo::default()
+        };
+        assert_eq!(explicit.kind_label(), "gpu");
     }
 
     #[test]

@@ -15,8 +15,8 @@ use mining::{
 use crate::UiConfig;
 use crate::pages::{
     AnnInfo, AnnNodeInfo, AnnState, AnnTreeInfo, ArtifactInfo, ArtifactState, BestInfo,
-    ConnectionKind, CreditInfo, EpochInfo, ErrorInfo, HashrateInfo, JobInfo, LogInfo, LogKind,
-    RunState, ScorerInfo, ScorerState, SharesInfo, UiState, VerdictRow, WorkerInfo,
+    ConnectionKind, CreditInfo, DeviceInfo, EpochInfo, ErrorInfo, HashrateInfo, JobInfo, LogInfo,
+    LogKind, RunState, ScorerInfo, ScorerState, SharesInfo, UiState, VerdictRow, WorkerInfo,
 };
 
 /// The UI's handle to the mining supervisor.
@@ -52,7 +52,7 @@ impl MiningFeed {
         latest
     }
 
-    /// Commands accepted by the supervisor, for pages that render controls.
+    /// Commands accepted by the supervisor, for views that render controls.
     pub fn commands(&self) -> Option<&Sender<MiningCommand>> {
         self.commands.as_ref()
     }
@@ -101,6 +101,7 @@ impl UiState {
             },
             rig_storage: config.rig_storage.clone(),
             endpoint: (!snapshot.endpoint.is_empty()).then(|| snapshot.endpoint.clone()),
+            accounting_mode: snapshot.accounting_mode.clone(),
             device: device_label(snapshot.device).to_owned(),
             session_id: snapshot.session_id.clone(),
             capabilities: snapshot.capabilities.clone(),
@@ -112,6 +113,26 @@ impl UiState {
             hashrate: snapshot.hashrate.as_ref().map(|hashrate| HashrateInfo {
                 hashes_per_second: hashrate.hashes_per_second.clone(),
                 window_ms: hashrate.window_ms,
+                devices: hashrate
+                    .devices
+                    .iter()
+                    .map(|device| DeviceInfo {
+                        id: device.id.clone(),
+                        hashes_per_second: device.hashes_per_second.clone(),
+                        kind: device.kind.clone(),
+                        model: device.model.clone(),
+                        utilization_percent: device.utilization_percent,
+                        temperature_c: device.temperature_c,
+                        power_w: device.power_w,
+                        fan_percent: device.fan_percent,
+                        fan_rpm: device.fan_rpm,
+                        core_clock_mhz: device.core_clock_mhz,
+                        memory_clock_mhz: device.memory_clock_mhz,
+                        memory_used_mb: device.memory_used_mb,
+                        memory_total_mb: device.memory_total_mb,
+                        threads: device.threads,
+                    })
+                    .collect(),
             }),
             epoch: snapshot.epoch.as_ref().map(epoch_info),
             job: snapshot.job.as_ref().map(job_info),
@@ -288,6 +309,8 @@ fn epoch_info(epoch: &mining::EpochView) -> EpochInfo {
 fn job_info(job: &mining::JobView) -> JobInfo {
     JobInfo {
         job_id: job.job_id.clone(),
+        algorithm_id: job.algorithm_id.clone(),
+        algorithm_version: job.algorithm_version.clone(),
         epoch: job.epoch,
         issued_at: job.issued_at,
         deadline: job.deadline,

@@ -57,7 +57,7 @@ pub struct Theme {
     /// Background of an inverse (selected) row.
     pub inverse_bg: Color,
     pub background: Color,
-    /// Raised surfaces: header, footer, sidebar, modal.
+    /// Raised surfaces: header, footer, modal.
     pub surface: Color,
     /// Use ASCII rules instead of box-drawing glyphs.
     pub ascii: bool,

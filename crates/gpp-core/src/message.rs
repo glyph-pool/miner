@@ -860,7 +860,7 @@ pub struct Credit {
 // hashrate
 // ---------------------------------------------------------------------------
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Hashrate {
     pub sampled_at: u64,
@@ -884,6 +884,10 @@ pub struct Hashrate {
     pub error_code: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error_message: Option<String>,
+    /// Optional advisory miner diagnostics. Every field is optional; a miner
+    /// omits what it cannot observe instead of sending a zero placeholder.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub details: Option<MinerDetails>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -894,12 +898,305 @@ pub struct HashrateShares {
     pub rejected: u64,
 }
 
+/// Diagnostic counters attached to a hashrate report. Advisory only: the pool
+/// never uses them for share validity or credit.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MinerDetails {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub algorithm: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub endpoint: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub uptime_seconds: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub attempts: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub candidates: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub best_score: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub shares: Option<MinerDetailsShares>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub job_deadline: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub phase: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pool_threshold: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub network_threshold: Option<String>,
+    /// Round-trip latency as a decimal-fraction string; GPP/1 forbids floats.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rtt_ms: Option<String>,
+}
+
+/// Per-stage share counters carried inside [`MinerDetails`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MinerDetailsShares {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inflight: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub queued: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stale: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duplicates: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_pending: Option<u64>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct MinerDetailsWire {
+    #[serde(default)]
+    algorithm: Option<String>,
+    #[serde(default)]
+    endpoint: Option<String>,
+    #[serde(default)]
+    uptime_seconds: Option<u64>,
+    #[serde(default)]
+    attempts: Option<u64>,
+    #[serde(default)]
+    candidates: Option<u64>,
+    #[serde(default)]
+    best_score: Option<String>,
+    #[serde(default)]
+    shares: Option<MinerDetailsShares>,
+    #[serde(default)]
+    job_deadline: Option<u64>,
+    #[serde(default)]
+    phase: Option<String>,
+    #[serde(default)]
+    pool_threshold: Option<String>,
+    #[serde(default)]
+    network_threshold: Option<String>,
+    #[serde(default)]
+    rtt_ms: Option<String>,
+}
+
+fn bounded_detail(value: &Option<String>, max: usize) -> Result<(), &'static str> {
+    match value {
+        Some(text) if text.is_empty() || text.len() > max => Err("detail field is out of range"),
+        _ => Ok(()),
+    }
+}
+
+impl<'de> Deserialize<'de> for MinerDetails {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let raw = MinerDetailsWire::deserialize(deserializer)?;
+        bounded_detail(&raw.algorithm, 128).map_err(de::Error::custom)?;
+        bounded_detail(&raw.endpoint, 256).map_err(de::Error::custom)?;
+        bounded_detail(&raw.pool_threshold, 78).map_err(de::Error::custom)?;
+        bounded_detail(&raw.network_threshold, 78).map_err(de::Error::custom)?;
+        if let Some(best_score) = &raw.best_score {
+            if !ids::is_decimal(best_score) {
+                return Err(de::Error::custom("bestScore must be a decimal string"));
+            }
+        }
+        if let Some(pool) = &raw.pool_threshold {
+            if !ids::is_decimal(pool) {
+                return Err(de::Error::custom("poolThreshold must be a decimal string"));
+            }
+        }
+        if let Some(network) = &raw.network_threshold {
+            if !ids::is_decimal(network) {
+                return Err(de::Error::custom(
+                    "networkThreshold must be a decimal string",
+                ));
+            }
+        }
+        if let Some(phase) = &raw.phase {
+            if !EPOCH_PHASES.contains(&phase.as_str()) {
+                return Err(de::Error::custom(
+                    "phase must be open, mining, closing or closed",
+                ));
+            }
+        }
+        if let Some(rtt_ms) = &raw.rtt_ms {
+            if !ids::is_decimal_fraction(rtt_ms) {
+                return Err(de::Error::custom("rttMs must be a decimal-fraction string"));
+            }
+        }
+        Ok(Self {
+            algorithm: raw.algorithm,
+            endpoint: raw.endpoint,
+            uptime_seconds: raw.uptime_seconds,
+            attempts: raw.attempts,
+            candidates: raw.candidates,
+            best_score: raw.best_score,
+            shares: raw.shares,
+            job_deadline: raw.job_deadline,
+            phase: raw.phase,
+            pool_threshold: raw.pool_threshold,
+            network_threshold: raw.network_threshold,
+            rtt_ms: raw.rtt_ms,
+        })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct HashrateDevice {
     pub id: String,
     #[serde(deserialize_with = "validate::decimal_fraction")]
     pub hashes_per_second: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "metric::percent"
+    )]
+    pub utilization_percent: Option<f64>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "metric::temperature"
+    )]
+    pub temperature_c: Option<f64>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "metric::watts"
+    )]
+    pub power_w: Option<f64>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "metric::percent"
+    )]
+    pub fan_percent: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fan_rpm: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub core_clock_mhz: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_clock_mhz: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_used_mb: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_total_mb: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub threads: Option<u32>,
+}
+
+/// GPP/1 forbids floats on the wire, so fractional hardware metrics travel as
+/// decimal-fraction strings. The typed fields stay `f64`; this module serializes
+/// them and reparses them on decode.
+mod metric {
+    use serde::de::Error as _;
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub(super) mod percent {
+        use super::*;
+
+        pub fn serialize<S: Serializer>(
+            value: &Option<f64>,
+            serializer: S,
+        ) -> Result<S::Ok, S::Error> {
+            super::serialize(value, serializer)
+        }
+
+        pub fn deserialize<'de, D: Deserializer<'de>>(
+            deserializer: D,
+        ) -> Result<Option<f64>, D::Error> {
+            super::deserialize(deserializer, Some(100.0))
+        }
+    }
+
+    pub(super) mod temperature {
+        use super::*;
+
+        pub fn serialize<S: Serializer>(
+            value: &Option<f64>,
+            serializer: S,
+        ) -> Result<S::Ok, S::Error> {
+            super::serialize(value, serializer)
+        }
+
+        pub fn deserialize<'de, D: Deserializer<'de>>(
+            deserializer: D,
+        ) -> Result<Option<f64>, D::Error> {
+            super::deserialize(deserializer, Some(200.0))
+        }
+    }
+
+    pub(super) mod watts {
+        use super::*;
+
+        pub fn serialize<S: Serializer>(
+            value: &Option<f64>,
+            serializer: S,
+        ) -> Result<S::Ok, S::Error> {
+            super::serialize(value, serializer)
+        }
+
+        pub fn deserialize<'de, D: Deserializer<'de>>(
+            deserializer: D,
+        ) -> Result<Option<f64>, D::Error> {
+            super::deserialize(deserializer, None)
+        }
+    }
+
+    fn serialize<S: Serializer>(value: &Option<f64>, serializer: S) -> Result<S::Ok, S::Error> {
+        match value {
+            Some(value) => serializer.serialize_str(&crate::message::metric_string(*value)),
+            None => serializer.serialize_none(),
+        }
+    }
+
+    fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+        maximum: Option<f64>,
+    ) -> Result<Option<f64>, D::Error> {
+        let Some(text) = Option::<String>::deserialize(deserializer)? else {
+            return Ok(None);
+        };
+        if !crate::ids::is_decimal_fraction(&text) {
+            return Err(D::Error::custom(
+                "hardware metric must be a decimal fraction string",
+            ));
+        }
+        let value: f64 = text
+            .parse()
+            .map_err(|_| D::Error::custom("hardware metric is not a number"))?;
+        if !value.is_finite() || value < 0.0 {
+            return Err(D::Error::custom(
+                "hardware metric must be a finite non-negative value",
+            ));
+        }
+        if maximum.is_some_and(|maximum| value > maximum) {
+            return Err(D::Error::custom("hardware metric is out of range"));
+        }
+        Ok(Some(value))
+    }
+}
+
+/// Canonical decimal-fraction text for a fractional hardware metric.
+pub fn metric_string(value: f64) -> String {
+    let value = if value.is_finite() && value > 0.0 {
+        value
+    } else {
+        0.0
+    };
+    let mut text = format!("{value:.6}");
+    while text.ends_with('0') {
+        text.pop();
+    }
+    if text.ends_with('.') {
+        text.pop();
+    }
+    if text.is_empty() {
+        "0".to_owned()
+    } else {
+        text
+    }
 }
 
 impl<'de> Deserialize<'de> for Hashrate {
@@ -931,6 +1228,8 @@ impl<'de> Deserialize<'de> for Hashrate {
             error_code: Option<String>,
             #[serde(default)]
             error_message: Option<String>,
+            #[serde(default)]
+            details: Option<MinerDetails>,
         }
         let raw = Raw::deserialize(deserializer)?;
         if raw.devices.len() > 16 {
@@ -942,6 +1241,18 @@ impl<'de> Deserialize<'de> for Hashrate {
             }
             if raw.devices[..index].iter().any(|seen| seen.id == device.id) {
                 return Err(de::Error::custom("device ids must be unique"));
+            }
+            if let Some(kind) = &device.kind {
+                if !matches!(kind.as_str(), "cpu" | "gpu") {
+                    return Err(de::Error::custom("device kind must be cpu or gpu"));
+                }
+            }
+            if let Some(model) = &device.model {
+                if model.is_empty() || model.len() > 128 {
+                    return Err(de::Error::custom(
+                        "device model must be 1..=128 bytes when present",
+                    ));
+                }
             }
         }
         if let Some(backend) = &raw.backend {
@@ -986,6 +1297,7 @@ impl<'de> Deserialize<'de> for Hashrate {
             state: raw.state,
             error_code: raw.error_code,
             error_message: raw.error_message,
+            details: raw.details,
         })
     }
 }
@@ -1237,5 +1549,153 @@ mod tests {
     fn integral_fields_reject_floats() {
         let ping = object(vec![("nonce", Value::F64(1.0))]);
         assert!(decode_payload::<Ping>(&ping).is_err());
+    }
+
+    fn hashrate_device(id: &str) -> HashrateDevice {
+        HashrateDevice {
+            id: id.to_owned(),
+            hashes_per_second: "123.4".to_owned(),
+            kind: Some("gpu".to_owned()),
+            model: Some("NVIDIA GeForce RTX 4090".to_owned()),
+            utilization_percent: Some(42.5),
+            temperature_c: Some(61.0),
+            power_w: Some(125.3),
+            fan_percent: Some(55.0),
+            fan_rpm: Some(1450),
+            core_clock_mhz: Some(2520),
+            memory_clock_mhz: Some(10501),
+            memory_used_mb: Some(2048),
+            memory_total_mb: Some(24576),
+            threads: None,
+        }
+    }
+
+    #[test]
+    fn hashrate_device_optional_fields_round_trip_as_canonical_strings() {
+        let hashrate = Hashrate {
+            sampled_at: 1_765_278_005_000,
+            window_ms: 5_000,
+            hashes_per_second: "123.4".to_owned(),
+            devices: vec![hashrate_device("gpu0")],
+            backend: Some("gpu".to_owned()),
+            threads: Some(1),
+            job_id: None,
+            shares: None,
+            state: Some("running".to_owned()),
+            error_code: None,
+            error_message: None,
+            details: None,
+        };
+
+        let value = serde_json::to_value(&hashrate).unwrap();
+        let device = &value["devices"][0];
+        assert_eq!(device["utilizationPercent"], "42.5");
+        assert_eq!(device["temperatureC"], "61");
+        assert_eq!(device["powerW"], "125.3");
+        assert_eq!(device["fanPercent"], "55");
+        assert_eq!(device["coreClockMhz"], 2520);
+        assert!(device.get("threads").is_none());
+
+        let decoded: Hashrate = serde_json::from_value(value).expect("decode round trip");
+        assert_eq!(decoded, hashrate);
+    }
+
+    #[test]
+    fn hashrate_device_rejects_invalid_metrics() {
+        let mut value = serde_json::json!({
+            "id": "gpu0",
+            "hashesPerSecond": "123.4",
+            "utilizationPercent": "142.5",
+        });
+        assert!(serde_json::from_value::<HashrateDevice>(value.clone()).is_err());
+
+        value["utilizationPercent"] = serde_json::json!(42.5);
+        assert!(serde_json::from_value::<HashrateDevice>(value).is_err());
+    }
+
+    fn miner_details() -> MinerDetails {
+        MinerDetails {
+            algorithm: Some("bpp9000/1.0.0".to_owned()),
+            endpoint: Some("wss://api.pool.glyphq.org/gpp/v1".to_owned()),
+            uptime_seconds: Some(3_600),
+            attempts: Some(123_456),
+            candidates: Some(12),
+            best_score: Some("4100".to_owned()),
+            shares: Some(MinerDetailsShares {
+                inflight: Some(1),
+                queued: Some(2),
+                stale: Some(0),
+                duplicates: Some(0),
+                provider_pending: Some(1),
+            }),
+            job_deadline: Some(1_765_389_600_000),
+            phase: Some("mining".to_owned()),
+            pool_threshold: Some("4350".to_owned()),
+            network_threshold: Some("3504".to_owned()),
+            rtt_ms: Some("42.5".to_owned()),
+        }
+    }
+
+    #[test]
+    fn hashrate_details_round_trip() {
+        let hashrate = Hashrate {
+            sampled_at: 1_765_278_005_000,
+            window_ms: 1_000,
+            hashes_per_second: "123.4".to_owned(),
+            devices: Vec::new(),
+            backend: Some("cpu".to_owned()),
+            threads: Some(8),
+            job_id: Some("01J0JOB".to_owned()),
+            shares: None,
+            state: Some("running".to_owned()),
+            error_code: None,
+            error_message: None,
+            details: Some(miner_details()),
+        };
+
+        let value = serde_json::to_value(&hashrate).unwrap();
+        let details = &value["details"];
+        assert_eq!(details["algorithm"], "bpp9000/1.0.0");
+        assert_eq!(details["bestScore"], "4100");
+        assert_eq!(details["shares"]["providerPending"], 1);
+        assert_eq!(details["rttMs"], "42.5");
+
+        let decoded: Hashrate = serde_json::from_value(value).expect("details round trip");
+        assert_eq!(decoded, hashrate);
+    }
+
+    #[test]
+    fn hashrate_details_omit_unknown_fields() {
+        let details = MinerDetails {
+            algorithm: None,
+            endpoint: None,
+            uptime_seconds: None,
+            attempts: None,
+            candidates: None,
+            best_score: None,
+            shares: None,
+            job_deadline: None,
+            phase: None,
+            pool_threshold: None,
+            network_threshold: None,
+            rtt_ms: None,
+        };
+        let value = serde_json::to_value(&details).unwrap();
+        assert_eq!(value, serde_json::json!({}));
+    }
+
+    #[test]
+    fn hashrate_details_reject_invalid_values() {
+        let mut details = serde_json::to_value(miner_details()).unwrap();
+        details["phase"] = serde_json::json!("paused");
+        assert!(serde_json::from_value::<MinerDetails>(details).is_err());
+
+        let mut details = serde_json::to_value(miner_details()).unwrap();
+        details["bestScore"] = serde_json::json!(4100);
+        assert!(serde_json::from_value::<MinerDetails>(details).is_err());
+
+        let mut details = serde_json::to_value(miner_details()).unwrap();
+        details["rttMs"] = serde_json::json!(42.5);
+        assert!(serde_json::from_value::<MinerDetails>(details).is_err());
     }
 }

@@ -17,18 +17,8 @@ pub const LOGO_ART: [&str; 8] = [
     "     @@         @@@@@   ",
     "                  @     ",
 ];
-/// Dashboard route.
-pub const DASHBOARD: &str = "▦";
-/// Mining route.
+/// Scoring marker used by the compact stat card.
 pub const MINING: &str = "◆";
-/// Workers route.
-pub const WORKERS: &str = "◇";
-/// ANN route.
-pub const ANN: &str = "▧";
-/// Payouts route.
-pub const PAYOUTS: &str = "◉";
-/// Settings route.
-pub const SETTINGS: &str = "◍";
 
 pub const CHECK: &str = "✓";
 pub const CROSS: &str = "✕";

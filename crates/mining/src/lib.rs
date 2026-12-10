@@ -11,6 +11,7 @@ use glyph_scorer::Device;
 
 mod artifact;
 mod engine;
+mod hardware;
 mod scorer;
 
 pub mod nonce;

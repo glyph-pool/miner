@@ -21,6 +21,8 @@ use crate::app::MiningFeed;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct UiConfig {
     pub api_url: String,
+    /// Configured GPP WebSocket origin; the session endpoint is the resolved one.
+    pub ws_url: String,
     pub config_path: PathBuf,
     pub version: String,
     pub channel: String,
@@ -33,6 +35,12 @@ pub struct UiConfig {
     pub accounting_mode: Option<String>,
     pub update_check: bool,
     pub threads: usize,
+    /// Configured device mode: `cpu`, `gpu`, or `auto`.
+    pub device: String,
+    /// Physical GPU index when this process is pinned to one lane.
+    pub lane: Option<u32>,
+    /// Explicit scorer shared-library path; `None` uses the bundled/search path.
+    pub scorer_path: Option<PathBuf>,
     /// A newer release discovered at startup, e.g. `v0.2.3 available`.
     pub update_available: Option<String>,
     /// `(key, source)` for each resolved config key, where source is `cli`,
@@ -44,6 +52,7 @@ impl Default for UiConfig {
     fn default() -> Self {
         Self {
             api_url: String::new(),
+            ws_url: String::new(),
             config_path: PathBuf::new(),
             version: env!("CARGO_PKG_VERSION").to_owned(),
             channel: "stable".to_owned(),
@@ -53,6 +62,9 @@ impl Default for UiConfig {
             accounting_mode: None,
             update_check: false,
             threads: 1,
+            device: "cpu".to_owned(),
+            lane: None,
+            scorer_path: None,
             update_available: None,
             sources: Vec::new(),
         }

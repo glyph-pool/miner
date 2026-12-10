@@ -272,9 +272,13 @@ fn ui_config(config: &Config, sources: &config::Sources, rig: &Rig) -> UiConfig 
     ui.rig_masked = Some(rig.masked.clone());
     ui.rig_source = rig.source.to_owned();
     ui.rig_storage = Some(rig.storage.clone());
+    ui.ws_url = config.ws_url.clone();
     ui.accounting_mode = config.accounting_mode.clone();
     ui.update_check = config.update_check;
     ui.threads = config.threads;
+    ui.device = config.device.clone();
+    ui.lane = config.lane;
+    ui.scorer_path = config.scorer_path.clone();
     ui.sources = sources
         .iter()
         .map(|(key, source)| (key.as_str().to_owned(), source.as_str().to_owned()))

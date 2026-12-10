@@ -1,331 +1,287 @@
-//! Settings page: where configuration came from, the scorer in use, the update
-//! channel, and the key map. Values are reported verbatim from the resolved
-//! config and the live snapshot; nothing is probed or invented here.
+//! `Ctrl+K` settings overlay: every resolved setting, its value, its source,
+//! and whether the command channel can change it at runtime.
+//!
+//! Only the accounting mode is mutable from here; the supervisor exposes it as
+//! [`mining::MiningCommand::SetMode`]. Everything else is read-only because
+//! changing it means editing the config file and restarting, which this overlay
+//! says explicitly instead of pretending.
 
 use opentui::prelude::*;
 
-use crate::icons;
-use crate::pages::{Page, PageCtx, PageId, ScorerState, Tone};
+use crate::UiConfig;
+use crate::pages::{MiningCommand, UiState};
 use crate::theme::Theme;
-use crate::widgets::{page_title, rule};
+use crate::widgets::fit;
 
-#[derive(Default)]
-pub struct SettingsPage;
+/// One settings row.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SettingRow {
+    pub label: &'static str,
+    pub value: String,
+    pub source: String,
+    pub editable: bool,
+}
 
-impl Page for SettingsPage {
-    fn id(&self) -> PageId {
-        PageId::Settings
+/// Overlay state owned by the shell.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SettingsOverlay {
+    pub open: bool,
+    pub selected: usize,
+}
+
+impl SettingsOverlay {
+    pub fn new() -> Self {
+        Self::default()
     }
 
-    fn render(&mut self, cx: &PageCtx<'_>, body: &View) {
-        let app = cx.app;
-        let theme = cx.theme;
-        let config = cx.config;
+    pub fn toggle(&mut self) {
+        self.open = !self.open;
+        self.selected = 0;
+    }
 
-        body.add(&page_title(
-            app,
-            theme,
-            cx.width,
-            "SETTINGS",
-            "runtime · release",
-        ));
-        body.add(&rule(app, theme, cx.width));
+    pub fn close(&mut self) {
+        self.open = false;
+    }
 
-        // ---- release ------------------------------------------------------
-        body.add(&line(
-            app,
-            theme,
-            vec![
-                format!(" {} ", icons::SETTINGS).fg(theme.accent),
-                "release    ".fg(theme.dim),
-                config.version.clone().fg(theme.fg),
-                "  · channel ".to_string().fg(theme.dim),
-                config.channel.clone().fg(theme.fg),
-                format!(" [{}]", source(cx, "channel")).fg(theme.muted),
-                "  · threads ".to_string().fg(theme.dim),
-                config.threads.to_string().fg(theme.fg),
-                " [threads]".to_string().fg(theme.muted),
-                "  · update check ".to_string().fg(theme.dim),
-                if config.update_check {
-                    "on".fg(theme.success)
-                } else {
-                    "off".fg(theme.muted)
-                },
-                format!(" [{}]", source(cx, "update_check")).fg(theme.muted),
-            ],
-        ));
-        if let Some(update) = config.update_available.as_deref() {
-            body.add(&line(
-                app,
-                theme,
-                vec![
-                    format!(" {:<10}", "").fg(theme.dim),
-                    "update available ".to_string().fg(theme.warning),
-                    update.to_string().fg(theme.fg),
-                ],
-            ));
+    /// Moves the selection within `len` rows, wrapping.
+    pub fn move_selection(&mut self, delta: isize, len: usize) {
+        if len == 0 {
+            self.selected = 0;
+            return;
         }
-        if cx.height >= 24 {
-            body.add(&line(
-                app,
-                theme,
-                vec![
-                    format!(" {:<10}", "").fg(theme.dim),
-                    "glyph-miner update installs the selected channel · no release check runs while disabled"
-                        .fg(theme.dim),
-                ],
-            ));
-        }
+        let len = len as isize;
+        self.selected = ((self.selected as isize + delta).rem_euclid(len)) as usize;
+    }
 
-        // ---- resolved config ---------------------------------------------
-        body.add(&rule(app, theme, cx.width));
-        body.add(&config_row(
-            app,
-            theme,
-            "api",
-            &config.api_url,
-            source(cx, "api_url"),
+    /// Every setting the miner offers, with provenance.
+    pub fn rows(&self, state: &UiState, config: &UiConfig) -> Vec<SettingRow> {
+        let mut rows = Vec::with_capacity(14);
+        rows.push(row(
+            "API URL",
+            non_empty(&config.api_url),
+            source(config, "api_url"),
+            false,
         ));
-        if cx.height >= 22
-            && let Some(endpoint) = cx.state.endpoint.as_deref()
-        {
-            body.add(&config_row(app, theme, "session", endpoint, "runtime"));
-        }
-        body.add(&config_row(
-            app,
-            theme,
-            "device",
-            &cx.state.scorer.device,
-            source(cx, "device"),
-        ));
-        let scorer_path = cx
-            .state
-            .scorer
-            .path
-            .clone()
-            .unwrap_or_else(|| "bundled beside the executable".to_owned());
-        body.add(&config_row(
-            app,
-            theme,
-            "scorer",
-            &scorer_path,
-            source(cx, "scorer_path"),
-        ));
-        if let Some(backend) = cx.state.scorer.backend.as_deref() {
-            body.add(&line(
-                app,
-                theme,
-                vec![
-                    format!(" {:<10}", "").fg(theme.dim),
-                    format!("backend {backend}").fg(theme.fg),
-                    cx.state
-                        .scorer
-                        .abi
-                        .map(|abi| format!("  · abi {abi}").fg(theme.muted))
-                        .unwrap_or_else(|| Span::raw("")),
-                    cx.state
-                        .scorer
-                        .version
-                        .as_ref()
-                        .map(|version| format!("  · v{version}").fg(theme.muted))
-                        .unwrap_or_else(|| Span::raw("")),
-                ],
-            ));
-        }
-        body.add(&config_row(
-            app,
-            theme,
-            "mode",
-            cx.config
-                .accounting_mode
-                .as_deref()
-                .unwrap_or("pool default"),
-            source(cx, "accounting_mode"),
-        ));
-        body.add(&line(
-            app,
-            theme,
-            vec![
-                format!(" {:<10}", "config").fg(theme.dim),
-                config.config_path.display().to_string().fg(theme.fg),
-                match config
-                    .sources
-                    .iter()
-                    .filter(|(_, value)| value == "file")
-                    .count()
-                {
-                    0 => "  · no file values".fg(theme.dim),
-                    count => format!("  · {count} file value(s)").fg(theme.muted),
-                },
-            ],
-        ));
-        if cx.state.scorer.device != "cpu" {
-            body.add(&line(
-                app,
-                theme,
-                vec![
-                    format!(" {} ", icons::WARN).fg(theme.warning),
-                    "GPU scoring is not implemented; gpu/auto mining fails closed"
-                        .fg(theme.warning),
-                ],
-            ));
-        }
-
-        // ---- identity -----------------------------------------------------
-        body.add(&rule(app, theme, cx.width));
-        body.add(&line(
-            app,
-            theme,
-            vec![
-                format!(" {:<10}", "rig").fg(theme.dim),
-                cx.state
-                    .rig_masked
-                    .clone()
-                    .unwrap_or_else(|| "not configured".to_owned())
-                    .fg(if cx.state.rig_masked.is_some() {
-                        theme.fg
-                    } else {
-                        theme.warning
-                    }),
-                format!("  [{}]", cx.state.rig_source).fg(theme.muted),
-            ],
-        ));
-        body.add(&line(
-            app,
-            theme,
-            vec![
-                format!(" {:<10}", "storage").fg(theme.dim),
-                cx.config
-                    .rig_storage
-                    .as_ref()
-                    .map(|path| path.display().to_string())
-                    .unwrap_or_else(|| "—".to_owned())
-                    .fg(theme.muted),
-                "  · mode 0600".fg(theme.dim),
-            ],
-        ));
-        if cx.height >= 28 {
-            body.add(&line(
-                app,
-                theme,
-                vec![
-                    format!(" {:<10}", "").fg(theme.dim),
-                    "the Rig ID is masked here and never written to logs or terminal output"
-                        .fg(theme.dim),
-                ],
-            ));
-        }
-
-        // ---- scorer runtime ----------------------------------------------
-        body.add(&rule(app, theme, cx.width));
-        let (label, tone) = match cx.state.scorer.state {
-            ScorerState::Idle => ("idle", Tone::Muted),
-            ScorerState::Loading => ("loading", Tone::Accent),
-            ScorerState::Ready => ("ready", Tone::Success),
-            ScorerState::Unavailable => ("unavailable", Tone::Warning),
-        };
-        body.add(&line(
-            app,
-            theme,
-            vec![
-                format!(" {:<10}", "scorer").fg(theme.dim),
-                format!("{} {label}", icons::DOT).fg(tone.color(theme)),
-                if cx.state.scorer.state == ScorerState::Unavailable {
-                    "  · jobs cannot be scored until a library loads".fg(theme.warning)
-                } else {
-                    Span::raw("")
-                },
-            ],
-        ));
-        if let Some(error) = cx.state.scorer.error.as_deref() {
-            body.add(&line(
-                app,
-                theme,
-                vec![
-                    format!(" {:<10}", "").fg(theme.dim),
-                    format!("{} {error}", icons::WARN).fg(theme.error),
-                ],
-            ));
-        }
-
-        // ---- key map ------------------------------------------------------
-        body.add(&rule(app, theme, cx.width));
-        body.add(&line(
-            app,
-            theme,
-            vec![
-                format!(" {} ", icons::PROMPT).fg(theme.dim),
-                "keymap".fg(theme.muted),
-            ],
-        ));
-        if crate::shell::KEY_HINTS.is_empty() {
-            body.add(&line(
-                app,
-                theme,
-                vec![
-                    format!(" {:<10}", "").fg(theme.dim),
-                    "no key hints are registered".fg(theme.dim),
-                ],
-            ));
+        let (ws, ws_source) = if !config.ws_url.is_empty() {
+            (config.ws_url.clone(), source(config, "ws_url"))
         } else {
-            let rows = keymap_rows(cx.width, crate::shell::KEY_HINTS);
-            let budget = (cx.height as usize)
-                .saturating_sub(18)
-                .max(1)
-                .min(rows.len().max(1));
-            for row in rows.iter().take(budget) {
-                body.add(&line(app, theme, vec![format!("  {row}").fg(theme.fg)]));
-            }
-            if rows.len() > budget {
-                body.add(&line(
-                    app,
-                    theme,
-                    vec![
-                        format!("  {} ", icons::ELLIPSIS).fg(theme.dim),
-                        format!(
-                            "{} more · press ? for the full key map",
-                            rows.len() - budget
-                        )
-                        .fg(theme.dim),
-                    ],
-                ));
-            }
-        }
+            (
+                state.endpoint.clone().unwrap_or_else(|| "—".to_owned()),
+                "runtime".to_owned(),
+            )
+        };
+        rows.push(row("WS URL", ws, ws_source, false));
+        rows.push(row(
+            "RIG ID",
+            state
+                .rig_masked
+                .clone()
+                .unwrap_or_else(|| "not configured".to_owned()),
+            state.rig_source.clone(),
+            false,
+        ));
+        let device = if config.device.is_empty() {
+            state.device.clone()
+        } else {
+            config.device.clone()
+        };
+        rows.push(row("DEVICE", device, source(config, "device"), false));
+        rows.push(row(
+            "THREADS",
+            config.threads.to_string(),
+            source(config, "threads"),
+            false,
+        ));
+        rows.push(row(
+            "LANE",
+            config
+                .lane
+                .map(|lane| lane.to_string())
+                .unwrap_or_else(|| "all".to_owned()),
+            "lane".to_owned(),
+            false,
+        ));
+        rows.push(row(
+            "ACCOUNTING MODE",
+            state
+                .accounting_mode
+                .clone()
+                .or_else(|| config.accounting_mode.clone())
+                .unwrap_or_else(|| "pool default".to_owned()),
+            source(config, "accounting_mode"),
+            true,
+        ));
+        rows.push(row(
+            "CHANNEL",
+            non_empty(&config.channel),
+            source(config, "channel"),
+            false,
+        ));
+        rows.push(row(
+            "AUTO-UPDATE",
+            if config.update_check { "notify" } else { "off" }.to_owned(),
+            source(config, "update_check"),
+            false,
+        ));
+        let (scorer, scorer_source) = match config.scorer_path.as_ref() {
+            Some(path) => (path.display().to_string(), source(config, "scorer_path")),
+            None => match state.scorer.path.clone() {
+                Some(path) => (path, "runtime".to_owned()),
+                None => (
+                    "bundled beside the executable".to_owned(),
+                    source(config, "scorer_path"),
+                ),
+            },
+        };
+        rows.push(row("SCORER PATH", scorer, scorer_source, false));
+        rows.push(row(
+            "CONFIG PATH",
+            config.config_path.display().to_string(),
+            "config".to_owned(),
+            false,
+        ));
+        rows.push(row(
+            "CREDENTIALS PATH",
+            config
+                .rig_storage
+                .as_ref()
+                .map(|path| path.display().to_string())
+                .unwrap_or_else(|| "—".to_owned()),
+            source(config, "rig_id"),
+            false,
+        ));
+        rows.push(row(
+            "VERSION",
+            config.version.clone(),
+            "build".to_owned(),
+            false,
+        ));
+        let update = if !config.update_check {
+            "disabled".to_owned()
+        } else {
+            config
+                .update_available
+                .clone()
+                .unwrap_or_else(|| "no update at startup".to_owned())
+        };
+        rows.push(row("UPDATE CHECK", update, "runtime".to_owned(), false));
+        rows
+    }
 
-        if let Some(error) = cx.state.errors.last() {
-            body.add(&rule(app, theme, cx.width));
-            body.add(&line(
-                app,
-                theme,
-                vec![
-                    format!(" {} ", icons::WARN).fg(theme.error),
-                    format!("{} · {}", error.code, error.message).fg(theme.error),
-                ],
-            ));
+    /// The command `enter` sends for the selected row, if the command channel
+    /// supports changing it.
+    pub fn activate(&self, state: &UiState, config: &UiConfig) -> Option<MiningCommand> {
+        let rows = self.rows(state, config);
+        let row = rows.get(self.selected)?;
+        if !row.editable {
+            return None;
         }
+        let current = state
+            .accounting_mode
+            .as_deref()
+            .or(config.accounting_mode.as_deref());
+        Some(match current {
+            Some("solo") => MiningCommand::SetMode(Some("pplns".to_owned())),
+            Some("pplns") => MiningCommand::SetMode(None),
+            _ => MiningCommand::SetMode(Some("solo".to_owned())),
+        })
+    }
+
+    /// Overlay body spans, each row exactly `inner_width` cells wide so the
+    /// selection highlight covers the line.
+    pub fn content(
+        &self,
+        theme: &Theme,
+        state: &UiState,
+        config: &UiConfig,
+        inner_width: u16,
+    ) -> Vec<Span<'static>> {
+        let width = usize::from(inner_width).max(40);
+        let label_width = 16;
+        let source_width = 10;
+        let access_width = 9;
+        let gaps = 3;
+        let value_width = width
+            .saturating_sub(label_width + source_width + access_width + gaps)
+            .max(8);
+        let mut spans = Vec::with_capacity(64);
+        let header = format!(
+            "{} {} {} {}",
+            fit("setting", label_width),
+            fit("value", value_width),
+            fit("source", source_width),
+            fit("access", access_width),
+        );
+        spans.push(header.fg(theme.dim));
+        spans.push(Span::raw("\n"));
+
+        for (index, row) in self.rows(state, config).iter().enumerate() {
+            if index > 0 {
+                spans.push(Span::raw("\n"));
+            }
+            let selected = self.open && index == self.selected;
+            let line = format!(
+                "{} {} {} {}",
+                fit(row.label, label_width),
+                fit(&row.value, value_width),
+                fit(&row.source, source_width),
+                fit(
+                    if row.editable { "edit" } else { "read-only" },
+                    access_width
+                ),
+            );
+            if selected {
+                spans.push(line.fg(theme.inverse_fg).bg(theme.inverse_bg));
+            } else {
+                let mut styled = line.fg(if row.editable { theme.fg } else { theme.muted });
+                if row.editable {
+                    styled = styled.bold();
+                }
+                spans.push(styled);
+            }
+        }
+        spans.push(Span::raw("\n"));
+        spans.push("↑↓ select · enter toggles mode · esc closes · others read-only".fg(theme.dim));
+        spans
     }
 }
 
-fn config_row(app: &opentui::App, theme: &Theme, label: &str, value: &str, source: &str) -> Text {
-    line(
-        app,
-        theme,
-        vec![
-            format!(" {label:<10}").fg(theme.dim),
-            value.to_owned().fg(theme.fg),
-            format!("  [{source}]").fg(theme.muted),
-        ],
-    )
+fn row(
+    label: &'static str,
+    value: impl Into<String>,
+    source: impl Into<String>,
+    editable: bool,
+) -> SettingRow {
+    SettingRow {
+        label,
+        value: value.into(),
+        source: source.into(),
+        editable,
+    }
 }
 
-/// Looks up a source label case-insensitively, accepting snake_case or camelCase.
-fn source<'a>(cx: &'a PageCtx<'_>, key: &str) -> &'a str {
-    cx.config
+fn non_empty(value: &str) -> String {
+    if value.is_empty() {
+        "—".to_owned()
+    } else {
+        value.to_owned()
+    }
+}
+
+/// Source attribution for a config key, case- and separator-insensitive.
+fn source(config: &UiConfig, key: &str) -> String {
+    config
         .sources
         .iter()
         .find(|(name, _)| names_match(name, key))
-        .map(|(_, value)| value.as_str())
-        .unwrap_or("runtime")
+        .map(|(_, source)| source.clone())
+        .unwrap_or_else(|| {
+            if key == "config" {
+                "runtime".to_owned()
+            } else {
+                "default".to_owned()
+            }
+        })
 }
 
 fn names_match(candidate: &str, key: &str) -> bool {
@@ -339,59 +295,100 @@ fn names_match(candidate: &str, key: &str) -> bool {
     normalize(candidate) == normalize(key)
 }
 
-/// Packs key hints into at most two columns so the map stays inside 80 columns.
-fn keymap_rows(width: u16, hints: &[(&str, &str)]) -> Vec<String> {
-    let columns = if width >= 140 { 3 } else { 2 };
-    let column_width = (width as usize / columns).max(20);
-    hints
-        .chunks(columns)
-        .map(|chunk| {
-            chunk
-                .iter()
-                .map(|(key, action)| {
-                    let entry = format!("{key:<7}{action}");
-                    truncate(&entry, column_width.saturating_sub(3))
-                })
-                .collect::<Vec<_>>()
-                .join(" · ")
-        })
-        .collect()
-}
-
-fn truncate(value: &str, max: usize) -> String {
-    if value.chars().count() <= max {
-        return value.to_owned();
-    }
-    let mut out: String = value.chars().take(max.saturating_sub(1)).collect();
-    out.push('…');
-    out
-}
-
-fn line(app: &opentui::App, _theme: &Theme, spans: Vec<Span<'static>>) -> Text {
-    Text::new(app, spans)
-        .truncate(true)
-        .wrap(WrapMode::None)
-        .height(1)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    fn config() -> UiConfig {
+        UiConfig {
+            api_url: "https://api.test".to_owned(),
+            ws_url: "wss://ws.test/gpp".to_owned(),
+            config_path: std::path::PathBuf::from("/tmp/config.toml"),
+            rig_storage: Some(std::path::PathBuf::from("/tmp/credentials")),
+            accounting_mode: Some("solo".to_owned()),
+            threads: 4,
+            device: "cpu".to_owned(),
+            lane: Some(1),
+            channel: "beta".to_owned(),
+            update_check: true,
+            ..UiConfig::default()
+        }
+    }
+
     #[test]
-    fn keymap_packs_two_columns() {
-        let rows = keymap_rows(80, &[("q", "quit"), ("r", "refresh"), ("?", "keys")]);
-        assert_eq!(rows.len(), 2);
-        assert!(rows[0].contains("quit"));
-        assert!(rows[0].contains("refresh"));
-        assert!(rows[1].contains("keys"));
+    fn every_setting_is_listed_with_a_value_and_source() {
+        let overlay = SettingsOverlay::new();
+        let state = UiState {
+            rig_masked: Some("abcd…wxyz".to_owned()),
+            rig_source: "file".to_owned(),
+            ..UiState::default()
+        };
+        let rows = overlay.rows(&state, &config());
+        let labels: Vec<&str> = rows.iter().map(|row| row.label).collect();
+        for expected in [
+            "API URL",
+            "WS URL",
+            "RIG ID",
+            "DEVICE",
+            "THREADS",
+            "LANE",
+            "ACCOUNTING MODE",
+            "CHANNEL",
+            "AUTO-UPDATE",
+            "SCORER PATH",
+            "CONFIG PATH",
+            "CREDENTIALS PATH",
+            "VERSION",
+            "UPDATE CHECK",
+        ] {
+            assert!(labels.contains(&expected), "missing {expected}: {labels:?}");
+        }
+        assert!(rows.iter().all(|row| !row.value.is_empty()));
+        assert!(rows.iter().all(|row| !row.source.is_empty()));
+        assert_eq!(rows.iter().filter(|row| row.editable).count(), 1);
+        assert_eq!(
+            rows.iter()
+                .find(|row| row.label == "ACCOUNTING MODE")
+                .map(|row| row.value.as_str()),
+            Some("solo")
+        );
+    }
+
+    #[test]
+    fn activate_only_changes_the_accounting_mode() {
+        let overlay = SettingsOverlay {
+            open: true,
+            selected: 0,
+        };
+        assert_eq!(overlay.activate(&UiState::default(), &config()), None);
+        let rows = overlay.rows(&UiState::default(), &config());
+        let index = rows
+            .iter()
+            .position(|row| row.label == "ACCOUNTING MODE")
+            .unwrap();
+        let overlay = SettingsOverlay {
+            open: true,
+            selected: index,
+        };
+        assert_eq!(
+            overlay.activate(&UiState::default(), &config()),
+            Some(MiningCommand::SetMode(Some("pplns".to_owned())))
+        );
+    }
+
+    #[test]
+    fn selection_wraps() {
+        let mut overlay = SettingsOverlay::new();
+        overlay.move_selection(-1, 14);
+        assert_eq!(overlay.selected, 13);
+        overlay.move_selection(1, 14);
+        assert_eq!(overlay.selected, 0);
     }
 
     #[test]
     fn source_names_accept_both_styles() {
         assert!(names_match("update_check", "updateCheck"));
         assert!(names_match("api_url", "API_URL"));
-        assert!(names_match("accounting-mode", "accountingMode"));
         assert!(!names_match("api_url", "ws_url"));
     }
 }

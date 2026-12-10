@@ -15,6 +15,7 @@ use tokio::sync::mpsc;
 
 use crate::MiningConfig;
 use crate::artifact::{TASK_WINDOW_WIDTH, TaskDescriptor, load_verified_task_artifact};
+use crate::hardware::HardwareSampler;
 use crate::nonce::parse_nonce_bound;
 use crate::scorer::{ScoredCandidate, ScorerEvent, ScorerTask, spawn_scorer};
 use crate::share_state::{PendingShareRecord, ShareStateStore};
@@ -155,6 +156,7 @@ pub(crate) struct Session {
     pending_records: VecDeque<String>,
     store: Option<ShareStateStore>,
     hashrate_baseline: Option<(u64, u64)>,
+    hardware: HardwareSampler,
 }
 
 impl Session {
@@ -165,6 +167,7 @@ impl Session {
         let endpoint = gpp_endpoint(&config.ws_url);
         let mut snapshot =
             MiningSnapshot::initial(rig_configured, mask_rig_id(rig_id), endpoint, device);
+        snapshot.accounting_mode = config.accounting_mode.clone();
         snapshot.updated_at = at;
 
         let store = config.share_state_path.clone().map(ShareStateStore::new);
@@ -187,6 +190,7 @@ impl Session {
             pending_records: VecDeque::new(),
             store,
             hashrate_baseline: None,
+            hardware: HardwareSampler::new(),
         };
         session.snapshot.scorer.library_path = session
             .library_paths
@@ -320,6 +324,7 @@ impl Session {
     pub(crate) fn set_mode(&mut self, mode: Option<String>, at: u64) -> Vec<Action> {
         // Accounting mode is a client-handshake field; adopting it requires a
         // fresh session.
+        self.snapshot.accounting_mode = mode.clone();
         self.touch(at);
         vec![Action::SetMode(mode)]
     }
@@ -494,6 +499,8 @@ impl Session {
 
         let job_view = JobView {
             job_id: job.job_id.clone(),
+            algorithm_id: job.algorithm.id.clone(),
+            algorithm_version: job.algorithm.version.clone(),
             epoch: job.epoch,
             issued_at: job.issued_at,
             deadline: job.deadline,
@@ -1170,6 +1177,41 @@ impl Session {
         vec![Action::StopWorker]
     }
 
+    /// Advisory diagnostics for the current tick. Source values come from the
+    /// live snapshot; a field whose source is absent stays `None` instead of a
+    /// fabricated zero.
+    fn miner_details(&self, at: u64) -> gpp_core::MinerDetails {
+        let snapshot = &self.snapshot;
+        let job = snapshot.job.as_ref();
+        let shares = &snapshot.shares;
+        gpp_core::MinerDetails {
+            algorithm: job.map(|job| format!("{}/{}", job.algorithm_id, job.algorithm_version)),
+            endpoint: Some(snapshot.endpoint.clone()).filter(|endpoint| !endpoint.is_empty()),
+            uptime_seconds: snapshot
+                .connected_since
+                .map(|since| at.saturating_sub(since) / 1_000),
+            attempts: Some(snapshot.worker.attempts),
+            candidates: Some(snapshot.worker.candidates),
+            best_score: snapshot
+                .worker
+                .best
+                .as_ref()
+                .map(|best| best.score.to_string()),
+            shares: Some(gpp_core::MinerDetailsShares {
+                inflight: Some(shares.inflight),
+                queued: Some(shares.queued),
+                stale: Some(shares.stale),
+                duplicates: Some(shares.duplicates),
+                provider_pending: Some(shares.provider_pending),
+            }),
+            job_deadline: job.map(|job| job.deadline),
+            phase: snapshot.epoch.as_ref().map(|epoch| epoch.phase.clone()),
+            pool_threshold: job.map(|job| job.thresholds.pool.clone()),
+            network_threshold: job.map(|job| job.thresholds.network.clone()),
+            rtt_ms: snapshot.rtt_ms.map(gpp_core::message::metric_string),
+        }
+    }
+
     pub(crate) fn on_hashrate_tick(&mut self, at: u64) -> Option<Command> {
         if self.stopped || !self.started || !self.client_ready {
             return None;
@@ -1191,12 +1233,22 @@ impl Session {
                 ),
                 None => ("idle", None, None),
             };
+            let devices = self.hardware.devices(self.device, "0.0");
+            self.snapshot.hashrate = Some(crate::view::HashrateView {
+                sampled_at: at,
+                window_ms: 1_000,
+                hashes_per_second: "0.0".to_owned(),
+                devices: devices
+                    .iter()
+                    .map(crate::view::HashrateDeviceView::from)
+                    .collect(),
+            });
             self.touch(at);
             return Some(Command::Hashrate(gpp_core::Hashrate {
                 sampled_at: at,
                 window_ms: 1_000,
                 hashes_per_second: "0.0".to_owned(),
-                devices: Vec::new(),
+                devices,
                 backend: Some(self.device.as_str().to_owned()),
                 threads: Some(self.threads.min(256) as u16),
                 job_id: self.snapshot.job.as_ref().map(|job| job.job_id.clone()),
@@ -1208,6 +1260,7 @@ impl Session {
                 state: Some(state.to_owned()),
                 error_code,
                 error_message,
+                details: Some(self.miner_details(at)),
             }));
         }
         let attempts = self.snapshot.worker.attempts;
@@ -1228,20 +1281,22 @@ impl Session {
                 let window_ms = elapsed.min(3_600_000);
                 let per_second = format!("{:.1}", delta as f64 / (elapsed as f64 / 1000.0));
                 self.hashrate_baseline = Some((attempts, at));
+                let devices = self.hardware.devices(self.device, &per_second);
                 self.snapshot.hashrate = Some(crate::view::HashrateView {
                     sampled_at: at,
                     window_ms,
                     hashes_per_second: per_second.clone(),
+                    devices: devices
+                        .iter()
+                        .map(crate::view::HashrateDeviceView::from)
+                        .collect(),
                 });
                 self.touch(at);
                 Some(Command::Hashrate(gpp_core::Hashrate {
                     sampled_at: at,
                     window_ms,
                     hashes_per_second: per_second.clone(),
-                    devices: vec![gpp_core::HashrateDevice {
-                        id: "cpu".to_owned(),
-                        hashes_per_second: per_second,
-                    }],
+                    devices,
                     backend: Some(self.device.as_str().to_owned()),
                     threads: Some(self.threads.min(256) as u16),
                     job_id: self.snapshot.job.as_ref().map(|job| job.job_id.clone()),
@@ -1253,6 +1308,7 @@ impl Session {
                     state: Some("running".to_owned()),
                     error_code: None,
                     error_message: None,
+                    details: Some(self.miner_details(at)),
                 }))
             }
         }

@@ -1,11 +1,11 @@
-//! The OpenTUI shell: header, sidebar, page body, footer, and overlays.
+//! The OpenTUI shell: one main page, a fixed header, a bottom log, a footer,
+//! and the `Ctrl+K` settings overlay.
 //!
-//! Only this module (and the pages it hands a body view to) touches widgets.
-//! The mining supervisor is polled on a timer; the UI thread never blocks on
-//! the network, the scorer, or a channel.
+//! Only this module touches chrome widgets. The mining supervisor is polled on
+//! a timer; the UI thread never blocks on the network, the scorer, or a channel.
 
 use std::cell::RefCell;
-use std::rc::{Rc, Weak};
+use std::rc::Rc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use opentui::prelude::*;
@@ -13,39 +13,37 @@ use opentui::prelude::*;
 use crate::UiConfig;
 use crate::app::MiningFeed;
 use crate::icons;
-use crate::pages::UiState;
-use crate::pages::{
-    AnnPage, DashboardPage, MiningPage, Page, PageCtx, PageId, PayoutsPage, SettingsPage,
-    WorkersPage,
-};
+use crate::pages::{LogKind, MainPage, PageCtx, SettingsOverlay, UiState};
 use crate::theme::{Theme, Tone};
 
 /// Below this the shell shows a size gate instead of a cramped layout.
 pub const MIN_WIDTH: u16 = 80;
 pub const MIN_HEIGHT: u16 = 24;
 
-/// Global key hints shown in the footer and documented in Settings.
+/// Global key hints shown in the footer, help, and settings overlay.
 pub const KEY_HINTS: &[(&str, &str)] = &[
-    ("1-6", "pages"),
-    ("[ ]", "prev/next"),
-    ("g", "jump"),
+    ("ctrl+k", "settings"),
+    ("↑↓", "scroll"),
+    ("pgup/pgdn", "page"),
     ("r", "refresh"),
     ("R", "reconnect"),
+    ("space", "pause/resume"),
     ("?", "keys"),
     ("q", "quit"),
 ];
 
 /// The subset that fits one footer line at the minimum width.
 const FOOTER_HINTS: &[(&str, &str)] = &[
-    ("1-6", "pages"),
-    ("[ ]", "cycle"),
+    ("ctrl+k", "settings"),
     ("r", "refresh"),
     ("R", "reconnect"),
     ("?", "keys"),
     ("q", "quit"),
 ];
+
 const POLL_INTERVAL: Duration = Duration::from_millis(250);
-const LEADER_TIMEOUT: Duration = Duration::from_millis(750);
+const LOG_LINES: usize = 5;
+const SETTINGS_WIDTH: u16 = 76;
 
 /// Builds the app, installs handlers, and runs until quit.
 pub(crate) fn run(config: UiConfig, feed: MiningFeed) -> anyhow::Result<()> {
@@ -55,14 +53,20 @@ pub(crate) fn run(config: UiConfig, feed: MiningFeed) -> anyhow::Result<()> {
         .with_title("glyph-miner");
     let app = App::new(options)?;
     let shell = Rc::new(RefCell::new(Shell::new(&app, config, feed)));
-    let weak = Rc::downgrade(&shell);
-    shell.borrow().install_nav(&app, weak.clone());
+    install(&app, &shell);
+    app.run()?;
+    Ok(())
+}
 
-    app.on_key({
+/// Installs the shell's key, resize, and timer handlers. Shared with tests so
+/// the real key path is exercised.
+fn install(app: &App, shell: &Rc<RefCell<Shell>>) {
+    let weak = Rc::downgrade(shell);
+    app.on_key_capture({
         let weak = weak.clone();
         move |cx, key| {
             if let Some(shell) = weak.upgrade() {
-                shell.borrow_mut().handle_key(cx, key, &weak);
+                shell.borrow_mut().handle_key(cx, key);
             }
         }
     });
@@ -82,32 +86,30 @@ pub(crate) fn run(config: UiConfig, feed: MiningFeed) -> anyhow::Result<()> {
             }
         }
     });
-    app.run()?;
-    Ok(())
 }
 
 struct Shell {
     config: UiConfig,
     theme: Theme,
-    pages: Vec<Box<dyn Page>>,
     feed: MiningFeed,
     state: UiState,
-    page: PageId,
-    spinner: usize,
+    page: MainPage,
+    settings: SettingsOverlay,
     clock: String,
     show_help: bool,
     confirm_quit: bool,
-    leader: bool,
     dirty: bool,
     // Widgets.
     main: View,
     header_left: Text,
     header_right: Text,
-    nav: Vec<Text>,
-    body: View,
+    header_identity: Text,
+    scroll: ScrollBox,
     log_lines: Vec<Text>,
     status: Text,
     hints: Text,
+    settings_root: View,
+    settings_text: Text,
     help: View,
     quit: View,
     quit_text: Text,
@@ -122,10 +124,10 @@ impl Shell {
         let clock = utc_hms();
         app.root().bg(theme.background);
 
-        // Header: brand and breadcrumb left, connection/epoch/clock right.
+        // Header: brand, mode/algorithm/network, then the compact identity line.
         let header_left = text_line(app).grow(1.0);
         let header_right = text_line(app).shrink(0.0);
-        let header = View::new(app)
+        let header_top = View::new(app)
             .row()
             .height(1)
             .shrink(0.0)
@@ -133,53 +135,32 @@ impl Shell {
             .padding_x(1)
             .child(&header_left)
             .child(&header_right);
-
-        // Centered navigation. The page body and log panel share the same
-        // max width so the eye follows one column instead of a sidebar.
-        let nav_row = View::new(app)
+        let header_identity = text_line(app);
+        let header_bottom = View::new(app)
             .row()
-            .width(Length::Percent(100.0))
             .height(1)
             .shrink(0.0)
-            .justify(Justify::Center)
-            .gap(1)
-            .bg(theme.surface);
-        let mut nav = Vec::with_capacity(PageId::ALL.len());
-        for page in PageId::ALL {
-            let item = Text::new(app, format!(" {} {}", page.icon(), page.label()))
-                .wrap(WrapMode::None)
-                .truncate(true)
-                .height(1);
-            nav_row.add(&item);
-            nav.push(item);
-        }
-
-        // Content column, centered and width-bounded.
-        let body = View::new(app)
+            .bg(theme.surface)
+            .padding_x(1)
+            .child(&header_identity);
+        let header = View::new(app)
             .column()
-            .grow(1.0)
-            .padding_edge(Edge::Top, 1)
-            .overflow(Overflow::Hidden);
-        let content = View::new(app)
-            .column()
-            .width(Length::Percent(90.0))
-            .max_width(110)
-            .grow(1.0)
-            .overflow(Overflow::Hidden)
-            .child(&body);
-        let middle = View::new(app)
-            .row()
-            .grow(1.0)
-            .justify(Justify::Center)
-            .overflow(Overflow::Hidden)
-            .child(&content);
+            .height(2)
+            .shrink(0.0)
+            .child(&header_top)
+            .child(&header_bottom);
 
-        // Recent events, newest first. This is the only place the shell writes
-        // free-form diagnostics; pages stay focused on their own data.
+        // One scrolling body. Cards keep their natural height; only the
+        // viewport clips, and the scrollbar appears only when content overflows.
+        let scroll = ScrollBox::new(app)
+            .grow(1.0)
+            .scrollbars(true)
+            .vertical_scrollbar_always(false);
+
+        // Recent events, newest first, monochrome.
         let log_panel = View::new(app)
             .column()
-            .width(Length::Percent(90.0))
-            .max_width(110)
+            .width(Length::Percent(100.0))
             .height(7)
             .shrink(0.0)
             .bg(theme.surface)
@@ -193,18 +174,12 @@ impl Shell {
                 .wrap(WrapMode::None)
                 .truncate(true),
         );
-        let mut log_lines = Vec::with_capacity(5);
-        for _ in 0..5 {
+        let mut log_lines = Vec::with_capacity(LOG_LINES);
+        for _ in 0..LOG_LINES {
             let line = text_line(app);
             log_panel.add(&line);
             log_lines.push(line);
         }
-        let log_row = View::new(app)
-            .row()
-            .height(7)
-            .shrink(0.0)
-            .justify(Justify::Center)
-            .child(&log_panel);
 
         // Footer: full-width status and key-hint bars.
         let status = text_line(app).grow(1.0);
@@ -228,13 +203,36 @@ impl Shell {
             .column()
             .grow(1.0)
             .child(&header)
-            .child(&nav_row)
-            .child(&middle)
-            .child(&log_row)
+            .child(&scroll)
+            .child(&log_panel)
             .child(&status_row)
             .child(&hints_row);
 
         // Overlays and the size gate.
+        let settings_text = Text::new(app, "").wrap(WrapMode::None).truncate(true);
+        let settings_card = View::new(app)
+            .column()
+            .width(SETTINGS_WIDTH)
+            .border(BorderStyle::Rounded)
+            .border_color(theme.accent)
+            .title(" SETTINGS · CTRL+K ")
+            .title_color(theme.bold)
+            .bg(theme.surface)
+            .padding_x(1)
+            .child(&settings_text);
+        let settings_root = View::new(app)
+            .absolute()
+            .position(Edge::Left, 0)
+            .position(Edge::Top, 0)
+            .width(Length::Percent(100.0))
+            .height(Length::Percent(100.0))
+            .justify(Justify::Center)
+            .align_items(Align::Center)
+            .bg(theme.background)
+            .z_index(40)
+            .visible(false)
+            .child(&settings_card);
+
         let help = modal(app, &theme, " KEY MAP ", 66, help_content(&theme));
         let quit_text = Text::new(app, "").wrap(WrapMode::None).height(1);
         let quit = modal_with(app, &theme, " QUIT ", 66, &quit_text);
@@ -259,40 +257,27 @@ impl Shell {
                     .height(1),
             );
 
-        let pages: Vec<Box<dyn Page>> = vec![
-            Box::new(DashboardPage::default()),
-            Box::new(MiningPage::default()),
-            Box::new(WorkersPage),
-            Box::new(AnnPage),
-            Box::new(PayoutsPage),
-            Box::new(SettingsPage),
-        ];
-        debug_assert_eq!(pages.len(), PageId::ALL.len());
-        for (page, widget) in pages.iter().zip(PageId::ALL) {
-            debug_assert_eq!(page.id(), widget);
-        }
-
         let mut shell = Self {
             config,
             theme,
-            pages,
             feed,
             state,
-            page: PageId::Dashboard,
-            spinner: 0,
+            page: MainPage::default(),
+            settings: SettingsOverlay::new(),
             clock,
             show_help: false,
             confirm_quit: false,
-            leader: false,
             dirty: true,
             main,
             header_left,
             header_right,
-            nav,
-            body,
+            header_identity,
+            scroll,
             log_lines,
             status,
             hints,
+            settings_root,
+            settings_text,
             help,
             quit,
             quit_text,
@@ -300,43 +285,51 @@ impl Shell {
             size_text,
         };
         app.root().add(&shell.main);
+        app.root().add(&shell.settings_root);
         app.root().add(&shell.help);
         app.root().add(&shell.quit);
         app.root().add(&shell.size_gate);
+        app.focus(&shell.scroll);
+        shell.page.sample(&shell.state);
         shell.refresh(app);
         shell
     }
 
-    /// Clickable sidebar entries; each navigates on the left click.
-    fn install_nav(&self, app: &App, weak: Weak<RefCell<Shell>>) {
-        for (index, item) in self.nav.iter().enumerate() {
-            let page = PageId::ALL[index];
-            item.mouse_pointer(MousePointer::POINTER);
-            item.on_click({
-                let weak = weak.clone();
-                move |cx, _event| {
-                    if let Some(shell) = weak.upgrade() {
-                        shell.borrow_mut().navigate(cx.app(), page);
-                    }
-                }
-            });
-        }
-        app.request_redraw();
-    }
-
-    fn navigate(&mut self, app: &App, page: PageId) {
-        if self.page == page {
-            return;
-        }
-        self.page = page;
-        self.dirty = true;
-        self.refresh(app);
-    }
-
-    fn handle_key(&mut self, cx: &mut Cx<'_>, key: &KeyEvent, weak: &Weak<RefCell<Shell>>) {
+    fn handle_key(&mut self, cx: &mut Cx<'_>, key: &KeyEvent) {
         let app = cx.app();
         if key.matches("ctrl+c") {
             app.quit();
+            cx.stop_propagation();
+            return;
+        }
+        if key.matches("ctrl+k") {
+            self.toggle_settings();
+            self.refresh(app);
+            cx.stop_propagation();
+            cx.prevent_default();
+            return;
+        }
+        if self.settings.open {
+            if key.matches("escape") || key.matches("q") {
+                self.settings.close();
+                self.dirty = true;
+                self.refresh(app);
+            } else if key.matches("up") || key.matches("k") {
+                let len = self.settings_rows().len();
+                self.settings.move_selection(-1, len);
+                self.refresh(app);
+            } else if key.matches("down") || key.matches("j") {
+                let len = self.settings_rows().len();
+                self.settings.move_selection(1, len);
+                self.refresh(app);
+            } else if key.matches("enter") {
+                if let Some(command) = self.settings.activate(&self.state, &self.config) {
+                    self.feed.send(command);
+                }
+                self.refresh(app);
+            }
+            cx.stop_propagation();
+            cx.prevent_default();
             return;
         }
         if self.show_help {
@@ -344,6 +337,7 @@ impl Shell {
                 self.show_help = false;
                 self.refresh(app);
             }
+            cx.stop_propagation();
             return;
         }
         if self.confirm_quit {
@@ -353,35 +347,13 @@ impl Shell {
                 self.confirm_quit = false;
                 self.refresh(app);
             }
+            cx.stop_propagation();
             return;
         }
         if key.matches("?") {
             self.show_help = true;
             self.refresh(app);
-            return;
-        }
-        if self.leader {
-            self.leader = false;
-            if !key.matches("escape")
-                && let KeyCode::Char(letter) = key.code
-                && let Some(page) = PageId::from_hotkey(letter)
-            {
-                self.navigate(app, page);
-            }
-            return;
-        }
-        if key.matches("g") && !key.modifiers.contains(Modifiers::CTRL) {
-            self.leader = true;
-            let weak = weak.clone();
-            app.set_timeout(LEADER_TIMEOUT, move |cx| {
-                if let Some(shell) = weak.upgrade() {
-                    let mut shell = shell.borrow_mut();
-                    if shell.leader {
-                        shell.leader = false;
-                        shell.refresh(cx.app());
-                    }
-                }
-            });
+            cx.stop_propagation();
             return;
         }
         if key.matches("q") {
@@ -400,54 +372,59 @@ impl Shell {
             app.quit();
             return;
         }
-        if key.code == KeyCode::Char('r')
-            && !key.modifiers.contains(Modifiers::CTRL)
-            && !key.modifiers.contains(Modifiers::ALT)
-            && !key.modifiers.contains(Modifiers::SHIFT)
-        {
-            self.feed.send(mining::MiningCommand::Refresh);
-            return;
-        }
-        if (key.code == KeyCode::Char('R')
-            || (key.code == KeyCode::Char('r') && key.modifiers.contains(Modifiers::SHIFT)))
-            && !key.modifiers.contains(Modifiers::CTRL)
-        {
+        if key.matches("R") {
             self.feed.send(mining::MiningCommand::Reconnect);
+            cx.stop_propagation();
             return;
         }
-        if key.code == KeyCode::Char(' ') && self.page == PageId::Mining {
+        if key.matches("r") {
+            self.feed.send(mining::MiningCommand::Refresh);
+            cx.stop_propagation();
+            return;
+        }
+        if key.matches("space") {
             let command = if self.state.paused {
                 mining::MiningCommand::Resume
             } else {
                 mining::MiningCommand::Pause
             };
             self.feed.send(command);
+            cx.stop_propagation();
+            cx.prevent_default();
             return;
         }
-        if let KeyCode::Char(character) = key.code
-            && !key.modifiers.contains(Modifiers::CTRL)
-            && !key.modifiers.contains(Modifiers::ALT)
-        {
-            if let Some(page) = PageId::from_number(character) {
-                self.navigate(app, page);
-                return;
-            }
-            if character == '[' {
-                self.navigate(app, self.page.cycle(-1));
-                return;
-            }
-            if character == ']' {
-                self.navigate(app, self.page.cycle(1));
-                return;
-            }
+        // Body scrolling: one line, one page, or the ends.
+        let action = if key.matches("up") || key.matches("k") {
+            Some(ScrollAction::Up)
+        } else if key.matches("down") || key.matches("j") {
+            Some(ScrollAction::Down)
+        } else if key.matches("pageup") {
+            Some(ScrollAction::PageUp)
+        } else if key.matches("pagedown") {
+            Some(ScrollAction::PageDown)
+        } else if key.matches("home") {
+            Some(ScrollAction::Top)
+        } else if key.matches("end") {
+            Some(ScrollAction::Bottom)
+        } else {
+            None
+        };
+        if let Some(action) = action {
+            self.scroll.perform(action);
+            cx.stop_propagation();
+            cx.prevent_default();
         }
-        if key.matches("shift+tab") || key.matches("left") || key.matches("up") {
-            self.navigate(app, self.page.cycle(-1));
-            return;
-        }
-        if key.matches("tab") || key.matches("right") || key.matches("down") {
-            self.navigate(app, self.page.cycle(1));
-        }
+    }
+
+    fn toggle_settings(&mut self) {
+        self.settings.toggle();
+        self.show_help = false;
+        self.confirm_quit = false;
+        self.dirty = true;
+    }
+
+    fn settings_rows(&self) -> Vec<crate::pages::SettingRow> {
+        self.settings.rows(&self.state, &self.config)
     }
 
     fn tick(&mut self, app: &App) {
@@ -459,9 +436,7 @@ impl Shell {
                 dirty = true;
             }
         }
-        if self.state.pending_connection() {
-            self.spinner = self.spinner.wrapping_add(1);
-        }
+        self.page.sample(&self.state);
         let clock = utc_hms();
         if clock != self.clock {
             self.clock = clock;
@@ -481,6 +456,7 @@ impl Shell {
         let small = width < MIN_WIDTH || height < MIN_HEIGHT;
         self.main.visible(!small);
         self.size_gate.visible(small);
+        self.settings_root.visible(self.settings.open && !small);
         self.help.visible(self.show_help && !small);
         self.quit.visible(self.confirm_quit && !small);
         if small {
@@ -490,21 +466,21 @@ impl Shell {
             ));
             return;
         }
-        self.update_nav();
         self.update_header();
         self.update_footer(app);
         self.update_logs();
+        if self.settings.open {
+            let inner = SETTINGS_WIDTH.saturating_sub(4);
+            let spans = self
+                .settings
+                .content(&self.theme, &self.state, &self.config, inner);
+            self.settings_text.set_text(spans);
+            self.settings_root.visible(true);
+        }
         if self.dirty {
             self.render_body(app);
             self.dirty = false;
         }
-    }
-
-    fn content_size(&self, app: &App) -> (u16, u16) {
-        let (width, height) = app.size();
-        let content_width = width.saturating_sub(2).min(110).max(1);
-        let content_height = height.saturating_sub(10).max(1);
-        (content_width, content_height)
     }
 
     fn update_logs(&mut self) {
@@ -513,87 +489,49 @@ impl Shell {
                 line.set_text("");
                 continue;
             };
-            let (glyph, tone) = match entry.kind {
-                crate::pages::LogKind::Info => ("·", self.theme.muted),
-                crate::pages::LogKind::Warn => ("!", self.theme.warning),
-                crate::pages::LogKind::Error => ("x", self.theme.error),
+            let glyph = match entry.kind {
+                LogKind::Info => icons::INFO,
+                LogKind::Warn => icons::WARN,
+                LogKind::Error => icons::CROSS,
             };
             line.set_text(vec![
-                format!(" {glyph} ").fg(tone),
+                format!(" {glyph} ").fg(self.theme.muted),
                 format!("{:>8}  ", log_clock(entry.at)).fg(self.theme.dim),
                 entry.message.clone().fg(self.theme.fg),
             ]);
         }
     }
 
-    fn update_nav(&mut self) {
-        for (index, item) in self.nav.iter().enumerate() {
-            let page = PageId::ALL[index];
-            let active = page == self.page;
-            let (fg, bg) = if active {
-                (self.theme.inverse_fg, Some(self.theme.inverse_bg))
-            } else {
-                (self.theme.muted, None)
-            };
-            let mut icon = Span::styled(format!(" {} ", page.icon()), Style::new().fg(fg));
-            let mut label = Span::styled(
-                page.label().to_owned(),
-                Style::new().fg(if active { self.theme.bold } else { fg }),
-            );
-            if let Some(background) = bg {
-                icon = icon.style(Style::new().bg(background));
-                label = label.style(Style::new().bg(background));
-            }
-            item.set_text(vec![icon, label]);
-        }
-    }
-
     fn update_header(&mut self) {
-        let page = self.page;
+        let summary = crate::pages::main::header_summary(&self.state, &self.config);
         let mut left = vec![
             format!(" {} ", icons::LOGO).fg(self.theme.accent).bold(),
-            " GLYPH POOL".fg(self.theme.bold).bold(),
-            " / MINER".fg(self.theme.dim),
-            "  ›  ".fg(self.theme.dim),
-            page.label().to_owned().fg(self.theme.muted),
+            "GLYPH POOL  ".fg(self.theme.bold).bold(),
         ];
+        left.push(summary.fg(self.theme.muted));
         if !self.state.rig_configured {
             left.push("   rig required".to_owned().fg(self.theme.warning));
         }
         self.header_left.set_text(left);
 
-        let connection = self.state.connection;
-        let mut right = vec![self.connection_span(connection)];
-        if connection.is_ready()
+        let mut right = vec![format!("{}Z", self.clock).fg(self.theme.dim)];
+        if self.state.connection.is_ready()
             && let Some(rtt) = self.state.rtt_ms
         {
-            right.push(format!("  {rtt:.0}ms").fg(self.theme.muted));
+            right.insert(0, format!("{rtt:.0}ms ").fg(self.theme.muted));
         }
-        if let Some(epoch) = &self.state.epoch {
-            right.push(format!("  epoch {} · {}", epoch.epoch, epoch.phase).fg(self.theme.muted));
-        }
-        right.push(format!("  {}Z", self.clock).fg(self.theme.dim));
         self.header_right.set_text(right);
-    }
 
-    fn connection_span(&self, connection: crate::pages::ConnectionKind) -> Span<'static> {
-        let tone = connection.tone().color(&self.theme);
-        let text = if connection.is_pending() {
-            let frame = icons::SPINNER[self.spinner % icons::SPINNER.len()];
-            let label = connection.label();
-            let rest = label.get(1..).map(str::trim).unwrap_or(label);
-            format!("{frame} {rest}")
-        } else {
-            connection.label().to_owned()
-        };
-        text.fg(tone)
+        let identity =
+            crate::pages::main::header_identity(&self.state, crate::pages::main::now_ms());
+        self.header_identity.set_text(identity.fg(self.theme.muted));
     }
 
     fn update_footer(&mut self, app: &App) {
         let state = &self.state;
         let theme = self.theme;
         let compact = app.size().0 < 110;
-        let mut spans: Vec<Span<'static>> = Vec::with_capacity(24);
+        let mut spans: Vec<Span<'static>> = Vec::with_capacity(20);
         let mut push = |label: &'static str, value: String, tone: Tone| {
             spans.push(format!(" {label} ").fg(theme.dim));
             spans.push(value.fg(tone.color(&theme)));
@@ -611,13 +549,19 @@ impl Shell {
                 Tone::Warning
             },
         );
-        if !compact {
-            push("store", state.rig_source.clone(), Tone::Muted);
-        }
         push(
             "conn",
             state.connection.label().to_owned(),
             state.connection.tone(),
+        );
+        push(
+            "shares",
+            format!("{}/{}q", state.shares.inflight, state.shares.queued),
+            if state.shares.queue_full {
+                Tone::Warning
+            } else {
+                Tone::Normal
+            },
         );
         if !compact {
             push(
@@ -631,40 +575,10 @@ impl Shell {
             );
         }
         push(
-            "shares",
-            format!("{}/{}q", state.shares.inflight, state.shares.queued),
-            if state.shares.queue_full {
-                Tone::Warning
-            } else {
-                Tone::Normal
-            },
-        );
-        if !compact {
-            push(
-                "credit",
-                state
-                    .credit
-                    .as_ref()
-                    .map(|credit| credit.credited_score.clone())
-                    .unwrap_or_else(|| "—".to_owned()),
-                Tone::Normal,
-            );
-        }
-        push(
             "scorer",
             format!("{} {}", state.scorer.device, state.scorer.state.label()),
             state.scorer.state.tone(),
         );
-        if !compact {
-            push(
-                "clock",
-                state
-                    .server_offset_ms
-                    .map(|offset| format!("{offset:+.0}ms"))
-                    .unwrap_or_else(|| "—".to_owned()),
-                Tone::Muted,
-            );
-        }
         if state.errors.is_empty() {
             push("errors", "ok".to_owned(), Tone::Success);
         } else {
@@ -672,7 +586,7 @@ impl Shell {
         }
         self.status.set_text(spans);
 
-        let mut hints: Vec<Span<'static>> = Vec::with_capacity(FOOTER_HINTS.len() * 2);
+        let mut hints: Vec<Span<'static>> = Vec::with_capacity(FOOTER_HINTS.len() * 3);
         for (index, (key, action)) in FOOTER_HINTS.iter().enumerate() {
             if index > 0 {
                 hints.push(" · ".to_owned().fg(theme.dim));
@@ -680,7 +594,7 @@ impl Shell {
             hints.push((*key).to_owned().fg(theme.muted));
             hints.push(format!(" {action}").fg(theme.dim));
         }
-        if let Some(error) = state.errors.first() {
+        if !compact && let Some(error) = state.errors.first() {
             hints.push("   ".to_owned().fg(theme.dim));
             hints.push(format!("{} {}", icons::WARN, error.message).fg(theme.warning));
         }
@@ -688,13 +602,12 @@ impl Shell {
     }
 
     fn render_body(&mut self, app: &App) {
-        let (width, height) = self.content_size(app);
+        let (width, height) = app.size();
         let Shell {
             theme,
             state,
             config,
-            body,
-            pages,
+            scroll,
             page,
             feed,
             ..
@@ -702,22 +615,27 @@ impl Shell {
         let ctx = PageCtx {
             app,
             theme,
-            width,
-            height,
-            page: *page,
+            width: width.saturating_sub(2),
+            height: height.saturating_sub(10),
             state,
             config,
             commands: feed.commands(),
         };
-        body.clear();
-        pages[page.index()].render(&ctx, body);
+        let content = scroll.content_view();
+        content.clear();
+        page.render(&ctx, content);
     }
 }
 
 fn log_clock(ms: u64) -> String {
-    let seconds = ms / 1000;
+    let seconds = ms / 1_000;
     let day = seconds % 86_400;
-    format!("{:02}:{:02}:{:02}", day / 3600, (day % 3600) / 60, day % 60)
+    format!(
+        "{:02}:{:02}:{:02}",
+        day / 3_600,
+        (day % 3_600) / 60,
+        day % 60
+    )
 }
 
 /// One-row text with no wrapping, clipped to its layout width.
@@ -762,56 +680,24 @@ fn modal_with(app: &App, theme: &Theme, title: &str, width: u16, content: &Text)
 
 fn help_content(theme: &Theme) -> Vec<Span<'static>> {
     let rows = [
-        (" GLOBAL", Tone::Accent),
+        (" KEYS", Tone::Accent),
         (
-            "  1-6   dashboard mining workers ann payouts settings",
+            "  ctrl+k  settings overlay (↑↓ select, enter) ",
             Tone::Normal,
         ),
-        (
-            "  [ ]   previous/next page; tab next, shift+tab previous",
-            Tone::Normal,
-        ),
-        ("  g     then d/m/w/a/p/s to jump", Tone::Normal),
-        (
-            "  r     refresh; R reconnect; space pause/resume on mining",
-            Tone::Normal,
-        ),
-        ("  q     quit; ctrl+c quits immediately", Tone::Normal),
-        ("", Tone::Dim),
-        (" PAGES", Tone::Accent),
-        (
-            "  dashboard  session, epoch, shares, credit, hashrate",
-            Tone::Normal,
-        ),
-        (
-            "  mining     job, target, nonce range, live worker",
-            Tone::Normal,
-        ),
-        (
-            "  workers    rig identity, scorer, candidates, verdicts",
-            Tone::Normal,
-        ),
-        (
-            "  ann        provider tree projection and walk state",
-            Tone::Normal,
-        ),
-        (
-            "  payouts    epoch credit and accepted shares",
-            Tone::Normal,
-        ),
-        (
-            "  settings   config provenance, paths, channel, version",
-            Tone::Normal,
-        ),
+        ("  ↑↓/j k  scroll the page one line", Tone::Normal),
+        ("  pgup/pgdn  page; home/end  top/bottom", Tone::Normal),
+        ("  r       refresh the pool session", Tone::Normal),
+        ("  R       reconnect", Tone::Normal),
+        ("  space   pause or resume scoring", Tone::Normal),
+        ("  ?       this key map; esc closes", Tone::Normal),
+        ("  q       quit; ctrl+c quits immediately", Tone::Normal),
         ("", Tone::Dim),
         (
-            "  absent values stay as — or an explicit waiting line",
+            "  absent values stay as — and are never invented",
             Tone::Muted,
         ),
-        (
-            "  no hashrate, score, tree, credit, or payout is invented",
-            Tone::Muted,
-        ),
+        ("  only the accounting mode changes at runtime", Tone::Muted),
         ("", Tone::Dim),
         ("  esc or ? closes", Tone::Dim),
     ];
@@ -843,57 +729,24 @@ mod tests {
 
     fn config() -> UiConfig {
         UiConfig {
+            api_url: "https://api.test".to_owned(),
+            ws_url: "wss://ws.test/gpp".to_owned(),
             version: "0.2.1".to_owned(),
             channel: "stable".to_owned(),
             rig_masked: Some("abcd…wxyz".to_owned()),
             rig_source: "file".to_owned(),
+            rig_storage: Some(std::path::PathBuf::from("/tmp/credentials")),
+            accounting_mode: Some("solo".to_owned()),
+            threads: 4,
+            device: "cpu".to_owned(),
             ..UiConfig::default()
         }
     }
 
-    fn shell_at(width: u16, height: u16) -> TestApp {
+    fn shell_at(width: u16, height: u16) -> (TestApp, Rc<RefCell<Shell>>) {
         let app = TestApp::with_options(
             width,
             height,
-            AppOptions::default().with_theme(Theme::dark().app_theme()),
-        );
-        let _shell = Shell::new(&app, config(), MiningFeed::disconnected());
-        app
-    }
-
-    #[test]
-    fn the_shell_builds_at_both_gate_sizes() {
-        for (width, height) in [(80, 24), (160, 50)] {
-            let app = shell_at(width, height);
-            let capture = app.render();
-            let text = capture.text();
-            assert_eq!(capture.width, u32::from(width));
-            assert_eq!(capture.height, u32::from(height));
-            assert!(text.contains("GLYPH POOL"), "{width}x{height}: {text}");
-            assert!(text.contains("dashboard"), "{width}x{height}: {text}");
-            assert!(text.contains("settings"), "{width}x{height}: {text}");
-            assert!(
-                !text.contains("terminal too small"),
-                "{width}x{height}: {text}"
-            );
-            assert!(text.contains("? keys"), "{width}x{height}: {text}");
-            assert!(text.contains("rig abcd…wxyz"), "{width}x{height}: {text}");
-        }
-    }
-
-    #[test]
-    fn a_small_terminal_shows_the_gate_instead_of_the_shell() {
-        let app = shell_at(79, 23);
-        let text = app.render().text();
-        assert!(text.contains("terminal too small"), "{text}");
-        assert!(text.contains("80x24"), "{text}");
-    }
-
-    #[test]
-    fn navigation_repaints_the_breadcrumb_and_body() {
-        let app = TestApp::with_options(
-            100,
-            30,
             AppOptions::default().with_theme(Theme::dark().app_theme()),
         );
         let shell = Rc::new(RefCell::new(Shell::new(
@@ -901,11 +754,98 @@ mod tests {
             config(),
             MiningFeed::disconnected(),
         )));
-        assert!(app.render().text().contains("DASHBOARD"));
-        shell.borrow_mut().navigate(&app, PageId::Settings);
+        install(&app, &shell);
+        (app, shell)
+    }
+
+    #[test]
+    fn the_main_page_renders_header_cards_and_log_at_80x24() {
+        let (app, _shell) = shell_at(80, 24);
         let text = app.render().text();
-        assert!(text.contains("SETTINGS"), "{text}");
-        assert!(text.contains("settings"), "{text}");
+        assert!(text.contains("GLYPH POOL"), "{text}");
+        assert!(text.contains("mode solo"), "{text}");
+        assert!(text.contains("SUMMARY"), "{text}");
+        assert!(text.contains("HASHRATE"), "{text}");
+        assert!(text.contains("LOG"), "{text}");
+        assert!(text.contains("ctrl+k settings"), "{text}");
+        assert!(text.contains("rig abcd…wxyz"), "{text}");
+        assert!(!text.contains("terminal too small"), "{text}");
+        // The bottom of the page is reachable without clipping.
+        app.press("end");
+        let text = app.render().text();
+        assert!(text.contains("PERFORMANCE"), "{text}");
+        assert!(text.contains("CPU / GPU"), "{text}");
+    }
+
+    #[test]
+    fn a_tall_terminal_shows_every_card_without_scrolling() {
+        let (app, _shell) = shell_at(140, 60);
+        let text = app.render().text();
+        for label in [
+            "SUMMARY",
+            "HASHRATE",
+            "SHARES",
+            "POOL",
+            "PERFORMANCE",
+            "CPU / GPU",
+            "LOG",
+        ] {
+            assert!(text.contains(label), "missing {label}: {text}");
+        }
+    }
+
+    #[test]
+    fn ctrl_k_lists_every_setting() {
+        let (app, shell) = shell_at(80, 24);
+        app.press("ctrl+k");
+        let text = app.render().text();
+        for label in [
+            "API URL",
+            "WS URL",
+            "RIG ID",
+            "DEVICE",
+            "THREADS",
+            "LANE",
+            "ACCOUNTING MODE",
+            "CHANNEL",
+            "AUTO-UPDATE",
+            "SCORER PATH",
+            "CONFIG PATH",
+            "CREDENTIALS PATH",
+            "VERSION",
+            "UPDATE CHECK",
+        ] {
+            assert!(text.contains(label), "missing {label}: {text}");
+        }
+        assert!(text.contains("read-only"), "{text}");
+        for _ in 0..6 {
+            app.press("down");
+        }
+        assert_eq!(shell.borrow().settings.selected, 6);
+        assert_eq!(shell.borrow().settings_rows()[6].label, "ACCOUNTING MODE");
+        // Esc returns to the page.
+        app.press("escape");
+        let text = app.render().text();
+        assert!(text.contains("SUMMARY"), "{text}");
+        assert!(!text.contains("API URL"), "{text}");
+    }
+
+    #[test]
+    fn a_small_terminal_shows_the_gate_instead_of_the_shell() {
+        let (app, _shell) = shell_at(79, 23);
+        let text = app.render().text();
+        assert!(text.contains("terminal too small"), "{text}");
+        assert!(text.contains("80x24"), "{text}");
+    }
+
+    #[test]
+    fn number_keys_no_longer_navigate() {
+        let (app, _shell) = shell_at(100, 30);
+        app.press("2");
+        app.press("[");
+        let text = app.render().text();
+        assert!(text.contains("SUMMARY"), "{text}");
+        assert!(text.contains("POOL"), "{text}");
     }
 
     #[test]

@@ -114,6 +114,8 @@ pub struct NonceRangeView {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct JobView {
     pub job_id: String,
+    pub algorithm_id: String,
+    pub algorithm_version: String,
     pub epoch: u64,
     pub issued_at: u64,
     pub deadline: u64,
@@ -318,12 +320,55 @@ impl AnnView {
     }
 }
 
+/// One hardware device exactly as sampled for the hashrate report. Missing
+/// metrics stay `None`; they are never zero-filled.
+#[derive(Clone, Debug, PartialEq)]
+pub struct HashrateDeviceView {
+    pub id: String,
+    pub hashes_per_second: String,
+    /// `cpu` or `gpu` when the sampler knows the kind.
+    pub kind: Option<String>,
+    pub model: Option<String>,
+    pub utilization_percent: Option<f64>,
+    pub temperature_c: Option<f64>,
+    pub power_w: Option<f64>,
+    pub fan_percent: Option<f64>,
+    pub fan_rpm: Option<u32>,
+    pub core_clock_mhz: Option<u32>,
+    pub memory_clock_mhz: Option<u32>,
+    pub memory_used_mb: Option<u32>,
+    pub memory_total_mb: Option<u32>,
+    pub threads: Option<u32>,
+}
+
+impl From<&gpp_core::HashrateDevice> for HashrateDeviceView {
+    fn from(device: &gpp_core::HashrateDevice) -> Self {
+        Self {
+            id: device.id.clone(),
+            hashes_per_second: device.hashes_per_second.clone(),
+            kind: device.kind.clone(),
+            model: device.model.clone(),
+            utilization_percent: device.utilization_percent,
+            temperature_c: device.temperature_c,
+            power_w: device.power_w,
+            fan_percent: device.fan_percent,
+            fan_rpm: device.fan_rpm,
+            core_clock_mhz: device.core_clock_mhz,
+            memory_clock_mhz: device.memory_clock_mhz,
+            memory_used_mb: device.memory_used_mb,
+            memory_total_mb: device.memory_total_mb,
+            threads: device.threads,
+        }
+    }
+}
+
 /// Last hashrate actually reported to the pool; never estimated for display.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct HashrateView {
     pub sampled_at: u64,
     pub window_ms: u64,
     pub hashes_per_second: String,
+    pub devices: Vec<HashrateDeviceView>,
 }
 
 /// One bounded, user-facing event. Never contains a credential.
@@ -350,6 +395,8 @@ pub struct MiningSnapshot {
     pub rig_label: String,
     pub endpoint: String,
     pub device: Device,
+    /// Requested accounting mode, if the rig set one.
+    pub accounting_mode: Option<String>,
     pub session_id: Option<String>,
     pub capabilities: Vec<String>,
     pub server_offset_ms: Option<i64>,
@@ -387,6 +434,7 @@ impl MiningSnapshot {
             rig_label,
             endpoint,
             device,
+            accounting_mode: None,
             session_id: None,
             capabilities: Vec::new(),
             server_offset_ms: None,
