@@ -27,6 +27,7 @@ pub use view::*;
 #[derive(Clone, Debug)]
 pub struct MiningConfig {
     pub rig_id: String,
+    pub lane: Option<u32>,
     pub ws_url: String,
     /// Ordered shared-library candidates: explicit config, executable
     /// directory, then the XDG cache.
@@ -89,6 +90,7 @@ mod tests {
     fn config() -> MiningConfig {
         MiningConfig {
             rig_id: String::new(),
+            lane: None,
             ws_url: "wss://pool.test".into(),
             scorer_paths: Vec::new(),
             device: Device::Cpu,

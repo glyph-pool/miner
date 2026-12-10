@@ -214,6 +214,7 @@ pub struct Hello {
     pub capabilities: Vec<String>,
     pub auth: Auth,
     pub accounting_mode: Option<String>,
+    pub lane: Option<u32>,
     pub resume_token: Option<String>,
 }
 
@@ -265,6 +266,8 @@ struct HelloWire {
     #[serde(default)]
     accounting_mode: Option<String>,
     #[serde(default)]
+    lane: Option<u32>,
+    #[serde(default)]
     resume: Option<HelloResumeWire>,
 }
 
@@ -298,6 +301,11 @@ impl<'de> Deserialize<'de> for Hello {
         if rig_token.is_empty() || rig_token.len() > 4096 {
             return Err(de::Error::custom("rig token must be 1..=4096 bytes"));
         }
+        if let Some(lane) = wire.lane
+            && lane > 31
+        {
+            return Err(de::Error::custom("lane must be in 0..=31"));
+        }
         Ok(Hello {
             protocol_version: wire.protocol_version,
             client_version: wire.client.version,
@@ -306,6 +314,7 @@ impl<'de> Deserialize<'de> for Hello {
             capabilities: wire.capabilities,
             auth: Auth { rig_token },
             accounting_mode,
+            lane: wire.lane,
             resume_token: wire.resume.map(|resume| resume.token),
         })
     }
@@ -343,6 +352,8 @@ impl Serialize for Hello {
             #[serde(skip_serializing_if = "Option::is_none")]
             accounting_mode: Option<&'a str>,
             #[serde(skip_serializing_if = "Option::is_none")]
+            lane: Option<u32>,
+            #[serde(skip_serializing_if = "Option::is_none")]
             resume: Option<Resume<'a>>,
         }
         Wire {
@@ -358,6 +369,7 @@ impl Serialize for Hello {
                 rig_token: &self.auth.rig_token,
             },
             accounting_mode: self.accounting_mode.as_deref(),
+            lane: self.lane,
             resume: self.resume_token.as_deref().map(|token| Resume { token }),
         }
         .serialize(serializer)

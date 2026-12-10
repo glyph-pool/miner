@@ -281,6 +281,7 @@ impl Session {
         let frame = wire::hello_frame(
             &wire::Hello {
                 rig_id: &config.rig_id,
+                lane: config.lane,
                 client_version: &config.client_version,
                 platform: &config.platform,
                 arch: &config.arch,
@@ -858,6 +859,7 @@ mod tests {
         ClientConfig {
             ws_url: "ws://127.0.0.1:1".to_string(),
             rig_id: "rig-test".to_string(),
+            lane: None,
             accounting_mode: None,
             client_version: "0.2.1".to_string(),
             platform: "linux".to_string(),

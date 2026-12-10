@@ -1416,6 +1416,7 @@ impl Engine {
         let client = gpp_client::spawn(gpp_client::ClientConfig {
             ws_url: self.config.ws_url.clone(),
             rig_id: self.config.rig_id.trim().to_string(),
+            lane: self.config.lane,
             accounting_mode,
             client_version: self.config.client_version.clone(),
             platform: platform_name(),
@@ -1652,6 +1653,7 @@ mod tests {
     fn config() -> MiningConfig {
         MiningConfig {
             rig_id: "rig-0123456789".into(),
+            lane: None,
             ws_url: "wss://pool.test".into(),
             scorer_paths: Vec::new(),
             device: Device::Cpu,

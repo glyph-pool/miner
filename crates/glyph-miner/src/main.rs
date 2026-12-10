@@ -211,6 +211,15 @@ fn start_mining(
     home: &Path,
     rig_id: &str,
 ) -> MiningHandle {
+    // A lane is a physical GPU index: one process per GPU, one lease per GPU.
+    // Pinning CUDA here keeps a multi-GPU host from having every lane open the
+    // same devices. No lane means one rig-level lease across all GPUs.
+    if let Some(lane) = config.lane {
+        unsafe {
+            env::set_var("CUDA_VISIBLE_DEVICES", lane.to_string());
+        }
+    }
+
     let configured = config.scorer_path.clone().unwrap_or_default();
     let scorer_paths = glyph_scorer::scorer_library_candidates(
         env,
@@ -224,6 +233,7 @@ fn start_mining(
 
     mining::spawn(MiningConfig {
         rig_id: rig_id.to_owned(),
+        lane: config.lane,
         ws_url: config.ws_url.clone(),
         scorer_paths,
         device: device(&config.device),

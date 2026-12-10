@@ -52,6 +52,7 @@ const DEFAULT_CAPABILITIES: [&str; 5] = [
 pub struct ClientConfig {
     pub ws_url: String,
     pub rig_id: String,
+    pub lane: Option<u32>,
     pub accounting_mode: Option<String>,
     pub client_version: String,
     pub platform: String,

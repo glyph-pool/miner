@@ -77,6 +77,7 @@ pub(crate) struct Hello<'a> {
     pub arch: &'a str,
     pub capabilities: &'a [String],
     pub accounting_mode: Option<&'a str>,
+    pub lane: Option<u32>,
     pub resume_token: Option<&'a str>,
 }
 
@@ -103,6 +104,9 @@ pub(crate) fn hello_frame(hello: &Hello<'_>, now_ms: u64) -> Result<Vec<u8>, Err
     ];
     if let Some(mode) = hello.accounting_mode {
         payload.push(("accountingMode", string(mode)));
+    }
+    if let Some(lane) = hello.lane {
+        payload.push(("lane", Value::from(lane)));
     }
     if let Some(token) = hello.resume_token {
         payload.push(("resume", object(vec![("token", string(token))])));

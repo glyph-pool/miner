@@ -186,6 +186,7 @@ pub struct Config {
     pub device: String,
     /// Number of scoring threads. Bounded by validation to 1..=256.
     pub threads: usize,
+    pub lane: Option<u32>,
     pub accounting_mode: Option<String>,
     pub channel: String,
     pub update_check: bool,
@@ -206,6 +207,7 @@ pub struct ConfigValues {
     pub scorer_path: Option<PathBuf>,
     pub device: Option<String>,
     pub threads: Option<usize>,
+    pub lane: Option<u32>,
     pub accounting_mode: Option<String>,
     pub channel: Option<String>,
     pub update_check: Option<bool>,
@@ -262,6 +264,7 @@ pub fn config_help() -> String {
         "  --scorer <path>          Scorer shared-library path (default: bundled)",
         "  --device <mode>          cpu | gpu | auto (default: cpu; gpu fails closed)",
         "  --threads <n>            scoring threads (1-256; default: available CPUs - 1)",
+        "  --lane <n>               GPU lane index (0-31; default 0)",
         "  --rig <id>               Rig ID credential (or GLYPH_RIG_ID)",
         "  --accounting-mode <mode> solo | pplns (default: keep the pool's mode)",
         "  --channel <name>         stable | beta | nightly (default: stable)",
@@ -357,6 +360,22 @@ pub fn parse_cli_args(argv: &[String]) -> Result<ParsedCli, ConfigError> {
                     ));
                 }
                 parsed.values.threads = Some(threads);
+            }
+            "--lane" => {
+                let value = take_value(name, inline, argv, &mut index)?;
+                let lane = value.parse::<u32>().map_err(|_| {
+                    ConfigError::new(
+                        "config.invalid_lane",
+                        format!("invalid lane: {value} (use 0-31)"),
+                    )
+                })?;
+                if lane > 31 {
+                    return Err(ConfigError::new(
+                        "config.invalid_lane",
+                        format!("invalid lane: {value} (use 0-31)"),
+                    ));
+                }
+                parsed.values.lane = Some(lane);
             }
             "--accounting-mode" => {
                 let value = take_value(name, inline, argv, &mut index)?;
@@ -485,6 +504,7 @@ fn load_inner(
         scorer_path: None,
         device: DEFAULT_DEVICE.to_string(),
         threads: default_threads(),
+        lane: None,
         accounting_mode: None,
         channel: DEFAULT_CHANNEL.to_string(),
         update_check: true,
@@ -515,6 +535,13 @@ fn load_inner(
 
     apply_env(env, &mut config, &mut sources)?;
     apply_cli(&parsed.values, &mut config, &mut sources);
+
+    if config.lane.is_some() && config.device == "cpu" {
+        return Err(ConfigError::new(
+            "config.invalid_lane",
+            "lane > 0 requires a GPU device; CPU rigs hold one lease".to_string(),
+        ));
+    }
 
     config.api_url = normalize_url(&config.api_url, UrlKind::Api)?;
     config.ws_url = normalize_url(&config.ws_url, UrlKind::Ws)?;
@@ -551,6 +578,21 @@ fn apply_env(
     if let Some(value) = env.get("GLYPH_SCORER_PATH") {
         config.scorer_path = path_from_str(value);
         sources.entries.insert(ConfigKey::ScorerPath, Source::Env);
+    }
+    if let Some(value) = env.get("GLYPH_LANE") {
+        let lane = value.parse::<u32>().map_err(|_| {
+            ConfigError::new(
+                "config.invalid_lane",
+                format!("invalid GLYPH_LANE: {value}"),
+            )
+        })?;
+        if lane > 31 {
+            return Err(ConfigError::new(
+                "config.invalid_lane",
+                format!("invalid GLYPH_LANE: {value} (use 0-31)"),
+            ));
+        }
+        config.lane = Some(lane);
     }
     if let Some(value) = env.get("GLYPH_SCORER_THREADS") {
         let parsed = value.trim().parse::<usize>().map_err(|_| {
@@ -638,6 +680,9 @@ fn apply_cli(values: &ConfigValues, config: &mut Config, sources: &mut Sources) 
         config.rig_id = Some(value.clone());
         sources.entries.insert(ConfigKey::RigId, Source::Cli);
     }
+    if let Some(value) = values.lane {
+        config.lane = Some(value);
+    }
     if let Some(value) = values.threads {
         config.threads = value;
         sources.entries.insert(ConfigKey::Threads, Source::Cli);
@@ -666,6 +711,7 @@ struct FileConfig {
     scorer_path: Option<String>,
     device: Option<String>,
     threads: Option<usize>,
+    lane: Option<u32>,
     accounting_mode: Option<String>,
     channel: Option<String>,
     auto_update: Option<String>,
@@ -733,6 +779,12 @@ fn apply_file(
         }
         config.device = value;
         sources.entries.insert(ConfigKey::Device, Source::File);
+    }
+    if let Some(lane) = file.lane {
+        if lane > 31 {
+            return Err(invalid("lane: must be between 0 and 31".to_string()));
+        }
+        config.lane = Some(lane);
     }
     if let Some(threads) = file.threads {
         if !is_thread_count(threads) {
@@ -867,6 +919,8 @@ struct StoredConfig {
     device: String,
     threads: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
+    lane: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     accounting_mode: Option<String>,
     channel: String,
     auto_update: String,
@@ -921,6 +975,7 @@ pub fn save(path: &Path, config: &Config) -> Result<(), ConfigError> {
             .map(|value| value.to_string_lossy().into_owned()),
         device: config.device.clone(),
         threads: config.threads,
+        lane: config.lane,
         accounting_mode: config.accounting_mode.clone(),
         channel: config.channel.clone(),
         auto_update: if config.update_check { "notify" } else { "off" }.to_string(),
@@ -1501,6 +1556,7 @@ mod tests {
             scorer_path: Some(PathBuf::from("/opt/scorer.so")),
             device: "auto".to_string(),
             threads: 4,
+            lane: None,
             accounting_mode: Some("pplns".to_string()),
             channel: "beta".to_string(),
             update_check: false,
@@ -1540,6 +1596,7 @@ mod tests {
             scorer_path: None,
             device: "cpu".to_string(),
             threads: 1,
+            lane: None,
             accounting_mode: None,
             channel: "stable".to_string(),
             update_check: true,
