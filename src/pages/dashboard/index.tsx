@@ -190,19 +190,7 @@ export function DashboardPage({
         ))
       )}
       <Rule width={width} theme={theme} />
-      {snapshot.connection === "closed" || snapshot.reconnecting ? (
-        <text fg={theme.boldFg} wrapMode="none" truncate>
-          {` ! offline · pool unreachable${
-            snapshot.nextRetryAt === null
-              ? ""
-              : ` · retry ${Math.max(0, Math.ceil((snapshot.nextRetryAt - now) / 1000))}s`
-          }`}
-        </text>
-      ) : error === null ? (
-        <text fg={theme.muted} wrapMode="none" truncate>
-          {" values are as received from the pool and scorer; no projected earnings"}
-        </text>
-      ) : (
+      {error !== null ? (
         <text fg={theme.boldFg} wrapMode="none" truncate>
           {` ! ${error.code}  ${error.message}${
             error.detail?.expected === undefined || error.detail.actual === undefined
@@ -211,6 +199,18 @@ export function DashboardPage({
                   error.detail.actual,
                 ).slice(0, 12)}…`
           }`}
+        </text>
+      ) : snapshot.connection === "closed" || snapshot.reconnecting ? (
+        <text fg={theme.boldFg} wrapMode="none" truncate>
+          {` ! offline · pool unreachable${
+            snapshot.nextRetryAt === null
+              ? ""
+              : ` · retry ${Math.max(0, Math.ceil((snapshot.nextRetryAt - now) / 1000))}s`
+          }`}
+        </text>
+      ) : (
+        <text fg={theme.muted} wrapMode="none" truncate>
+          {" values are as received from the pool and scorer; no projected earnings"}
         </text>
       )}
     </box>

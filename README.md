@@ -57,7 +57,7 @@ without `sudo`.
 ```sh
 sh install.sh
 sh install.sh --channel beta
-sh install.sh --version 0.1.0
+sh install.sh --version 0.1.1
 sh install.sh --prefix /opt/glyph/bin
 sh install.sh --dry-run
 ```
