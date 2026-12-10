@@ -31,6 +31,8 @@ pub struct UiConfig {
     pub rig_storage: Option<PathBuf>,
     pub accounting_mode: Option<String>,
     pub update_check: bool,
+    /// A newer release discovered at startup, e.g. `v0.2.3 available`.
+    pub update_available: Option<String>,
     /// `(key, source)` for each resolved config key, where source is `cli`,
     /// `env`, `file`, or `default`.
     pub sources: Vec<(String, String)>,
@@ -48,6 +50,7 @@ impl Default for UiConfig {
             rig_storage: None,
             accounting_mode: None,
             update_check: false,
+            update_available: None,
             sources: Vec::new(),
         }
     }

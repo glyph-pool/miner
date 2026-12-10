@@ -8,6 +8,7 @@ use std::env;
 use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::time::Duration;
 
 use config::{Config, ConfigError};
 use glyph_scorer::ScorerLibrarySearch;
@@ -94,7 +95,8 @@ fn run(args: &[String]) -> Result<i32, CliError> {
     let handle = start_mining(&loaded.config, &env, &home, &rig.id);
     let _ = handle.commands.send(MiningCommand::Start);
 
-    let ui_config = ui_config(&loaded.config, &loaded.sources, &rig);
+    let mut ui_config = ui_config(&loaded.config, &loaded.sources, &rig);
+    ui_config.update_available = update_available(&loaded.config, &env);
     let stop = handle.commands.clone();
     let result = ui::run(ui_config, handle);
     let _ = stop.send(MiningCommand::Stop);
@@ -245,6 +247,28 @@ fn ui_config(config: &Config, sources: &config::Sources, rig: &Rig) -> UiConfig 
         .map(|(key, source)| (key.as_str().to_owned(), source.as_str().to_owned()))
         .collect();
     ui
+}
+
+fn update_available(config: &Config, env: &HashMap<String, String>) -> Option<String> {
+    if !config.update_check {
+        return None;
+    }
+    let channel = update::Channel::parse(&config.channel)?;
+    let manifest_url = update::resolve_manifest_url(env, channel).ok()?;
+    let options = update::CheckOptions::new(manifest_url, channel, VERSION);
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .ok()?;
+    let check = runtime.block_on(async {
+        tokio::time::timeout(Duration::from_secs(2), update::check_for_update(&options))
+            .await
+            .ok()?
+            .ok()
+    })?;
+    check
+        .update_available
+        .then(|| format!("v{} available", check.release.version))
 }
 
 pub fn environment() -> HashMap<String, String> {

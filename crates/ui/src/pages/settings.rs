@@ -51,6 +51,17 @@ impl Page for SettingsPage {
                 format!(" [{}]", source(cx, "update_check")).fg(theme.muted),
             ],
         ));
+        if let Some(update) = config.update_available.as_deref() {
+            body.add(&line(
+                app,
+                theme,
+                vec![
+                    format!(" {:<10}", "").fg(theme.dim),
+                    "update available ".to_string().fg(theme.warning),
+                    update.to_string().fg(theme.fg),
+                ],
+            ));
+        }
         if cx.height >= 24 {
             body.add(&line(
                 app,
