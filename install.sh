@@ -22,7 +22,7 @@ Usage:
 
 Options:
   --channel <name>   stable | beta | nightly (default: stable)
-  --version <ver>    Install a pinned version, e.g. 0.2.0 or v0.2.0
+  --version <ver>    Install a pinned version, e.g. 0.2.1 or v0.2.1
   --prefix <dir>     Install directory (default: ${PREFIX:-$HOME/.local/bin})
   --dry-run          Print resolved sources, destinations, and cache; no network/writes
   --rollback         Restore the binary and scorer library from the previous install
@@ -43,7 +43,7 @@ Channel switching:
   install.sh --channel beta
 
 Pinned rollback:
-  install.sh --version 0.2.0
+  install.sh --version 0.2.1
   install.sh --rollback
 
 Advanced:
@@ -139,7 +139,7 @@ if [ -n "$VERSION" ]; then
   esac
   printf '%s\n' "$VERSION" | grep -Eq \
     '^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-((0|[1-9][0-9]*|[0-9A-Za-z-]*[A-Za-z-][0-9A-Za-z-]*)(\.(0|[1-9][0-9]*|[0-9A-Za-z-]*[A-Za-z-][0-9A-Za-z-]*))*))?(\+([0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*))?$' \
-    || die "version must be a semantic version like 0.2.0 or 0.2.0-beta.1: $VERSION"
+    || die "version must be a semantic version like 0.2.1 or 0.2.1-beta.1: $VERSION"
 fi
 
 OS="$(uname -s)"

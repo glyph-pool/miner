@@ -1,155 +1,258 @@
 # Scorer library
 
-The miner does not implement bpp9000 or any scoring arithmetic in TypeScript. It loads the
-native `libglyph_scorer` shared library with `bun:ffi` and calls the C ABI documented in
-[`scorer/docs/FFI.md`](../../scorer/docs/FFI.md). There is no sidecar subprocess and no
-scoring protocol between processes.
+The miner does not implement bpp9000 or any scoring arithmetic. It loads the native
+`libglyph_scorer` shared library in-process through `libloading` and calls the C ABI
+documented in [`scorer/docs/FFI.md`](../../scorer/docs/FFI.md). There is no sidecar
+subprocess and no JavaScript runtime: `crates/glyph-scorer` owns the handle, and
+`crates/mining` runs one dedicated OS thread (`scorer-<jobId>`) that owns the handle and the
+candidate loop. The UI never calls the library and never blocks on a score.
 
-The ABI version is **2**. The library is CPU-only in this release; GPU is reserved and not
-advertised. The miner still models device choice explicitly (see
-[Device selection](#device-selection)) so a GPU build is a configuration change, not a
-silent behavior change.
+The ABI version is **2**. The current library is CPU-only; GPU is a reserved backend bit,
+not an advertised capability. Device choice is still explicit and fail-closed.
 
-## Bundled install layout
+## ABI surface
 
-A release installs two files beside each other:
-
-```text
-<prefix>/glyph-miner                 # Bun binary, mode 0755
-<prefix>/libglyph_scorer.so          # Linux, mode 0755
-<prefix>/libglyph_scorer.dylib       # macOS, mode 0755
+```c
+const char *glyph_scorer_version(void);
+uint32_t glyph_scorer_abi_version(void);
+const char *glyph_scorer_cpu_backend(void);
+uint32_t glyph_scorer_cpu_feature_mask(void);           // optional, diagnostic
+uint32_t glyph_scorer_capabilities(void);               // optional
+int32_t glyph_scorer_select_backend(uint32_t requested, uint32_t *out_selected,
+                                    char *error, size_t error_len);
+int32_t glyph_scorer_init(const uint8_t *mining_seed, size_t seed_len,
+                          char *error, size_t error_len);
+int32_t glyph_score_with_parent(
+    const uint8_t *targets, size_t targets_len, uint32_t shift_limit,
+    const uint8_t *parent_ann, size_t parent_ann_len, uint32_t parent_shift,
+    const uint8_t *public_key, const uint8_t *nonce,
+    const uint8_t *anchor_digest, uint32_t threshold,
+    uint32_t *out_score, uint32_t *out_shift, uint32_t *out_ranking,
+    uint32_t *out_parent_error, uint32_t *out_parent_shift,
+    char *error, size_t error_len);
+int32_t glyph_score(/* same inputs, three outputs */, char *error, size_t error_len);
+void glyph_scorer_shutdown(void);
 ```
 
-The installer and updater download the platform-local scorer asset published by the
-matching scorer release, verify its SHA-256, and rename it into `<prefix>` together with the
-binary. The previous pair is kept as `<file>.rollback` for an explicit rollback.
+Calls return `0` on success and a negative code on failure. The error buffer is 512 bytes
+and is read up to its first NUL. `glyph_score_with_parent` is the normal path; `glyph_score`
+is used only for a root parent when the parent-aware symbol is absent. All outputs are
+caller-owned buffers; nothing is retained across calls except the context installed by
+`glyph_scorer_init`.
 
-The same release file is also available at the cache path
-`$XDG_CACHE_HOME/glyph-pool/scorer/libglyph_scorer.{so,dylib}` (or
-`~/.cache/glyph-pool/scorer/...` when `XDG_CACHE_HOME` is unset or relative). The loader
-checks that cache after the executable directory; it is a fallback, not a copy the installer
-requires.
+### Library validation
 
-## Resolution order
+`Scorer::load` tries each candidate path in order and accepts the first library that opens,
+exports the required symbols, matches the pinned ABI, reports a known CPU backend, and
+accepts the configured device.
 
-At load time the miner builds an ordered candidate list:
+- Required: `glyph_scorer_version`, `glyph_scorer_abi_version`,
+  `glyph_scorer_cpu_backend`, `glyph_scorer_init`, and at least one of
+  `glyph_score_with_parent` or `glyph_score`.
+- `glyph_scorer_abi_version()` must return `2`; otherwise `scorer.abi_mismatch`.
+- `glyph_scorer_cpu_backend()` must return `avx512`, `avx2`, or `scalar`; an empty or
+  unknown value is `scorer.abi_mismatch`.
+- `glyph_scorer_version()` must return a non-empty string; otherwise
+  `scorer.version_unreadable`.
+- `glyph_scorer_cpu_feature_mask()` and `glyph_scorer_capabilities()` are optional; when
+  present their values are reported in the snapshot and Settings page.
+- `glyph_scorer_shutdown` is optional, called once on drop and safe to call more than once.
 
-1. `GLYPH_SCORER_LIB` — authoritative when set; no fallback if it fails.
-2. `scorer_path` in `config.toml`, `GLYPH_SCORER_PATH`, or `--scorer` — an explicit library
-   path. Because it is explicit, it is tried before the automatic locations.
-3. The directory containing the compiled binary (`process.execPath`), using
-   `libglyph_scorer.so` on Linux and `libglyph_scorer.dylib` on macOS. This is the normal
-   release path.
-4. `$XDG_CACHE_HOME/glyph-pool/scorer/libglyph_scorer.{so,dylib}`.
+If every candidate fails, the error is the last candidate's code when exactly one was
+tried, otherwise `scorer.unavailable`, with every attempted path and failure in the message.
 
-Running from source (`bun src/cli.tsx`) skips candidate 3 because `process.execPath` is the
-Bun runtime, not the miner. Set `GLYPH_SCORER_LIB` or `scorer_path` in that case.
+### Error codes
 
-Candidates are tried in order. The first library that exports the expected ABI wins; its
-resolved path is shown in the Mining and Settings views. If every candidate fails, mining
-does not start and the view shows `scorer.unavailable` with the attempted paths. The miner
-never fabricates a score or silently falls back to a different scoring implementation.
+| Status | Miner code |
+| --- | --- |
+| `-1` | `scorer.invalid_argument` |
+| `-2` | `scorer.no_context` |
+| `-3` | `scorer.invalid_task` |
+| `-4` | `scorer.task_hash_mismatch` |
+| `-5` | `scorer.invalid_ann` |
+| `-6` | `scorer.invalid_nonce` |
+| `-7` | `scorer.invalid_parent_shift` |
+| `-8` | `scorer.threshold_mismatch` |
+| `-9` | `scorer.deadline_exceeded` |
+| `-10` | `scorer.walk_timeout` |
+| `-11` | `scorer.internal` |
+| `-12` | `scorer.busy` |
+| `-13` | `scorer.backend_unavailable` |
+| other | `scorer.score_failed` |
+
+## Resolution
+
+The running binary passes an ordered candidate list built from:
+
+1. `GLYPH_SCORER_LIB` — used verbatim when non-blank.
+2. The resolved `scorer_path`: `--scorer`, `GLYPH_SCORER_PATH`, or `scorer_path` in
+   `config.toml`.
+
+Whitespace-only and empty paths are ignored. Because the release installs the library
+beside the binary but this build does not add that directory automatically, point
+`GLYPH_SCORER_LIB` or `scorer_path` at the installed file. The `glyph-scorer` crate also
+exports helpers that construct a beside-the-executable and XDG-cache candidate list
+(`scorer_library_candidates`, `scorer_cache_library_path`), but the binary does not call
+them.
+
+A missing library is a typed state, never a crash and never a fabricated score. The Mining
+page shows the configured device, load state, resolved path, version, ABI, backend, feature
+mask, and capabilities.
 
 ## Device selection
 
-The miner's device mode is resolved like every other setting: `--device` on the command
-line, then `GLYPH_SCORER_DEVICE`, then `device` in `config.toml`, then the default `cpu`
-(see [`CONFIG.md`](CONFIG.md)). The worker passes the mode to the library instead of
-guessing from the host:
+The device mode resolves like any other setting: `--device`, then `GLYPH_SCORER_DEVICE`,
+then `device` in `config.toml`, then `cpu`. The mode becomes a requested backend mask:
 
 | Mode | Requested mask | Today |
 | --- | --- | --- |
-| `cpu` | `GLYPH_SCORER_BACKEND_CPU` (`1`) | Selected and used |
+| `cpu` | `GLYPH_SCORER_BACKEND_CPU` (`1`) | selected and used |
 | `gpu` | `GLYPH_SCORER_BACKEND_GPU` (`2`) | `scorer.backend_unavailable` |
-| `auto` | `CPU+GPU` (`3`) | `scorer.backend_unavailable` |
+| `auto` | `CPU|GPU` (`3`) | `scorer.backend_unavailable` |
 
-After loading and ABI verification, the worker calls
-`glyph_scorer_select_backend(requested, &selected, error, error_len)` and requires a zero
-return before `glyph_scorer_init`. A negative return (today
-`GLYPH_SCORER_ERR_BACKEND_UNAVAILABLE = -13`) is reported as
-`scorer.backend_unavailable`; the run does not start and no CPU work is substituted. The
-Mining, Dashboard, and Settings views show the configured device, and the status bar shows
-it beside scorer health. The ready state also reports the library's
-`glyph_scorer_capabilities()` mask.
+When `glyph_scorer_select_backend` is exported, a non-zero return is reported with its
+mapped code, and a returned mask that is zero or differs from the request is
+`scorer.backend_unavailable`. When the symbol is absent, only an unambiguous CPU request is
+accepted; `gpu` and `auto` fail closed. There is no silent CPU substitution, no host
+probing, and no "try GPU, then fall back" behavior. A library that advertises CPU but not
+GPU rejects `gpu` and `auto`.
 
-`auto` is deliberately a CPU|GPU request, not "try GPU then quietly use CPU". In a CPU-only
-build that request fails closed, exactly like `gpu`. An operator who wants CPU work asks
-for `cpu`.
+The scorer reports `scorer.backend_unavailable` before initialization, so a rejected device
+never starts the mining loop.
 
-### GPU kernel blocker
+## Initialization
 
-No GPU scoring kernel exists in this repository. `glyph_scorer_capabilities()` returns
-`GLYPH_SCORER_BACKEND_CPU`, and `glyph_scorer_select_backend()` rejects any mask containing
-the GPU bit with `GLYPH_SCORER_ERR_BACKEND_UNAVAILABLE`. A GPU helper that is not bit-exact
-against the CPU paths must not be advertised.
+`glyph_scorer_init(mining_seed)` takes the provider epoch `spectrumDigest` from the decoded
+task artifact — exactly 32 bytes, not the job `seed` and not the identity public key. It
+derives the random pool and installs the process context used by the scoring call. A job
+whose artifact carries no mining seed does not start the scorer thread.
 
-A future GPU backend must meet this contract before the miner will report it available:
+Initialization is CPU-bound and runs on the scorer thread after the UI has already
+published `ScorerState::Loading`. On failure the state becomes `Unavailable` with the
+typed code (`scorer.init_failed` for a non-zero init status) and mining does not start.
 
-- **Hardware and driver:** an x86_64 or aarch64 host with a vendor-supported accelerator
-  and a working CUDA (or OpenCL) runtime/driver that the scorer library can initialize at
-  startup. A device that fails initialization is absent, not emulated.
-- **Toolchain:** an explicit opt-in build (`GLYPH_SCORER_ENABLE_GPU=ON`) linking a real
-  backend; the default build stays CPU-only and ships no GPU code.
-- **Correctness:** byte-exact `score`, `shift`, `ranking_key`, `parent_error`, and
-  `parent_shift` for every input, verified against the CPU scalar/AVX2/AVX-512 paths and the
-  pinned epoch-243 fixture. No tolerance and no fallback that fabricates a score.
-- **Failure semantics:** allocation, launch, and driver failures are typed negative scorer
-  codes; a failed walk is rejected, never scored as zero.
-- **Ownership and determinism:** caller-owned buffers at the ABI boundary, no retained host
-  pointers, no floating point or nondeterministic reductions in the scoring path.
+## Scoring input
 
-The interface is frozen in
-[`scorer/docs/GPU.md`](../../scorer/docs/GPU.md) and
-[`scorer/docs/FFI.md`](../../scorer/docs/FFI.md); the miner side needs no ABI change when
-that backend lands.
+For each job the engine builds one `ScoreInput`:
 
-## Verification
+| Field | Source |
+| --- | --- |
+| `targets`, `shift_limit` | decoded task artifact |
+| `parent_ann` | `job.parent.ann`, exactly 34 816 bytes, passed verbatim |
+| `parent_shift` | `job.parent.shift`, required and at most 168; the virtual root uses `0` when the field is absent |
+| `parent_is_root` | `job.parent.tick == 0 && job.parent.index == 0xffff_ffff` |
+| `public_key` | artifact `publicKey`, else the job `seed` |
+| `anchor_digest` | `job.anchor.digest` |
+| `threshold` | `job.thresholds.pool` parsed as an unsigned integer |
+| `nonce` | the generated 32-byte candidate nonce |
 
-Before initializing a job the loader checks the loaded library:
+The ABI call refuses empty targets or parent ANN (`scorer.invalid_input`), a parent shift
+above 168 or above `shiftLimit` (`scorer.invalid_parent_shift`), and a threshold that does
+not fit `uint32` (`scorer.threshold`). Results are checked before use: the score must fit
+16 bits (the algorithm's domain is `0..8760`), the child shift must fit a byte, and a
+non-sentinel parent shift must be at most 168; otherwise `scorer.invalid_result`.
 
-- `glyph_scorer_abi_version()` must equal `2`; otherwise `scorer.abi_mismatch`.
-- `glyph_scorer_cpu_backend()` must report `avx512`, `avx2`, or `scalar`; the selected
-  backend and ABI are reported in the ready state and UI.
-- Required symbols `glyph_scorer_version`, `glyph_scorer_init`,
-  `glyph_score_with_parent` (or the legacy `glyph_score` root fallback), and
-  `glyph_scorer_shutdown` must exist.
-- `glyph_scorer_cpu_feature_mask()` is reported when present; it is diagnostic only.
-- For a configured `gpu` or `auto` device, `glyph_scorer_select_backend()` must accept the
-  requested mask. A CPU-only library rejects it with `scorer.backend_unavailable`.
+The pool threshold is the provider's maximum allowed error count. The local result is
+advisory: the pool re-scores every accepted share and the provider verdict is authoritative
+for credit.
 
-The version string is printed as shipped, e.g. `glyph-scorer 0.1.0+g9f2c1a0b7d4e`. The
-scorer release manifest records the same version, git SHA, ABI, and CPU dispatch note; the
-updater refuses a manifest whose scorer ABI differs from the miner's expected ABI.
+## Candidate gate
 
-## Init and scoring
+A candidate is submitted only if it passes every rule below, in order:
 
-`glyph_scorer_init(mining_seed)` takes the provider epoch `spectrumDigest` (exactly 32
-bytes), not the identity public key. It derives the random pool and installs the process
-context used by `glyph_score_with_parent`. Initialization is CPU-bound (roughly seconds in
-release builds) and runs in the dedicated Bun worker, not the UI thread.
+1. `shift <= shift_limit`; otherwise `shift_above_limit`.
+2. `shift > 0 || score <= threshold`; otherwise `score_below_floor`. This is the frame-0
+   error floor.
+3. For the virtual root, accept here. For any other parent, both parent ratings must be
+   present; otherwise `parent_rating_unavailable`.
+4. A parent error equal to core's sentinel `0xffff_ffff` is rejected, never repaired:
+   `parent_rating_unavailable`.
+5. The re-rated parent shift must equal the job's `parentShift`; otherwise
+   `parent_shift_mismatch`. This is a fatal scorer error in the mining loop, because the
+   library and job disagree about the task frame.
+6. Beat the parent: a higher child shift wins; at equal shift the child score must be
+   strictly lower. Otherwise `parent_not_beaten`.
 
-The worker calls `glyph_score_with_parent` once per nonce with the task frames, parent ANN,
-public key, nonce, anchor digest, and the provider threshold. The depth gate consumes both
-the child rating and the parent re-rating; a parent sentinel
-(`0xffff_ffff`) rejects the candidate. `glyph_score` is used only for a root parent when
-`glyph_score_with_parent` is absent, and the miner refuses to score a non-root parent
-without a parent rating.
+The best local candidate is tracked independently: higher shift first, then lower score; a
+tie keeps the first candidate. `ranking` is the library's decimal string and is displayed
+but not used for the depth comparison.
 
-The pool re-scores every accepted share; the local result is advisory and diagnostic. See
-[`PROTOCOL.md`](PROTOCOL.md) for share submission and [`RELEASE.md`](RELEASE.md) for the
-release contract.
+## Nonces
+
+The engine searches the job's inclusive numeric nonce range, starting at `job.nonce.min`
+and stopping at `job.nonce.max`. Each search index produces one 32-byte bpp9000 ant-mode
+nonce and a decimal string for the share payload:
+
+```text
+byte 0   = 1                      algorithm bpp9000
+byte 1   = (2 << 4) | l            wiring mode 2, l in 1..=10
+byte 2   = k                       mutation count, 0..=255
+bytes 3..31                        free OS entropy
+```
+
+`l` is drawn uniformly from 1..=10 and `k` from 0..=255 using rejection sampling over OS
+entropy. The numeric index is incremented with overflow checking; the loop stops when the
+range is exhausted. The `share.nonce` field is the decimal index, while `solution` is the
+32-byte nonce, so a resend of the same candidate is byte-identical.
+
+## Scoring loop
+
+`spawn_scorer` starts one OS thread per job. The thread:
+
+1. loads the library and selects the backend;
+2. sends `Initializing`, initializes the context, then sends `Ready` with library metadata;
+3. validates the nonce range (`min <= max`);
+4. loops: generate a nonce, call the scorer, apply the gate, and publish each accepted
+   candidate;
+5. emits progress every 250 ms with attempts, elapsed time, candidates, best candidate, and
+   the next numeric nonce;
+6. stops on a stop flag, range exhaustion, a fatal scorer error, or a closed event channel.
+
+Progress events use `try_send` and are dropped when the bounded event channel is full;
+candidate, ready, unavailable, fatal, and stopped events use a blocking send. The runtime
+never touches the library handle.
+
+Every accepted candidate becomes a share: the mining runtime assigns a fresh UUIDv7
+`shareId` and ULID message id, persists the pending record when the store is configured,
+then hands the share to the GPP/1 client. The client applies the protocol-level in-flight
+cap and may queue it; see [`PROTOCOL.md`](PROTOCOL.md).
 
 ## Failure behavior
 
-- Missing library: `scorer.unavailable`; mining pauses.
-- Requested GPU or auto device on a CPU-only library: `scorer.backend_unavailable`; mining
-  does not start and the view shows the configured device and error message.
-- ABI mismatch: `scorer.abi_mismatch`; mining pauses and the offending path is shown.
-- Initialization or scoring failure: `scorer.init_failed` / a mapped negative scorer code;
-  the worker reports it and stops the run.
-- A crash or worker error terminates that worker; in-flight nonce ranges are retried from
-  the snapshot on the next job start. The miner does not kill the TUI and does not submit
-  unscored work.
+| Condition | Result |
+| --- | --- |
+| No candidate path | `scorer.library_missing`; scorer `Unavailable`, mining does not start |
+| Every path fails to load | `scorer.unavailable` (or the single candidate's code) |
+| Missing symbol or ABI not 2 | `scorer.abi_mismatch` |
+| Unknown or missing CPU backend | `scorer.abi_mismatch` |
+| Version string empty | `scorer.version_unreadable` |
+| Requested GPU/auto on a CPU-only library | `scorer.backend_unavailable` |
+| Init status non-zero | `scorer.init_failed` |
+| Scoring call non-zero | mapped scorer code; worker stops with a fatal state |
+| Parent shift disagreement | `scorer.parent_shift_mismatch`; worker stops |
+| Thread exits | worker state `Stopped`, reason `scorer thread exited`; the TUI stays running |
 
-The scorer library is trusted local code. There is no signature scheme yet; SHA-256 from
-the release manifest and installer checksums are the current integrity check.
+A fatal scorer failure stops the worker but never submits an unscored candidate. On the
+next job or reconnect the worker is restarted from the current nonce position when one is
+available.
+
+## Verification
+
+```sh
+cargo test -p glyph-scorer
+cargo test -p glyph-scorer --test scorer
+```
+
+The tests cover device mask mapping and exact-name parsing, the candidate gate and
+best-candidate rule, nonce construction and range walking, library candidate precedence and
+cache naming, and the typed error for a missing library. They require no release artifact
+or installed scorer library.
+
+## Integrity and licensing
+
+The scorer library is trusted local code. There is no signature scheme; the release
+manifest SHA-256, the installer's `SHA256SUMS` check, and the updater's pre-install
+checksum are the current integrity controls. The miner is Apache-2.0; the scorer
+repository's own code is Apache-2.0, while its vendored `qubic/core` kernels retain the
+upstream source-available anti-military license. The miner redistributes only the compiled
+library and does not relicense it.

@@ -1,475 +1,316 @@
-# TUI design
+# Terminal UI
 
-The miner is a keyboard-driven terminal application rendered with OpenTUI React. It uses
-the alternate screen, a single full-window layout, and no mouse interaction. All values are
-live pool/scorer data or explicit empty/stale placeholders; the UI never synthesizes
-numbers, nodes, sparklines, or verdicts.
+The miner's interface is a native OpenTUI shell in Rust. It runs on the calling thread,
+polls the mining supervisor on a 250 ms timer, and repaints from immutable snapshots. It does
+not block on the network, the scorer, or a channel.
 
-Status: the dashboard, mining and ANN pages and the status bar render the live `MiningView`
-snapshot (session, epoch, job, scorer, artifacts, verdicts, worker counters, credit and clock
-offset). Settings, the rig prompt, and the payouts page are implemented. Payouts reads the pool's
-rig-scoped ledger over authenticated HTTP (`GET /v1/rig/ledger/{balance,credits,payouts}`) with the
-same rig credential as the GPP/1 session and renders explicit loading, empty, stale, and
-unavailable states; dashboard values that are not in the session snapshot remain `—`.
+The shell uses one fixed dark palette (explicit RGB values) and Unicode geometric glyphs.
+Appearance is not configurable. There is no animation loop: the only moving element is the
+connection spinner while a session is resolving. Sparklines and gauges change only when a
+new snapshot reports a new value.
 
-## Minimum terminal and grid
+## Terminal minimum and layout
 
-The supported minimum is **80 columns × 24 rows**. The window is divided into four fixed
-rows plus a body:
+The supported minimum is **80 columns × 24 rows**. Below either dimension the shell is
+replaced by a size gate:
 
 ```text
-row  1         header            brand, epoch/phase, connection state
-row  2         navigation        page tabs and keymap hint
-rows 3..22     body              active page (20 rows at the minimum)
-row  23        status bar        phase, inflight, credit, queue, scorer, clock
-row  24        key hints         contextual global and page keys
+◈ GLYPH POOL / MINER
+
+terminal too small
+79x23 · requires 80x24
+resize to continue · ctrl+c quit
 ```
 
-- Width below 80 or height below 24 replaces the UI with the size gate. The previous page
-  state is preserved; resizing back restores it without reconnecting.
-- Above 80 columns the body centers on a maximum 120-column content area. Above 24 rows the
-  body grows: tables show more rows, the ANN canvas gains dot rows, and blank space is
-  added below content rather than stretching panels.
-- Every bordered region uses hairline edges and corner-only frame caps (`┌ ┐ └ ┘`) with a
-  label in the top-left. There are no heavy borders, filled title bars, or background
-  washes. In ASCII mode, corners become `+`, lines `-`/`|`.
-- The brand is graphite/monochrome. The header uses the terminal font in uppercase with
-  letter spacing: `GLYPH POOL / MINER`. The terminal cannot load Space Grotesk/Geist, so
-  the TUI approximates the brand with spacing, hairlines, and restrained ANSI colors; the
-  logo is not redrawn in cell art.
+The previous page and state are kept while the gate is visible; resizing back restores the
+same route without reconnecting.
 
-### ASCII wireframe conventions
-
-The wireframes below are 80×24 and use ASCII for portability. `<...>` marks a value that
-comes from the session/provider/scorer at runtime, not sample data. `----` is a hairline
-section rule; actual rendering uses box-drawing characters unless `--ascii` is set.
-
-## Header, navigation, status
+At the minimum size the shell is:
 
 ```text
- GLYPH POOL / MINER                    epoch <n>  <phase>          * live <ms>ms
- [1] dashboard  [2] mining  [3] ann  [4] payouts  [5] settings        ? keys
+row  1        header      brand, breadcrumb, connection, epoch, UTC clock
+rows 2..22    middle      16-column sidebar + content area
+rows 3..22    body        active page (top padding row 2 is blank)
+row  23       status      rig, connection, shares, scorer, errors
+row  24       hints       global keys, then the newest error
 ```
 
-- Header left: `GLYPH POOL / MINER`; no logo art. Header center: epoch number and normalized
-  phase when known, otherwise `epoch —`. Header right: connection glyph and RTT.
-- Connection glyphs are text-bearing and never color-only: `* live`, `~ syncing`,
-  `! degraded`, `x offline`, `? unknown`. A stalled session shows `x offline (retry <n>s)`.
-- Navigation shows five page tabs; the active tab is inverse-video with brackets. The rig
-  prompt hides the tabs because there is no shell until a credential is stored.
-- Status bar: masked rig and storage source, then `phase`, in-flight/cap, credited and
-  pending score, bounded queue depth, scorer health, and clock offset. Missing values are
-  `—`; they are never zero-filled.
-- Hints change per page and omit any key not currently active. `? keys` always opens the
-  full map.
+- The sidebar is 16 columns wide, with a right border and one row of vertical padding,
+  six route entries with a leading space, and `v<version>` / `<channel>` pinned at the
+  bottom.
+- The page body is `width - 18` cells wide (16 sidebar + 2 content padding) and
+  `height - 4` cells tall. At 80×24 that is 62×20.
+- There is no maximum content width and no centering on large terminals. Taller terminals
+  reveal additional height-gated sections; wider terminals fit more content per row and
+  enable the fourth dashboard/mining card at 76 content cells.
+- Content that does not fit is clipped. There is no vertical or horizontal page scrolling.
 
-### Global keybindings
+A page always starts with a title row and a full-width rule. The title is the route name in
+uppercase on the left and page context on the right.
 
-| Key | Action |
+## Routes
+
+Six routes, in navigation order:
+
+| Key | Label | Icon | Page title | Right-hand context |
+| --- | --- | --- | --- | --- |
+| `1` | dashboard | `▦` | `DASHBOARD` | `updated HH:MM:SS` or `updated —` |
+| `2` | mining | `◆` | `MINING` | connection state, `paused by user`, or `no rig ID` |
+| `3` | workers | `◇` | `WORKERS` | `rig · session · mode` |
+| `4` | ann | `▧` | `ANN COLONY` | `provider tree`, `job parent ANN`, or `awaiting job` |
+| `5` | payouts | `◉` | `PAYOUTS` | `epoch credit` |
+| `6` | settings | `◍` | `SETTINGS` | `runtime · release` |
+
+The header brand glyph is `◈`. Route icons are always accompanied by the text label; no
+state is encoded by color or icon alone.
+
+## Chrome
+
+### Header
+
+Left: `◈  GLYPH POOL / MINER  ›  <label>`, plus a `rig required` warning when no credential
+is configured.
+
+Right:
+
+- a connection label (`? unknown`, `~ resolving`, `~ handshake`, `* live`, `~ syncing`,
+  `! degraded`, `x offline`), with a spinning frame (`◐ ◓ ◑ ◒`) in place of the leading
+  glyph while connecting, handshaking, or syncing;
+- `Nms` round-trip time, only while `* live` and a sample exists;
+- `epoch <n> · <phase>`, when known;
+- `HH:MM:SSZ`, always UTC.
+
+### Status bar
+
+At 110 columns or wider the bar shows `rig`, `store` (credential source), `conn`, `epoch`,
+`shares` as `<inflight>/<queued>q`, `credit`, `scorer` as `<device> <state>`, `clock` as a
+signed offset, and `errors` (`ok` or a count). Below 110 columns only `rig`, `conn`,
+`shares`, `scorer`, and `errors` are shown.
+
+Missing values are `—`; the UI does not zero-fill or synthesize them. A queue-full flag is
+highlighted on the shares field.
+
+### Hints
+
+The bottom row is constant across pages:
+
+```text
+1-6 pages · [ ] cycle · r refresh · R reconnect · ? keys · q quit
+```
+
+If the snapshot carries an error, the newest one is appended to the row. The row is clipped
+at the terminal width rather than wrapped.
+
+## Keyboard and mouse
+
+| Input | Action |
 | --- | --- |
-| `1` … `5` | Go to dashboard, mining, ANN, payouts, settings |
-| `[` / `]` | Previous/next page (wraps) |
-| `g` then `d`/`m`/`a`/`p`/`s` | Mnemonic page jump; 750 ms leader timeout, `Esc` cancels |
-| `Tab` / `Shift+Tab` | Move focus within the page (panels, fields, actions) |
-| `r` | Refresh the active page from the pool (no socket reconnect) |
-| `R` | Reconnect now / retry the failed subsystem shown in the banner |
-| `?` | Open the keymap overlay |
-| `Esc` | Close modal/overlay; cancel an edit; no effect at page root |
-| `q` | Quit; confirmation only if shares are pending or settings are unsaved |
-| `Ctrl+C` | Immediate quit, no confirmation, best-effort close |
-| `u` | Settings: check for a miner update (never installs) |
-| `e` | Settings: replace the stored Rig ID |
-| `x` | Settings: forget the stored Rig ID (confirmation) |
+| `1` … `6` | Go directly to a route |
+| `[` / `]` | Previous / next route, wrapping |
+| `Tab`, `→`, `↓` | Next route, wrapping |
+| `Shift+Tab`, `←`, `↑` | Previous route, wrapping |
+| `g` then `d`/`m`/`w`/`a`/`p`/`s` | Jump to the named route; 750 ms leader window, `Esc` cancels |
+| `r` | Send `Refresh` on the existing session |
+| `R` | Send `Reconnect` |
+| `Space` | On Mining only: pause/resume local production |
+| `?` | Open the key-map overlay |
+| `Esc` | Close the key map or quit confirmation; cancel a pending leader key |
+| `q` | Quit; asks for confirmation only while shares are in flight or queued |
+| `Ctrl+C` | Quit immediately, without confirmation |
 
-`q` and `Ctrl+C` always run the shutdown sequence: stop producing shares, close GPP/1,
-shut down the scorer, restore the terminal. `Ctrl+C` is never trapped behind a modal.
+There are no page-level keys beyond these. Verdict tables are not selectable; there is no
+copy, filter, zoom, pan, follow, or inline editor. `Space` on any other route does nothing.
+
+Mouse input is limited to:
+
+- a left click on a sidebar route to navigate;
+- a left click on a Mining control (`pause`/`resume`, `reconnect`, `refresh`, `start`) to
+  send that command.
+
+No other element is clickable, and there is no wheel scrolling.
+
+### Quit
+
+`q` quits immediately unless `inflight + queued` shares are unresolved. In that case a modal
+reports both counts, explains that quitting stops production and leaves unresolved shares
+queued, and waits for `Enter` (quit) or `Esc` (keep mining). `Ctrl+C` always quits at once.
 
 ## Pages
 
-### Rig credential
-
-Shown when no Rig ID was supplied by `--rig`/`GLYPH_RIG_ID` and none is stored, or when
-the user chooses Replace/Forget in Settings. There is no account login and no registration
-flow. The field is hidden and accepts paste. The nav row is replaced by a rig label.
-
-```text
- GLYPH POOL / MINER                                            rig required
- RIG CREDENTIAL  ·  connect this miner with a Rig ID                   ? keys
- ------------------------------------------------------------------------------
-  GLYPH POOL
-  community mining for qubic l1
-
-  create a rig at https://pool.glyphq.org/dashboard
-  then paste its Rig ID. no account or password is used.
-
-  rig id
-  > •••••••••••••••••••••
-
-  [enter] save    [ctrl+v] paste    [esc] clear field
-  stored at ~/.config/glyph-pool/credentials · mode 0600
-
-  local validation only; the pool checks the credential on connect
-
- api <url>
- the Rig ID is never written to config, logs, or terminal output
- ------------------------------------------------------------------------------
- rig ••••…6789 store not stored   phase — inflight — credit — queue — pool not connected
- enter save rig  ·  ctrl+v paste  ·  ? keys  ·  ctrl+c quit
-```
-
-- `Enter` validates locally (non-empty, ≤4096 bytes, no internal whitespace), writes the
-  `0600` credential file atomically, and opens the shell. `Esc` clears the field; during a
-  replacement it cancels and keeps the old credential.
-- The full Rig ID is never rendered. A storage failure keeps the previous credential and
-  reports `rig.storage`; a group/world-readable credential file is refused with
-  `rig.permissions`.
-- No rig-validation HTTP request is made from this page. The GPP/1 layer reports the pool's
-  `auth.*` result. See [`AUTH.md`](AUTH.md).
+All page values come from the latest `UiState`, projected from a mining snapshot. Nothing is
+sampled, projected, or estimated by the page except the rolling display history described
+below. Empty and unavailable states are explicit.
 
 ### Dashboard
 
-The default page after the Rig ID is saved. It answers: which rig is configured, what
-epoch/job is active, is work flowing, and what did the pool/provider last say. It never
-displays projected earnings as confirmed.
+Content, top to bottom:
 
-```text
- GLYPH POOL / MINER                    epoch <n>  <phase>          * live <ms>ms
- [1] dashboard  [2] mining  [3] ann  [4] payouts  [5] settings        ? keys
- DASHBOARD                                                   updated <hh:mm:ss>
- ------------------------------------------------------------------------------
- rig       <masked>               assignment  <claimed|pending|released>
- credential <0600 file>           epoch       <n> / <phase>
- job       <jobId>                 deadline    <hh:mm:ss> (<n>s)
- anchor    <tick>                  parent      shift <n>  ann <n> bytes
- task      <taskId>                artifact    <verified|cached|fetching>
- ------------------------------------------------------------------------------
- hashrate  <rate> H/s   avg <rate>   peak <rate>   window <n>s
-           <sparkline>
- ------------------------------------------------------------------------------
- inflight  <n>/<cap>          pending <score>  credited <score>  queue <n>
- shares    accepted <n>   provider final <n>   duplicate <n>
- session   <sessionId>   uptime <time>   rtt <ms>   resume <yes|no>
- ------------------------------------------------------------------------------
- verdicts
- <hh:mm:ss>  <shareId>  <stage>  <status>  <reason>
- <hh:mm:ss>  <shareId>  <stage>  <status>  <reason>
- <hh:mm:ss>  <shareId>  <stage>  <status>  <reason>
- no verdicts in this session; values are never synthesized
- status  <phase>  inflight <n>/<cap>  queue <n>  scorer <ok|down>  clock +<n>ms
- [ ] pages  tab focus  r refresh  R reconnect  ? keys  q quit
-```
+1. Stat cards (5 rows each): `ASSIGNMENT` (connection label and endpoint), `HASHRATE`
+   (pool report and window, with a history sparkline), `SHARES` (accepted count and
+   submitted/rejected/pending detail; shown at 76 content columns or wider), and `SCORER`
+   (device and state, with backend/version detail). At 80×24 the three-card layout is used.
+2. Epoch progress gauge; job-deadline gauge; local-best score gauge at 38 content rows or
+   taller.
+3. `attempts/s` sparkline row, once at least two samples exist.
+4. Identity and state rows: `rig` (masked, with assignment), `credential` and `epoch` at 30
+   rows or taller, `job` (id and deadline, or `awaiting assignment`), `anchor` when a job
+   exists, `task` (artifact state and scorer), `shares` (counters), `worker`, and
+   `local best` at 30 rows or taller, plus `credit` and `session` at 38 rows or taller.
+5. Verdict table at 30 rows or taller: newest five rows, columns `time`, `share`, `stage`,
+   `status`, `reason`, `score`. With no verdicts the line reads
+   `no verdicts in this session; values are never synthesized`.
+6. Footer: the newest error, or a ready-state note that values are as received, or the
+   connection state and whether it is reconnecting.
 
-- `Enter` on a verdict row opens the full verdict (share id, stage, code, retry hint) in a
-  modal. `r` refreshes context/epoch/job via HTTP; it does not invent a new job.
-- With no active job: job/task fields show `awaiting assignment`, progress is
-  indeterminate, and mining controls are disabled.
-- If the socket is down but a snapshot exists, the page stays visible with a stale banner
-  and `updated <age> ago`; shares/accepted counts are not incremented optimistically.
-- At ≥100 columns, identity/epoch and hashrate/credit become side-by-side cards; the
-  content order and labels do not change.
-
-Page keys: `Enter` verdict detail, `j/k` move verdict selection, `g/G` first/last,
-`r` refresh, `y` copy selected share id (OSC 52, best effort with a confirmation message).
+The hashrate sparkline keeps the last 48 snapshots in which the pool reported a parseable
+hashrate; the `attempts/s` row keeps the last 48 local attempt-rate samples. History is
+memory-only and resets when the miner restarts.
 
 ### Mining
 
-Focus on the active job and the share pipeline. The page is read/write only in the sense of
-pause/resume of local production; it never edits provider state.
+`compact` means fewer than 30 content rows; `tall` means 40 or more.
 
-```text
- GLYPH POOL / MINER                    epoch <n>  <phase>          * live <ms>ms
- [1] dashboard  [2] mining  [3] ann  [4] payouts  [5] settings        ? keys
- MINING                                                        <active|paused>
- ------------------------------------------------------------------------------
- job       <jobId>                anchor <tick>      epoch <n> <phase>
- deadline  <hh:mm:ss> (<n>s)      difficulty <decimal>  targets <n>
- parent    ann <n> bytes  shift <n>   artifact <verified|cached|fetching>
- task      <taskId>  hash <short>     nonce range <start>..<end>
- ------------------------------------------------------------------------------
- inflight  <n>/<cap>             queue <n>/<max>      rate <n>/s
- hashrate  <rate> H/s   avg <rate>     stale <n>   rejected <n>
-           <sparkline>
- ------------------------------------------------------------------------------
- shares
- <hh:mm:ss>  <shareId>  <queued|sent|final>  <status>  score <n>  shift <n>
- <hh:mm:ss>  <shareId>  <queued|sent|final>  <status>  score <n>  shift <n>
- <hh:mm:ss>  <shareId>  <queued|sent|final>  <status>  score <n>  shift <n>
- <hh:mm:ss>  <shareId>  <queued|sent|final>  <status>  score <n>  shift <n>
- <hh:mm:ss>  <shareId>  <queued|sent|final>  <status>  score <n>  shift <n>
- <hh:mm:ss>  <shareId>  <queued|sent|final>  <status>  score <n>  shift <n>
- ------------------------------------------------------------------------------
- feed <live|paused>  backpressure <none|retry <n>ms>  scorer <ok|down>
- status  <phase>  inflight <n>/<cap>  queue <n>/<max>  scorer <ok|down>
- space pause  j/k scroll  f follow  y copy  r refresh  ? keys  q quit
-```
+1. Stat cards: `WORKER` (run state, attempts, rate, with rate sparkline), `HASHRATE`,
+   `LOCAL BEST` (error, shift, nonce), and `SHARES` in the wide layout. The fourth card is
+   shown when not compact and the content width is at least 76.
+2. Progress:
+   - compact: local-best score gauge and deadline gauge;
+   - otherwise: epoch/phase gauge, score gauge, deadline gauge.
+3. Job metadata when not compact: `rig`, `session`, and `epoch` rows. Then `job` (id, pool
+   and network thresholds, issuance time), `parent` (tick/index, error, shift, ANN bytes),
+   and `nonce` range; with no job, `job  awaiting assignment`. `task` shows artifact
+   verification, targets, shift limit, and public-key availability; artifact errors add a
+   warning row.
+4. Live feed: `worker` and `local best` rows when not compact; `shares` counters; and at 40
+   rows or taller `credit`, `feed` (`live`, `paused by user`, `paused (queue)`,
+   `paused (scorer)`, plus queue/backpressure), and a `stop` reason when present.
+5. Controls: `pause`/`resume`, `reconnect`, `refresh`, `start`; each is clickable and acts on
+   the live session.
+6. Verdict table at 32 rows or taller: newest 4 rows, or 8 when tall, columns `time`,
+   `share`, `stage`, `status`, `reason`, `score`, `credit`. Empty state:
+   `no share has been judged in this session`.
+7. Footer: newest error, or `pool and scorer events only; no synthetic metrics`; plus a
+   `reconnecting` line when that flag is set.
 
-- `Space` pauses/resumes local share production. Pausing does not cancel in-flight shares or
-  the provider assignment; the status shows `paused by user`.
-- `j/k` scrolls the share feed; `f` toggles follow (newest at bottom). `y` copies the
-  selected share id. `Enter` opens share detail: idempotency key, job/nonce, local score,
-  pool stage, provider stage, duplicate flag, retry hint.
-- The inflight line is the authoritative in-flight allowance (`maxInflightShares`); `queue`
-  is local and bounded.
-  If the queue is full, the page shows `! queue full — submission paused`, not a silent
-  drop.
-- When the scorer is down, `feed` becomes `paused (scorer)` and new candidates are not
-  produced. Existing in-flight shares still resolve.
-- Job cancelled/expired: the share list is retained for the session with a `cancelled` or
-  `expired` badge; no new shares are produced.
-- No active job: body shows `awaiting assignment` and the key hints remain available.
+### Workers
+
+`rig · session · mode` page:
+
+- `rig` (masked), `credential` (the file path and `mode 0600` when file-backed, an
+  environment/CLI source label, `memory only`, or not configured), `mode` (configured
+  accounting mode or pool default);
+- `session` with connection label and endpoint; `session id` and `latency` at 22 rows or
+  taller;
+- at 26 rows or taller, cards for `HASHRATE`, `ATTEMPTS`, and `ACCEPTED`;
+- `worker` (state, elapsed, attempts, candidates); `best` (score, shift, nonce) at 28 rows
+  or taller; `scorer` health and error;
+- a `share acceptance` gauge, `shares` totals, pending/queued/inflight counts, a dropped
+  or queue-full warning, and the last entry in the snapshot's verdict list;
+- the oldest retained error, when any;
+- rotate/revoke guidance: rotate the rig in the pool dashboard and replace the credential,
+  or remove the rig and delete the local credential file. The Rig ID is never printed, and
+  the device holds no wallet keys.
 
 ### ANN
 
-The colony-tree visualization. The detailed rendering contract is in
-[`ANN.md`](ANN.md). At 80×24 the canvas shares the body with a compact legend, walk
-summary, and hashrate sparkline.
+The colony-tree projection is read-only and deterministic. It draws only nodes supplied by
+the pool.
 
-```text
- GLYPH POOL / MINER                    epoch <n>  <phase>          * live <ms>ms
- [1] dashboard  [2] mining  [3] ann  [4] payouts  [5] settings        ? keys
- ANN COLONY                                            epoch <n>  <phase>
- phase [##########----------] <pct>%    walk <visited>/<total>    shift <n>
- ------------------------------------------------------------------------------
- +----------------------------------------------------------+  score dim->bright
- |                      o root <hash>                       |  shift  v . ^
- |           o-----------+-----------o                     |  depth  0
- |      o----+----o           o----+----o                  |  1
- |   o--+--o   o--+--o     o--+--o   o--+--o               |  2
- |         o------ current walk ------o                    |  3
- |   o--+--o   o--+--o     o--+--o   o--+--o               |  4
- |      o----+----o           o----+----o                  |  5
- +----------------------------------------------------------+  score dim->bright
- sampled <shown>/<total> nodes   depth <d>   hidden <n>   age <n>s
- walk  <node>  score <n>  shift <n>  parent shift <n>
- hashrate <rate> H/s  <sparkline>   redraw <n>fps  motion <on|reduced>
- selected <node>  children <n>  sampled score <n>  shift <n>
- no tree yet: awaiting the provider's root/parent ANN
- note  provider scores are authoritative; the local scorer is advisory
- legend  path double line · selected [ ] · hidden +n · depth window <d>
- source  <provider snapshot|partial>   refreshed <hh:mm:ss>   stale <yes|no>
- status  <phase>  walk <v>/<t>  sampled <s>/<t>  scorer <ok|down>
- arrow pan  +/- zoom  0 reset  f fit  space follow  s stats  ? keys  q quit
-```
+- With no job and no ANN state, the page states
+  `ANN unavailable until a job is assigned` and that no node, score, shift, or path is drawn
+  without provider data.
+- Otherwise: `phase` (epoch and percent), `walk` (current node and visited/total), and `root`
+  (id, error, shift) rows.
+- The canvas height is `clamp(content height - 16, 4, 14)` rows. Nodes are laid out
+  depth-first; siblings sort by `ranking_key` when both have one, with missing keys last.
+  Each depth occupies two rows and each leaf two columns. A node is one character:
+  `O` root, `◉` current walk node, `█` an ancestor of the current node, `o` any other node.
+  Edges are drawn as braille dot lines between provider parent and child.
+- Below the canvas: `sampled` dimensions (`width x height cells`, shown/total nodes, depth,
+  `partial` when the provider flagged it, and hidden space/depth counts), ANN byte count and
+  supplied node count, the current/root node detail, the source (`provider tree projection +
+  job.parent ANN` or `job parent ANN (provider bytes, opaque)`), and the legend.
+- When the tree is truncated, hidden counts are reported; nodes are never invented to fill
+  the canvas.
 
-- `Space` toggles following the current walk; without a walk it is disabled. `f` fits the
-  visible tree, `0` resets pan/zoom. `s` toggles the selected-node stats strip.
-- The canvas is read-only. Selection moves with arrow keys; `Enter` pins the selected node
-  detail, `Esc` clears selection.
-- If data is stale, a `! stale <age>s` label replaces `age`; if only a partial sample is
-  available, the footer says `sampled <shown>/<total>` and never implies completeness.
-- Reduced motion freezes continuous redraw and animations but keeps navigation and value
-  updates on data changes.
+There is no pan, zoom, selection, fit, follow, or node stats mode. Those keys are not
+handled.
 
 ### Payouts
 
-A read-only view of the pool ledger: derived balance, confirmed credits, and the owner's payout
-history. Data comes from three HTTPS reads on the configured API origin, authenticated with the
-rig credential (`Authorization: Bearer <rig ID>`), with a 10-second timeout and no mutations. The
-pool exposes no destination address on this surface, and the miner never constructs or signs
-payouts. All amounts are decimal strings from the pool; the page never sums them locally.
+A read-only view of the pool-issued epoch credit. It makes no HTTP requests and constructs
+no payouts.
 
-```text
- GLYPH POOL / MINER                    epoch <n>  <phase>          * live <ms>ms
- [1] dashboard  [2] mining  [3] ann  [4] payouts  [5] settings        ? keys
- PAYOUTS                                                          pool ledger
- ------------------------------------------------------------------------------
- balance     <decimal> <unit>    reserved <decimal>    paid <decimal>
- credits
-   latest <n> confirmed · newest first
-   <epoch>   <weight> weight    <score> score   <evidence>
-   <epoch>   <weight> weight    <score> score   <evidence>
- ------------------------------------------------------------------------------
- payouts
-   requested  amount           status     reference
-   <hh:mm:ss> <decimal>        <state>    <tx/ref|—>
-   <hh:mm:ss> <decimal>        <state>    <tx/ref|—>
- ------------------------------------------------------------------------------
- ledger synced · updated <hh:mm:ss>
- amounts are decimal strings · r refresh · read-only; never constructs payouts
-```
-
-- The balance is the ledger's `available`, `reserved`, and `paid` projection; `reserved` covers
-  requests in `requested`/`approved`, and `paid` only appears after an external transfer reference.
-- Credits show the newest 50 confirmed rows, three on screen; the section header reports how many
-  the pool returned. Each row carries its weight, provider score, and evidence kind.
-- Payout history shows the newest four requests with their state and external reference; the
-  section label reports the total returned. A payout is never shown as paid without a reference,
-  and no local status is inferred.
-- Explicit empty states: `no confirmed credits recorded` and `no payout requests recorded`.
-- `401`/`403` renders `rig credential rejected`; a missing route renders `pool has no rig-scoped
-  ledger endpoint`; network, timeout, and malformed-response failures name their cause.
-- A failed refresh keeps the last successful snapshot and labels the ledger `stale · updated
-  <hh:mm:ss>`; it never blanks real values or invents replacements.
-- `r` refreshes the snapshot. The page has no copy or pagination controls: the pool returns the
-  full payout history and the newest 50 credits, and no page cursor exists.
-
-Page keys: `r` refresh.
+- Epoch line with phase and time remaining, plus an epoch-window gauge; with no epoch,
+  `no epoch yet · the pool assigns the credit window after the handshake`.
+- Credit: `accepted shares`, `pending score`, and `credited score` cards at 24 rows or
+  taller, followed by a credit line. With no credit, an explicit
+  `awaiting the pool's credit message` state and a note that credit appears only after the
+  pool accepts a share for the epoch.
+- Ledger state derived from the connection: credited, synced with no credit yet, syncing,
+  unassigned, degraded, stale (last credit retained), or unavailable. It also shows the
+  last update time, the epoch window in Unix seconds, and session share counters.
+- Recent final verdicts with a credit value at 30 rows or taller (up to four).
+- Invariants: credit and scores are pool-issued; the device holds no wallet, private key, or
+  payout authority; decimals are pool-issued and `r` refreshes.
 
 ### Settings
 
-A read-only view over the immutable startup config plus release and rig actions. Secrets
-are never editable here.
+Configuration provenance, not an editor:
 
-```text
- GLYPH POOL / MINER                    epoch <n>  <phase>          * live <ms>ms
- [1] dashboard  [2] mining  [3] ann  [4] payouts  [5] settings        ? keys
- SETTINGS                                                   runtime + release
- ------------------------------------------------------------------------------
- release     <version> · <channel> [default] · auto <notify|off> [default]
- install     <install path|— (running from source)>
- update      <not checked|up to date · checked hh:mm:ssZ|update available|error code>
- [u] check for updates        glyph-miner update installs a release
- ------------------------------------------------------------------------------
- api         <url>            [default]
- ws          <url>/gpp/v1     [default]
- scorer      <path>           [default]
- device      <cpu|gpu|auto>   [default]
-             GPU scoring is not implemented; gpu/auto mining fails closed
- display     <theme> [default] · color <on|off> [default]
- layout      ascii <on|off> [default] · reduced motion <on|off> [default]
- rig         ••••…6789 · 0600 file
- storage     <credential path> · mode 0600
- config      <path> · loaded|not present
- ------------------------------------------------------------------------------
- [e] replace rig        [x] forget rig
- replace opens a hidden Rig ID field; forget removes only the local copy
-```
+- release version, channel with its source, and `update check` on/off with its source;
+- resolved values with `[cli]`, `[env]`, `[file]`, or `[default]`: `api`, optional live
+  `session` endpoint at 22 rows or taller, `device`, `scorer` path (the literal UI label
+  `bundled beside the executable` appears when no path is configured), backend/ABI/version
+  when loaded, `mode`, and the config path with the count of file-sourced values;
+- a warning that GPU scoring is not implemented and `gpu`/`auto` fail closed;
+- identity: masked `rig` with source, `storage` path with `mode 0600`, and a note that the
+  Rig ID is masked and never logged;
+- scorer state and error;
+- the key map, packed into columns, with an overflow note pointing at `?`;
+- the oldest retained error.
 
-- `release`, `channel`, `install`, `update`, and the check action are always shown. A
-  startup check is notify-only; `u` runs the same check manually. There is no fake
-  download percentage and no install from the TUI.
-- `e` opens the hidden Rig ID field; the old credential remains active until the new one is
-  written successfully. `x` asks for confirmation and deletes only the local `0600` copy.
-- The full Rig ID is never displayed. Storage is `~/.config/glyph-pool/credentials`; see
-  [`AUTH.md`](AUTH.md).
-- API/WS URL, scorer path, and device changes require a restart; the page marks the source
-  of each value but does not edit it in this slice. A non-`cpu` device shows the
-  fail-closed note above; the Dashboard/Mining scorer line repeats the configured device
-  and `scorer.backend_unavailable` when the library has no GPU kernel.
+Settings does not offer credential replacement or forgetting, account login, or a mode
+editor.
 
-Page keys: `u` check updates, `e` replace rig, `x` forget rig, `Esc` cancel a pending rig
-edit.
+## Display widgets
 
-## Error and offline states
+### Stat cards
 
-Errors are rendered in three layers:
+Five rows high with a rounded border: icon and uppercase label, value with muted detail, and
+an optional one-row sparkline. Cards in a row share the available width equally, with a
+minimum of 16 cells; a card with no history keeps its height.
 
-1. **Header/status**: connection glyph and phase.
-2. **Page banner**: one line under the page title with code, short message, and a retry
-   action/time. The page content stays visible but marked stale where applicable.
-3. **Modal**: only for errors requiring a decision (rig credential rejected, terminal too
-   small is not a modal; it is a full-screen gate).
+### Sparklines
 
-Offline banner:
+One row of block bars (`▁▂▃▄▅▆▇█`), newest sample at the right edge. Up to 48 samples are
+kept per series. The visible window scales to its largest finite sample; non-finite or
+non-positive values render the lowest bar. With no samples the row renders `—`. Sparklines
+appear on the dashboard hashrate card, the dashboard `attempts/s` row, and the mining
+`WORKER` card.
 
-```text
- ! offline · pool unreachable · retry <n>s (attempt <n>/<max>) · stale <age>
-```
+### Gauges
 
-- `R` triggers an immediate retry and resets the countdown. A rig credential rejection
-  does not count down; it shows `replace rig required` and points at Settings `e`.
-- Cached values are marked with `(stale)`, the header shows `x offline`, and the status bar
-  shows `queue <n>` from the persisted bounded queue. Queued shares are never displayed as
-  accepted.
-- A partial provider outage that still permits sessions shows `! provider degraded`; jobs
-  may freeze while the session stays live. The UI says `awaiting assignment` rather than
-  showing an expired job as current.
-- A protocol version/capability failure shows a non-retrying modal with the negotiated vs
-  required versions and an "upgrade miner" message.
-- Artifact hash mismatch shows `artifact.hash_mismatch` with the expected/actual short
-  hash, drops the job, and requests a fresh job; it never scores an unverified artifact.
-- Scorer failure shows `scorer down` in the status bar, pauses production, and keeps the
-  page navigable. The scorer log is available from Settings.
+One row: `label [████░░░░] 50%`. The label column is half the width, clamped to 4–22 cells;
+the track is capped at 48 cells. Filled cells are `█`, empty cells `░`. An unknown ratio
+renders a `—` percentage and an empty track instead of guessing. Workers uses a share
+acceptance gauge; Payouts uses an epoch window gauge; Dashboard and Mining use epoch, job
+deadline, and local-best score gauges.
 
-Terminal gate:
+### Tables and rules
 
-```text
- GLYPH POOL / MINER
+Verdict tables use fixed column widths, uppercase muted headers, a rule beneath the header,
+and `—` for a missing cell. Section rules span the page width. Every value is clipped with
+`…` rather than wrapped.
 
- terminal too small
- current <w>x<h> · required 80x24
- resize to continue · q quit
-```
+## Data rules
 
-The gate does not clear session state or queue data. It replaces the whole window,
-including header/nav, until the size is sufficient.
-
-Generic modal (confirmations and detail):
-
-```text
- +----------------------------------------------------------------------------+
- | <title>                                                                    |
- |                                                                            |
- | <body: one to six wrapped lines, no secrets>                               |
- |                                                                            |
- | [ enter ] confirm        [ esc ] cancel                                    |
- +----------------------------------------------------------------------------+
-```
-
-Modals trap focus in the visible control set, `Esc` cancels unless destructive confirmation
-is already in progress, and `Ctrl+C` still quits. Error modals include a stable code and a
-redacted message; stack traces and tokens are never shown.
-
-## Accessibility and reduced motion
-
-- **No color-only meaning.** Every state has text or a glyph: `* live`, `! warning`,
-  `x error`, `? unknown`, `^`/`v` shift, `+` focus. Color is redundant.
-- **Contrast and theme.** `graphite` uses terminal default foreground/background plus ANSI
-  256 hairlines; it never assumes a light or dark background. `monochrome` disables all
-  color attributes; `high-contrast` uses bold/default foreground and avoids dim text.
-  `NO_COLOR` forces monochrome. Logos and scores never rely on a hue ramp alone.
-- **ASCII fallback.** `--ascii` maps `┌┐└┘─│├┤┬┴┼` to `+`, `-`, `|`, sparkline bars to
-  `_.-\` characters, and braille/block cells to `.#*`. Tree edges become `+ | - / \`.
-- **Reduced motion.** `--reduced-motion` or `reduced_motion = true` freezes cursor blink
-  usage, sparkline animation, ANN redraws, and progress interpolation. Sparklines update
-  only when a new sample has arrived; the ANN redraws on data, selection, or resize only.
-  Progress bars may still change on genuine events; they do not animate between values.
-- **Focus.** Focused panels get corner brackets and a `>` marker in addition to any color;
-  inactive panels use plain hairlines. Focus order is visual order. Dialogs trap focus.
-- **Keyboard only.** Every action is available without a mouse. No hover-only hints.
-  `Ctrl+C` always quits, even in a modal. Paste is supported; pasted Rig IDs remain
-  masked.
-- **Screen readers and copy.** The app avoids running spinners and repeated full-screen
-  redraws; the status bar is concise and textual. `y` copies identifiers/references via
-  OSC 52 where the terminal supports it, with a visible success/failure message. A
-  `--plain` log view is not required for v1; diagnostics go to the configured log file.
-- **Resize.** Any SIGWINCH triggers a re-layout; the minimum gate is applied before
-  rendering and never leaves partially drawn borders. Text wraps at word boundaries; no
-  horizontal scrolling for prose. Tables truncate identifiers in the middle with a
-  copyable full value.
-- **Not color-blind unsafe.** The score ramp has a labeled direction (`dim`/`bright`) and
-  the shift scale has signs and text; selecting a node shows numeric score/shift.
-
-## Component contract
-
-Implemented components under `src/components/` are `header`, `nav`, `status-bar`, `ann-canvas`,
-`keymap`, `modal`, `rule` and `update-banner`. `progress` and `sparkline` are reserved
-directories with no module. The intended responsibilities:
-
-| Component | Responsibility | State |
-| --- | --- | --- |
-| `header` | Brand, epoch/phase, connection glyph/RTT; no page data | implemented |
-| `nav` | Page tabs, active indicator, global keymap hint | implemented |
-| `status-bar` | Phase, in-flight/cap, credit, queue, scorer health, clock offset | implemented from the live session |
-| `progress` | Determinate/indeterminate bar with label and optional percent | reserved |
-| `sparkline` | Fixed-length sample ring, min/max labels, empty/stale state | reserved |
-| `ann-canvas` | Tree viewport, layout, sampling labels | implemented |
-| `keymap` | Overlay with global + current-page bindings, grouped by scope | implemented |
-| `modal` | Focus-trapped confirmation/detail/error surface with wrapped text | implemented |
-
-Pages compose the above from the live mining snapshot or the payouts controller; network and
-scorer lifecycles live in `src/lib`.
-
-## Rules against fake data
-
-- A value is rendered only after it arrives from auth, the pool/provider projection, or the
-  scorer worker. Absent values are `—`, `awaiting <thing>`, or an explicit empty-state line.
-- Progress is determinate only when start/end (or equivalent provider values) are known.
-  Otherwise it is indeterminate and labeled `unknown`.
-- Sparklines draw only real samples. With fewer than two samples, show `no samples yet`;
-  never pad with zeros.
-- The ANN canvas draws only nodes returned by the tree/prediction API. Hidden/decimated
-  nodes are reported as counts; they are not invented to fill the viewport.
-- Counts, balances, payouts, and verdicts are never calculated locally beyond simple
-  session counters derived from observed messages. Provider values are authoritative.
-- Wireframe placeholders in this document are design notation, not fixture data.
+- Every number, node, verdict, and connection state is projected from a mining snapshot or
+  the resolved config. The UI has no sample data and does not estimate earnings, hashrate,
+  score, credit, or ANN contents.
+- Missing values are `—` or an explicit waiting line. They are not zero-filled.
+- Sparkline and gauge history is display-only, bounded, and lost on restart.
+- The rig credential is never rendered; only the masked value and the credential file path
+  are shown.
+- The only animated element is the connection spinner while a connection attempt or resync
+  is pending. No continuous animation runs, so there is nothing else to freeze or disable.

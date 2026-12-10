@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use config::{Config, ConfigError};
+use glyph_scorer::ScorerLibrarySearch;
 use mining::{MiningCommand, MiningConfig, MiningHandle};
 use ui::UiConfig;
 
@@ -187,15 +188,16 @@ fn start_mining(
     home: &Path,
     rig_id: &str,
 ) -> MiningHandle {
-    let mut scorer_paths = Vec::new();
-    if let Some(library) = env.get("GLYPH_SCORER_LIB").map(String::as_str)
-        && !library.trim().is_empty()
-    {
-        scorer_paths.push(PathBuf::from(library.trim()));
-    }
-    if let Some(path) = config.scorer_path.clone() {
-        scorer_paths.push(path);
-    }
+    let configured = config.scorer_path.clone().unwrap_or_default();
+    let scorer_paths = glyph_scorer::scorer_library_candidates(
+        env,
+        &configured,
+        &ScorerLibrarySearch {
+            exec_path: env::current_exe().ok(),
+            platform: Some(std::env::consts::OS.to_owned()),
+            home: Some(home.to_path_buf()),
+        },
+    );
 
     mining::spawn(MiningConfig {
         rig_id: rig_id.to_owned(),

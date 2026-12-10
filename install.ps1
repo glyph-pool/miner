@@ -8,7 +8,7 @@
   Re-running the same command upgrades in place.
 
 .PARAMETER Version
-  Pin a release version, for example 0.2.0. Defaults to the selected channel.
+  Pin a release version, for example 0.2.1. Defaults to the selected channel.
 
 .PARAMETER Channel
   stable, beta, or nightly. Ignored when -Version is set.

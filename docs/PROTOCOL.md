@@ -1,31 +1,42 @@
 # GPP/1 client notes
 
 This is the miner-side implementation contract for GPP/1. The normative specification is
-the `protocol` repository (`spec/00`–`08`, JSON Schema, conformance fixtures). The miner
-consumes that specification as documentation and test vectors only: **there is no npm
-protocol package, no `package.json` in `protocol`, and no runtime dependency on the spec
-repository**.
+the sibling `protocol` repository (`spec/`, JSON Schema, conformance fixtures). The miner
+implements the wire contract; it does not depend on the spec repository at build or run
+time.
+
+## Crates and modules
+
+| Crate | Modules | Role |
+| --- | --- | --- |
+| `crates/gpp-core` | `codec`, `message`, `ids`, `validate`, `error`, `artifact` | canonical MessagePack, envelopes, typed payloads, identifiers, task artifact decoding |
+| `crates/gpp-client` | `wire`, `session`, `close` | WebSocket transport, handshake, heartbeat, resume, share outbox, reconnect |
+| `crates/mining` | `engine`, `artifact`, `scorer`, `nonce`, `share_state`, `view` | artifact fetch/verification, scoring thread, durable pending shares, snapshots |
+
+`gpp-core::Error` is the single typed failure used across subsystems: `code`, `message`,
+`category` (`auth`, `protocol`, `pool`, `provider`, `scorer`, `config`, `transport`,
+`internal`), `retryable`, and optional flat scalar details. Branch on `code`; messages are
+human-readable and may change.
 
 ## Transport
 
-- Endpoint: `${GLYPH_POOL_WS_URL}/gpp/v1`. `GLYPH_POOL_WS_URL` is an origin without a path
-  (`wss://api.pool.glyphq.org`); the version path is appended by the client and never
-  configured separately. Loopback `ws://127.0.0.1:4000/gpp/v1` is the only cleartext
-  exception.
-- Offer the WebSocket subprotocol `gpp.v1`; accept it only if the server selects it. A
-  different selected subprotocol is a version error: close and report, do not continue.
-  Omitting the subprotocol selection is tolerated in v1 because `hello` also negotiates.
-- TLS 1.2+ with certificate validation is mandatory. Never disable certificate checks for a
-  configurable "insecure" mode; loopback cleartext is the only development path.
-- One binary WebSocket data frame carries exactly one MessagePack envelope. Text frames are
-  a protocol violation. Never concatenate envelopes or split one across WebSocket messages.
-  Enforce the 262 144-byte limit while reassembling fragments, before allocating.
-- Do not negotiate `permessage-deflate`. MessagePack is already compact; compression is an
-  amplification vector.
-- Control ping/pong is handled by the WebSocket library. Application `ping`/`pong` is a
-  separate envelope; answer every application `ping` with a `pong` carrying the same
-  `nonce`. The miner sends its own `ping` at most once per second, and ideally only when
-  measuring RTT, never as a keepalive replacement.
+- Endpoint: the configured `ws_url` origin plus `/gpp/v1`. `glyph-miner` appends the route
+  exactly once, so `wss://api.pool.glyphq.org` becomes
+  `wss://api.pool.glyphq.org/gpp/v1`; a value that already ends in `/gpp/v1` is unchanged.
+  Trailing slashes are trimmed.
+- The URL must be an origin: no path, query, fragment, or credentials. `wss` is required;
+  `ws` is accepted only for a loopback host.
+- The client offers the WebSocket subprotocol `gpp.v1`. If the server selects a different
+  subprotocol the session ends with `protocol.version` and close code `4003`; an omitted
+  selection is tolerated because `hello` also negotiates.
+- One binary WebSocket frame carries exactly one MessagePack envelope. A text frame is a
+  protocol violation. Frames above 262 144 bytes are rejected before decoding and close
+  with `1009`.
+- The client asks for no WebSocket compression extension. TLS uses rustls with WebPKI
+  roots; there is no insecure switch.
+- Control ping/pong belongs to the WebSocket library. Application `ping`/`pong` is a
+  separate envelope: every application `ping` is answered with a `pong` carrying the same
+  `nonce` and, when known, `serverTime`.
 
 ## Envelope and MessagePack profile
 
@@ -41,220 +52,251 @@ Every envelope has exactly five fields:
 }
 ```
 
-- `v` is the integer major; anything other than `1` is `VERSION_UNSUPPORTED`.
-- `type` is the registry string; `id` is a ULID (26-character Crockford base32); `ts` is
-  unix milliseconds, `uint64`.
-- There is no `reply_to`. Correlate replies by payload IDs (`shareId`, `jobId`) and errors
-  by `error.payload.ref` where present.
-- MessagePack profile: nil, bool, integer, string, binary, array, map only. Floats,
-  extension types, non-string keys, duplicate keys, and nil for an absent optional field
-  are protocol violations. Bytes use `bin`, never hex/base64. Envelope nesting is at most
-  8, maps at most 64 entries, arrays at most 4096 entries.
-- `msgpackr` is used with record/extension features disabled (`useRecords: false`, no ext
-  types). Decode to `unknown`, then validate with `zod` and a recursive guard that rejects
-  floats, extension markers, non-string keys, and trailing bytes. Do not trust
-  `msgpackr`'s permissive decoding as schema validation.
-- Integer fields that may exceed 2^53 (timestamps, counters, `share.nonce`, nonce ranges)
-  are carried as decimal strings in the JSON projection and as `uint64` on the wire; decode
-  them without precision loss. Digests and ANN are `bin`, never hex/base64. The scorer
-  request's own nonce field is `bin(32)` and is unrelated to the GPP/1 share nonce.
-- Reject envelopes over the per-type limits (`hello`/`welcome` 8 KiB, `job` 256 KiB,
-  `share` 128 KiB, `verdict`/`hashrate` 8 KiB, and so on) before dispatch.
+- `v` must be the integer `1`; anything else is `protocol.version`.
+- `type` must be one of the 15 registered types; an unknown type on an inbound envelope is
+  reported as `protocol.unknown_type` and does not close the session.
+- `id` must be a canonical 26-character uppercase Crockford base32 ULID.
+- `ts` is a `uint64` unix millisecond timestamp.
+- `payload` must be a MessagePack map.
+- There is no `reply_to`. Replies correlate by payload IDs (`shareId`, `jobId`); errors
+  correlate by `error.payload.ref` when present.
 
-The client keeps a strict decoder in `src/lib/protocol`: frame → unverified map → schema
-validation → typed message. A decode failure closes with `4004 PROTOCOL_VIOLATION` and
-never reaches React state.
+The encoder emits shortest integer widths, string map keys sorted by UTF-8 bytes, `bin`
+for bytes, and no floats, extension types, negative integers, duplicate keys, or trailing
+bytes. The decoder runs a structural scan before `rmpv`, so decoder leniency cannot bypass
+the profile:
 
-## Handshake
+| Limit | Value |
+| --- | --- |
+| Maximum frame | 262 144 bytes |
+| Maximum nesting depth | 8 |
+| Maximum map entries | 64 |
+| Maximum array entries | 4096 |
 
-```text
-TLS + WSS upgrade → hello → welcome → epoch / job / difficulty → ready → shares
-```
+Canvas-level limits: `PARENT_ANN_BYTES = 34_816`, `TASK_WINDOW_WIDTH = 8_760`, and
+`MAX_TARGET_LENGTH = 65 536`.
 
-1. The pool has 10 s to receive `hello`. Send it immediately after the upgrade.
-2. `hello.payload`:
+`hello` and `welcome` carry canonical semver strings and `gpp/<name>-<version>` capability
+tokens. Capabilities are capped at 32 entries. Timestamps and counters are `uint64`; share
+nonces, thresholds, scores, and hashrates are decimal strings on the wire and in the JSON
+projection, and the miner never parses them through a float. Digests and ANN bytes are
+`bin`, never hex or base64. The scorer's 32-byte nonce is distinct from the GPP/1 share
+nonce.
 
-   | Field | Client value |
-   | --- | --- |
-   | `protocolVersion` | `"1.0.0"` (semver; major must match the pool) |
-   | `client.name` | `"glyph-tui"` |
-   | `client.version` | miner build version, `0.1.0` for this release |
-   | `client.platform` | `linux`, `macos`, `windows`, or `other` |
-   | `client.arch` | `x86_64`, `aarch64`, or `other` |
-   | `capabilities` | `gpp/resume-1`, `gpp/two-stage-verdict-1`, `gpp/hashrate-1`, `gpp/credit-1`, `gpp/stats-1` |
-   | `auth.rigToken` | opaque Rig ID credential stored at `~/.config/glyph-pool/credentials` (0600) |
-   | `accountingMode` | optional `solo` or `pplns`; sent only when configured, and applied to this rig before `welcome` |
-   | `resume.token` | previous `welcome.resumeToken`, only if it was granted |
+## Typed payloads
 
-3. The Rig ID appears **only** at `hello.payload.auth.rigToken`. It is never in the upgrade
-   URL, query, an HTTP header, a subprotocol, a job field, or an artifact URL.
-4. `welcome.payload` supplies `sessionId`, negotiated `protocolVersion`, granted
-   `capabilities`, `serverTime`, `heartbeat { intervalMs, timeoutMs }`, optional
-   `resumeToken`, `resumed`, and `limits { maxFrameBytes, maxInflightShares,
-   shareDeadlineGraceMs }`. The live pool may also include runtime-only `rigId`
-   and `userId` identification fields; they are not in the canonical schema or
-   fixtures and must be ignored, not treated as protocol errors.
-5. Verify the negotiated major is still `1` and does not exceed the client minor. Grant
-   only the intersection of requested and returned capabilities; never assume a capability
-   the pool did not echo.
-6. After `welcome`, accept `epoch`, active `job`, and current `difficulty` in that order.
-   `share` MUST NOT be sent before `welcome` and an active `job`; `hashrate` MUST NOT be
-   sent before `welcome`. The miner stops producing shares outside the `mining` phase.
+`decode_payload` deserializes a decoded payload into a typed struct; field validators run
+during deserialization.
 
-A second `hello` on the same connection is prohibited; renegotiation means reconnecting.
-Auth and version failures happen before `welcome` and end with `error` + `close` +
-WebSocket Close using the registered codes.
+| Type | Required shape and validations |
+| --- | --- |
+| `hello` | `protocolVersion` semver; `client { name, version, platform, arch }`; `capabilities`; `auth { rigToken }`; optional `accountingMode` (`solo`/`pplns`); optional `resume { token }` |
+| `welcome` | `sessionId` ULID; `protocolVersion`; granted `capabilities`; `serverTime`; `heartbeat`; optional `resumeToken`; `resumed`; `limits`; optional runtime-only `rigId`/`userId` |
+| `epoch` | `epoch` uint64; `phase` 1–32 bytes; `startsAt`; `endsAt > startsAt` |
+| `job` | ULID `jobId`; `epoch`; `issuedAt`; `deadline > issuedAt`; `anchor { tick, digest[32] }`; `seed[32]`; `parent { tick, index, score, shift?, ann[34816] }`; `task`; `thresholds`; `nonce { min, max }`; `algorithm { id: "bpp9000", version }` |
+| `job_cancel` | ULID `jobId`; `reason` one of `replaced`, `expired`, `epoch_closed`, `draining`; optional ULID `replacementJobId` |
+| `difficulty` | positive decimal `pool` and `network`; `effectiveFrom` |
+| `share` | UUIDv7 `shareId`; ULID `jobId`; decimal `nonce`; `solution[32]`; optional inline `hashrate { hashesPerSecond }` |
+| `verdict` | UUIDv7 `shareId`; `status` `accepted`/`rejected`/`stale`; `stage` `pool`/`provider`; `final`; optional decimals and shift; `reasonCode` required unless accepted; `duplicate`; optional `credit` |
+| `hashrate` | `sampledAt`; `windowMs` 1 000–3 600 000; decimal-fraction `hashesPerSecond`; at most 16 unique devices with 1–64 byte ids |
+| `credit` | `epoch`; `acceptedShares`; decimal `creditedScore` and `pendingScore`; `unit: "score"` |
+| `stats` | display-only map; `poolHashrate` decimal fraction, `minersOnline` uint64, `epochProgress` 0–1 |
+| `ping` / `pong` | `nonce` uint64; `pong.serverTime` optional |
+| `close` | `code` uint16; `reason` 1–256 bytes; `retryable` |
+| `error` | payload map with `code`, `message`, `retryable`, optional `ref`, optional `retryAfterMs` |
+
+`hello.client.platform` and `hello.client.arch` must use the protocol's canonical tokens;
+the miner sends `linux` or `windows` with `x86_64`, and `other` for an unsupported host.
+`client.name` is the fixed `glyph-tui`. `auth.rigToken` is 1–4096 bytes; decoding also
+accepts a legacy `auth.bearer` field. `welcome.limits.maxFrameBytes`
+must equal 262 144, `maxInflightShares` is 1–64, and `shareDeadlineGraceMs` is at most
+30 000. `welcome.heartbeat.intervalMs` is 5 000–60 000, `timeoutMs` is 10 000–180 000, and
+`timeoutMs` must be at least twice `intervalMs`.
+
+The Rig ID appears only at `hello.payload.auth.rigToken`. It is never sent in the upgrade
+URL, query, headers, subprotocol, job, or artifact URL.
 
 ## Session state machine
 
 ```text
-idle → resolving → connecting → handshaking → ready
-                    ↑               │            │
-                    └── backoff ────┘            ├─ job updates (stream)
-                                                 ├─ submitting shares
-                                                 └─ degraded → reconnecting
+Connecting -> Handshaking -> Unassigned -> Ready
+                    |             |          |
+                    +---------- Degraded <----+
+                                  |
+                                Closed
 ```
 
-- `ready` requires `welcome` plus an active job. A session can be authenticated but jobless
-  during phase transitions; render "awaiting assignment", not a fake job.
-- The app keeps the last provider state in a read-only store. When the socket drops, the
-  UI switches to a stale/offline mode with a last-update timestamp; it never marks queued
-  shares as accepted.
-- The socket implementation must respect `bufferedAmount` and a bounded send queue. The
-  send path is asynchronous; the React UI never awaits a WebSocket write.
+- `Ready` requires `welcome` plus an active job. `Unassigned` is authenticated but jobless;
+  the UI renders "awaiting assignment", never a fake job.
+- The client sends `hello` immediately after the upgrade and gives the pool 10 seconds to
+  send `welcome`; otherwise the session fails with `transport.handshake_timeout` and close
+  code `4006`.
+- `welcome` must negotiate protocol major 1, minor 0. The client grants only the
+  intersection of requested and returned capabilities. Requested capabilities are
+  `gpp/resume-1`, `gpp/two-stage-verdict-1`, `gpp/hashrate-1`, `gpp/credit-1`, and
+  `gpp/stats-1`.
+- A second `hello` on the same connection is prohibited; renegotiation means reconnecting.
+- Inbound `epoch`, `job`, and `difficulty` before `welcome` are protocol violations
+  (`4004`). So is a job whose `epoch` differs from the current epoch.
+- A repeated `job` with the same `jobId` must be byte-identical in its payload; changed
+  fields under the same id are a violation. A new `jobId` replaces the active job and drops
+  queued shares for other jobs.
+- `epoch` with a different epoch number clears the active job and its shares. A
+  `job_cancel` for the active job does the same. `difficulty` applies to subsequent jobs.
+- The UI keeps the last snapshot when the socket drops, marks the session degraded, and
+  never marks queued shares as accepted.
 
-## Epoch, jobs, difficulty
+## Heartbeat and clock
 
-- `epoch` carries the provider epoch number and normalized phase `open`, `mining`,
-  `closing`, or `closed`; treat unknown phases as opaque and display them.
-- `job` carries a ULID `jobId`, anchor, parent ANN as raw `bin` bytes (exactly 34,816
-  bytes), a task descriptor with hashes and an HTTPS artifact URL, immutable thresholds, a nonce range,
-  and a deadline. Announcements never inline task artifacts.
-- A `job_cancel` invalidates the job immediately. Stop producing shares for it; queued
-  shares for a cancelled/expired job are dropped with a visible reason, not submitted.
-- `difficulty` applies to subsequent jobs only. Thresholds on an active job never change
-  mid-job.
-- Epoch phase progress is derived only from provider timestamps. If start/end are absent,
-  render an indeterminate phase indicator rather than inventing a percentage.
-- Store `serverTime` and `pong.serverTime` to estimate clock offset
-  (`offset ≈ serverTime − localReceiveTime + RTT/2`). Warn at `|offset| > 30s`; never reject
-  a session for skew alone. Job deadlines are evaluated by the pool's receipt clock.
+After `welcome`, the client sends an application `ping` when
+`heartbeat.intervalMs` has elapsed since the last ping, and times out when no inbound
+traffic has arrived for `heartbeat.timeoutMs`. A pong measures RTT and, when `serverTime`
+is present, estimates the offset as
+`serverTime - localReceiveTime + rtt/2`. Latency and offset are published to the UI. The
+miner warns but never rejects a session for clock skew alone.
+
+## Shares and idempotency
+
+- A candidate is submitted only after the local scoring gate passes. The miner generates a
+  UUIDv7 `shareId` and a ULID message id for the first send.
+- When a pending-share store is configured (the binary uses
+  `$XDG_STATE_HOME/glyph-pool/pending-shares.json`, or
+  `~/.local/state/glyph-pool/pending-shares.json`), the record is persisted at mode `0600`
+  in a `0700` directory before the frame is written. A share that cannot be persisted is
+  not sent.
+- The outbox stores the encoded frame bytes. Retries resend the exact same envelope; the
+  id, nonce, and solution never change. The pool deduplicates by `shareId` and may answer
+  with `duplicate: true`.
+- In-flight shares are capped by `welcome.limits.maxInflightShares` (default 8, minimum 1).
+  The outbox holds at most 4 096 unresolved shares; a full outbox rejects further
+  submissions with `pool.queue_full` and surfaces the alarm. A full command channel to the
+  GPP client stops the scoring worker and reports the same code.
+- Submission requires `Ready`, mining phase, an active job for the current epoch, a
+  receipt time within the job deadline plus `shareDeadlineGraceMs` (default 2 000 ms), and
+  a matching `jobId`. Otherwise the share is rejected locally with `pool.no_job`,
+  `pool.phase_closed`, `pool.stale_job`, or `pool.deadline_passed`.
+- Queued shares for a replaced job, cancelled job, changed epoch, or passed deadline are
+  dropped, and the drop is visible in the state.
+- A server `error` carrying `ref` for a queued share releases the in-flight slot when
+  `retryable` is false. When `retryable` is true the share is requeued and flushed after
+  `retryAfterMs` (at least 50 ms; default 250 ms). The server's `retryable` flag controls
+  this; a per-share `BACKPRESSURE` or `RATE_LIMITED` rejection is the expected retryable
+  case.
+- A final verdict releases the in-flight slot; a provisional (`final: false`) verdict does
+  not. Verdicts are deduplicated by `shareId`; counts distinguish accepted, rejected,
+  stale, provider-pending, and duplicate results.
+- The inline `share.hashrate` field is accepted but this client does not attach it. The
+  separate `hashrate` message is sent only when `gpp/hashrate-1` was granted.
+
+## Hashrate, credit, stats
+
+- Hashrate reports are produced every 5 seconds while the scorer is running and the
+  capability was granted. The first tick records a baseline; a report requires at least one
+  second and a non-zero attempt delta. `hashesPerSecond` is formatted with one decimal and
+  at least one decimal digit, the window is capped at 3 600 000 ms, and the device list is
+  empty. There is no zero-filling or invented sample.
+- `credit` is a per-epoch snapshot, not a delta. The latest snapshot replaces earlier ones.
+  Pending score is never displayed as earned credit.
+- `stats` is parsed but not stored by the mining runtime; it never blocks mining.
+- Decimal fields remain strings end to end; the UI never parses them into floats for
+  display decisions.
+
+## Resume and reconnect
+
+- The latest `resumeToken` is kept in memory only. It is sent as `hello.payload.resume.token`
+  on the next connection; an accepted token is never reused within the same handshake.
+- A resumed `welcome` has `resumed: true`, a new token, and may replay verdicts and
+  current `epoch`/`job`/`difficulty`. Replay is at-least-once and deduplicated.
+- `RESUME_UNKNOWN` (`4008`) and `SESSION_EXPIRED` (`4012`) request a fresh `hello` with no
+  resume object. The token is not persisted across process restarts.
+- Backoff is base 1 s, factor 2, capped at 60 s, with full jitter (`random fraction`), and
+  never shorter than the server's `reconnectAfterMs`. It resets once a session reaches
+  `Unassigned` or `Ready`.
+- Terminal close codes stop the reconnect loop and leave the session `Closed` with
+  `retryable: false`; server `close` payloads and protocol failures carry the reason and
+  typed code. `RESUME_UNKNOWN` and `SESSION_EXPIRED` reconnect with a fresh `hello`;
+  heartbeat timeout, draining, provider unavailable, overloaded, rate limiting, and unknown
+  codes retry with backoff.
+
+| Code | Name | Retry | Fresh hello | Terminal |
+| --- | --- | --- | --- | --- |
+| 1000 | NORMAL | no | no | yes |
+| 1001 | GOING_AWAY | yes | no | no |
+| 1003 | UNSUPPORTED_DATA | no | no | yes |
+| 1009 | FRAME_TOO_LARGE | no | no | yes |
+| 1013 | TRY_AGAIN_LATER | yes | no | no |
+| 4000 | AUTH_REQUIRED | no | no | yes |
+| 4001 | AUTH_INVALID | no | no | yes |
+| 4002 | AUTH_EXPIRED | no | no | yes |
+| 4003 | VERSION_UNSUPPORTED | no | no | yes |
+| 4004 | PROTOCOL_VIOLATION | no | no | yes |
+| 4005 | RATE_LIMITED | yes | no | no |
+| 4006 | HEARTBEAT_TIMEOUT | yes | no | no |
+| 4007 | SESSION_REPLACED | no | no | yes |
+| 4008 | RESUME_UNKNOWN | yes | yes | no |
+| 4009 | SERVER_DRAINING | yes | no | no |
+| 4010 | PROVIDER_UNAVAILABLE | yes | no | no |
+| 4011 | SERVER_OVERLOADED | yes | no | no |
+| 4012 | SESSION_EXPIRED | yes | yes | no |
+
+Unknown codes are retryable and non-terminal; `1006` (abnormal closure) is treated the same
+way.
+
+## Close procedure
+
+When the miner quits deliberately it sends a `close` envelope with code `1000` and reason
+`miner shutdown`, then a WebSocket Close frame with the same code, and closes the socket.
+On a server `close` envelope the client stops new application messages and echoes the Close
+frame. Branch on the numeric code, never on message text.
 
 ## Task artifacts
 
 - `job.task` is a descriptor: `topologyHash`, `dataHash`, `artifactSha256`, `sizeBytes`, and
-  an `artifactUrl`. Task bytes are never inlined in a job or in a share.
-- Fetch only `https://` URLs, with at most three redirects, no credentials/cookies, a
-  bounded timeout, and a byte cap derived from `sizeBytes`. Do not follow a redirect to a
-  different origin with an authenticated context; artifact requests carry no rig credential.
-- Verify the downloaded length equals `sizeBytes` and the SHA-256 equals
-  `artifactSha256` before decoding or scoring. On mismatch, discard the temporary file,
-  report `ARTIFACT_HASH_MISMATCH`, and do not submit shares for that job until a verified
-  artifact is available.
-- Cache only by `artifactSha256` under `$XDG_CACHE_HOME/glyph-pool/artifacts/<sha256>`;
-  never cache by URL. A URL may change while the content address remains stable.
-- Task artifacts come from the pool's descriptor only. The miner never asks the provider
-  for task data and never uses a Qubic node as a fallback.
+  `artifactUrl`. Task bytes are never inlined in a job or share.
+- Fetch only credential-free `https` URLs, with at most three redirects and a 30-second
+  timeout. Every redirect target is re-validated as HTTPS without credentials.
+- The declared `Content-Length` must not exceed `sizeBytes`. The body is read with the
+  declared size as its cap.
+- Verify the downloaded length equals `sizeBytes` and SHA-256 equals `artifactSha256`
+  before decoding. On mismatch, discard the bytes, report `artifact.hash_mismatch`, and do
+  not score the job.
+- Cache only by `artifactSha256` under `$XDG_CACHE_HOME/glyph-pool/artifacts/<sha256>` (or
+  `~/.cache/glyph-pool/artifacts/<sha256>`). Every cached read is re-verified; a stale or
+  corrupt file is deleted and refetched. Writes are atomic and mode `0600`.
+- Decoding accepts a JSON map, a MessagePack map, or raw trit bytes. `targets` may be
+  `bin`, a trit string (`0`–`2`, length at least 8 760), canonical base64, or an array of
+  trits. Fewer than 8 760 trits, more than 65 536, or any non-trit byte is
+  `artifact.invalid`. `shiftLimit` defaults to `len(targets) - 8 760` and must be at most
+  168. Optional `publicKey`, `spectrumDigest`/`miningSeed` (32 bytes), and `epoch` are read
+  from the map or its `identity`/`context` records. The decoded `shiftLimit`, targets, and
+  mining seed feed the scorer.
+- Fatal artifact failures (`artifact.hash_mismatch`, `artifact.invalid`,
+  `artifact.targets_length`, `artifact.size_mismatch`) stop the job; retryable fetch
+  failures are reported without inventing a tree or score.
 
-## Shares and idempotency
+## Fixture conformance
 
-- Generate a UUIDv7 `shareId` before the first send. The id is the idempotency key; the
-  `(jobId, sha256(solution))` pair is unique on the pool. Persist the bounded queue entry (shareId,
-  jobId, nonce, solution, attempt count) with `0600` state permissions **before** writing
-  the frame.
-- Retries resend the exact same envelope and payload bytes. Never regenerate the id,
-  mutate the nonce, or create a second share for the same candidate after a timeout.
-- The pool may return the stored verdict with `duplicate: true`; treat it as the same
-  share. Deduplicate verdicts by `shareId` plus `final` plus `stage`.
-- In-flight shares are capped by `welcome.limits.maxInflightShares` (default 8). Count
-  outstanding shares locally and never exceed that cap; it is the only send allowance.
-  `credit` is epoch accounting, not a quota or reservation system. Do not exceed the cap
-  while waiting for verdicts.
-- A `BACKPRESSURE` error is per share, retryable, and carries `retryAfterMs`; honor it.
-  `RATE_LIMITED` is retryable after backoff; repeated abuse escalates and can close the
-  session. Never busy-loop share sends.
-- The `share` payload may carry its optional inline `hashrate` field regardless of
-  capabilities. Send the separate `hashrate` message only when `gpp/hashrate-1` is granted;
-  without it, never send that message. Never invent a sample to keep the sparkline
-  populated.
-- Verdicts are two-stage only when `gpp/two-stage-verdict-1` is granted: a provisional
-  `stage: "pool"`, `final: false` verdict may arrive first, then `stage: "provider"`,
-  `final: true`. The provider stage is authoritative for credit, but a provider acceptance is only
-  made final after its on-chain commit or an epoch-close reconciliation; until then the share stays
-  pending. Without the capability, expect exactly one final verdict per share.
-- The pool re-scores every accepted share; the provider verdict is authoritative. The local
-  scorer result is advisory and never presented as credit. The TUI process never performs
-  scoring; candidate evaluation/validation goes through the dedicated Bun worker calling
-  the native `libglyph_scorer` shared library described in [`SCORER.md`](SCORER.md).
+`crates/gpp-core/tests/fixtures.rs` validates the published vectors directly:
 
-The pending-share queue is bounded (`max_share_queue`, default 4096). When full, pause
-submission and surface the alarm; never silently drop the oldest unsubmitted share without
-a counter and an operator-visible warning.
+```sh
+cargo test -p gpp-core --test fixtures
+```
 
-## Hashrate, credit, and stats
+The test reads `../../../protocol/fixtures` relative to `crates/gpp-core`, so the
+`protocol` checkout must sit beside `miner`. For every JSON fixture and every message it:
 
-- `hashrate` is sent only when `gpp/hashrate-1` is granted, with `sampledAt`, `windowMs`
-  (1000–3600000), `hashesPerSecond`, and an optional bounded `devices` list. Never report
-  invented values; if no samples exist, omit the report.
-- `credit` is sent only when `gpp/credit-1` is granted and is a per-epoch snapshot, not a
-  delta: `acceptedShares`, `creditedScore`, `pendingScore`, `unit: "score"`. The latest
-  snapshot replaces earlier ones. Pending score is not final and is never displayed as
-  earned credit. Credit is a protocol accounting unit, not an on-chain balance or a payout
-  promise.
-- `stats` is optional and display-only (`minersOnline`, `poolHashrate`, accepted/rejected
-  totals, `updatedAt`). Missing stats never blocks mining.
-- All decimal quantities (scores, thresholds, hashrates, amounts) arrive as strings in the
-  JSON projection; preserve them as decimal strings in the store to avoid float drift. Do
-  not parse them into `number` for display decisions.
+1. decodes the hex MessagePack into an `Envelope`;
+2. checks `v`, `type`, `id`, and `ts`;
+3. compares the payload's JSON projection (binary as base64, maps as objects) with the
+   fixture's canonical projection;
+4. decodes the payload into its typed struct;
+5. re-encodes the envelope and requires byte-for-byte equality with the fixture;
+6. requires at least 20 checked messages.
 
-## Resume and reconnect
+Additional vectors assert that the production-length job fixture carries a 34 816-byte
+parent ANN, parent shift `4`, 32-byte seed and anchor digest, and a 1 048 576-byte artifact,
+and that the profile rejects floats, duplicate keys, negative integers, extension types,
+trailing bytes, oversized frames, and empty frames.
 
-- On a successful handshake with `gpp/resume-1`, keep the latest `resumeToken` in memory
-  only. It is single-use, bound to the authenticated rig and client identity, and valid
-  for five minutes after the previous connection closes. Never reuse an accepted token and
-  never persist it across process restarts.
-- On reconnect, send `hello.payload.resume.token`. A resumed `welcome` has
-  `resumed: true`, a new token, and replays unacknowledged verdicts plus current
-  `epoch`/`job`/`difficulty` at least once. Replay is at-least-once; deduplicate.
-- `RESUME_UNKNOWN` (`4008`) is not an auth failure: discard the token and reconnect with a
-  fresh `hello` that has no `resume` object. Never send a resume token after a fresh
-  handshake.
-- Resume does not replay shares. Resend unresolved shares with their original `shareId`;
-  the pool returns the stored verdict with `duplicate: true` instead of scoring twice.
-- Backoff: base 1 s, factor 2, cap 60 s, full jitter; honor `reconnectAfterMs` as a lower
-  bound. Reset after a stable session. Auth (`4000`–`4002`), version (`4003`), protocol
-  violation (`4004`), and session replaced (`4007`) are terminal for the current token or
-  client; do not retry them blindly. `RESUME_UNKNOWN` retries fresh; heartbeat, draining,
-  provider unavailable, overloaded, and session-expired codes retry with backoff.
-- `4012 SESSION_EXPIRED` means a fresh `hello` is allowed; reconnect with the same Rig ID.
-  Only an `auth.*` rejection should send the operator to Settings to replace the credential.
-
-## Close procedure
-
-When the miner closes deliberately (quit or forget rig), send a `close` envelope with a
-registered code, then a WebSocket Close frame with the same numeric code, wait up to 2 s
-for the peer's Close, then abort. On receiving a `close` envelope, stop new application
-messages and echo the Close frame. The registered codes include `1000`, `1001`, `1003`,
-`1009`, `1013`, `4000`–`4012`; branch on the numeric code, never on message text.
-
-## Errors
-
-- Every rejection has a stable code, a retryability signal, and where applicable
-  `retryAfterMs`; branch on `code` only. Messages are human-readable and unstable.
-- Local error categories: `transport.*` (DNS/TLS/socket), `protocol.*` (decode, version,
-  capability), `auth.*` (rig credential), `pool.*` (server errors), `provider.*` (upstream
-  outage), `scorer.*` (library/worker), `artifact.*` (fetch/hash), `ui.*` (terminal size, render).
-- A fatal protocol error (`4004`) is surfaced with diagnostics and does not reconnect in a
-  loop. Provider unavailability (`4010`) and pool overload (`4011`) are retryable with
-  backoff; the UI keeps cached data and shows the retry time.
-- Error payloads are bounded and redacted. Never attach the Rig ID, raw ANN bytes, or
-  task targets to a displayed or logged error.
-
-## No protocol package
-
-Codecs, schemas, and message types live under `src/lib/protocol/` in this repository. The
-canonical JSON Schema and MessagePack fixtures from the `protocol` repository are copied
-into `test/fixtures/gpp1/` (with the spec commit recorded) for conformance tests; they are
-not installed as a dependency and the miner does not import anything from `protocol/`.
-Updating the spec means updating the local schemas and copied vectors in one reviewed
-change. Do not add a protocol npm package, workspace dependency, or git submodule.
+These fixtures are test inputs only. There is no protocol package dependency, workspace
+dependency, or git submodule; the canonical schemas remain authoritative in `protocol`.

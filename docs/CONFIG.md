@@ -1,8 +1,11 @@
 # Configuration
 
-Configuration is resolved at startup into an immutable config object. Every source is
-validated before the TUI opens; invalid configuration exits with a single-line error and a
-non-zero status instead of rendering a half-configured UI.
+Configuration is resolved once, before the terminal UI opens, into an immutable `Config`
+value. Each field keeps the source it came from (`cli`, `env`, `file`, or `default`), and the
+Settings page displays that provenance. A configuration error is reported on stderr as
+`glyph-miner: <code> <message>` with exit status 1; the UI never opens half configured.
+
+`glyph-miner --help` and `glyph-miner --version` are handled before any file is read.
 
 ## Sources and precedence
 
@@ -13,168 +16,239 @@ Highest priority wins:
 3. `config.toml`
 4. Built-in defaults
 
-The config file is `~/.config/glyph-pool/config.toml`, or
-`$XDG_CONFIG_HOME/glyph-pool/config.toml` when `XDG_CONFIG_HOME` is set to an absolute path.
-`--config <path>` replaces the default path. A missing default file is fine (defaults and
-env apply). A missing or unreadable file explicitly passed with `--config` is an error, not
-a silent fallback.
+The default config path is `$XDG_CONFIG_HOME/glyph-pool/config.toml` when
+`XDG_CONFIG_HOME` is set to an absolute path, otherwise
+`<home>/.config/glyph-pool/config.toml`.
 
-```sh
-glyph-miner --api-url http://127.0.0.1:4000 \
-            --ws-url ws://127.0.0.1:4000 \
-            --scorer /opt/glyph/bin/libglyph_scorer.so \
-            --device cpu \
-            --channel beta
-```
+- A missing default file is fine: defaults and environment values apply.
+- A file passed with `--config` must exist; a missing path is `config.config_missing`.
+- Any existing config file that cannot be read is `config.unreadable`.
+- There is no include mechanism, no `${ENV}` expansion, and no `~/` expansion.
+  `scorer_path` and `--config` are used verbatim; relative values resolve against the
+  process working directory when they are opened.
 
-## Environment variables
+The Rig ID file is separate from the config file and always lives at
+`<home>/.config/glyph-pool/credentials`; it does not follow `XDG_CONFIG_HOME`. See
+[`AUTH.md`](AUTH.md).
 
-| Variable | Default | Notes |
-| --- | --- | --- |
-| `GLYPH_POOL_API_URL` | `https://api.pool.glyphq.org` | Origin only; no path, credentials, query, or fragment |
-| `GLYPH_POOL_WS_URL` | `wss://api.pool.glyphq.org` | Origin only; the miner appends `/gpp/v1` |
-| `GLYPH_SCORER_PATH` | bundled | Explicit scorer shared-library path override |
-| `GLYPH_SCORER_LIB` | unset | Authoritative scorer library override; no fallback if set |
-| `GLYPH_SCORER_DEVICE` | `cpu` | `cpu`, `gpu`, or `auto`; `gpu`/`auto` fail closed while the scorer has no GPU kernel |
-| `GLYPH_RIG_ID` | unset | Secret Rig ID credential; persisted to the `0600` file |
-| `GLYPH_ACCOUNTING_MODE` | unset | `solo` or `pplns`; sent in `hello` so the pool applies it to this rig |
-| `GLYPH_MINER_CHANNEL` | `stable` | `stable`, `beta`, or `nightly` |
-| `GLYPH_MINER_AUTO_UPDATE` | `notify` | `notify` or `off` |
-| `GLYPH_MINER_MANIFEST_URL` | channel default | Override the release manifest URL |
-| `GLYPH_MINER_RELEASES_BASE_URL` | GitHub Releases | Override the release base for manifests and the installer |
-| `GLYPH_MINER_INSTALL_PATH` | compiled path | Override the self-update target |
-
-`NO_COLOR` is honored as a standard environment hint and behaves like `theme =
-"monochrome"` plus no ANSI color attributes. It is not a substitute for the config keys
-below; CLI `--no-color` wins if both are present.
-
-The Rig ID is the only secret accepted from the environment. It is never written to the
-config file. See [`AUTH.md`](AUTH.md) for its storage, rotation, and failure codes.
-
-## CLI flags
+## CLI
 
 ```text
 glyph-miner [options]
 
-  --config <path>              Config TOML path (default: XDG config path)
-  --api-url <url>              Pool HTTP API origin
-  --ws-url <url>               GPP/1 WebSocket origin; /gpp/v1 is appended
-  --scorer <path>              Scorer shared-library path (default: bundled)
-  --device <mode>              cpu | gpu | auto (default: cpu; gpu/auto fail closed)
-  --rig <id>                   Secret Rig ID credential (or GLYPH_RIG_ID)
-  --accounting-mode <mode>     solo | pplns (default: keep the pool's mode)
-  --theme <name>               graphite | monochrome | high-contrast
-  --ascii                      ASCII-only borders, sparklines, and tree glyphs
-  --no-color                   Disable ANSI color (same as theme monochrome)
-  --reduced-motion             Freeze animated views; data-driven updates only
-  --channel <name>             stable | beta | nightly
-  --auto-update <mode>         notify | off
-  --help                       Print usage and exit 0
-  --version                    Print miner version and exit 0
+  --config <path>          Config TOML path (default: XDG config path)
+  --api-url <url>          Pool HTTP API origin
+  --ws-url <url>           GPP/1 WebSocket origin
+  --scorer <path>          Scorer shared-library path
+  --device <mode>          cpu | gpu | auto (default: cpu; gpu fails closed)
+  --rig <id>               Rig ID credential (or GLYPH_RIG_ID)
+  --accounting-mode <mode> solo | pplns (default: keep the pool's mode)
+  --channel <name>         stable | beta | nightly (default: stable)
+  --auto-update <mode>     notify | off (default: notify)
+  --help                   Print usage and exit
+  --version                Print version and exit
 
-glyph-miner update [--channel <name>] [--check] [--allow-downgrade] [--rollback] [--config <path>]
-glyph-miner update --help
+  glyph-miner update [--channel <name>] [--check] [--allow-downgrade] [--rollback]
 ```
 
-There are no password, token, cookie, or API-key flags; `--rig` is the single credential
-flag required by the rig flow. The parser rejects any argument whose name starts with
-`--password`, `--token`, or `--secret` with `config.secret_on_cli`. The removed
-`--username` flag fails with a message pointing to `--rig`.
+- Both `--name value` and `--name=value` are accepted. `--name=` or a following token that
+  starts with `--` is `config.missing_value`.
+- A non-flag argument is `config.unknown_argument`; an unrecognized flag is
+  `config.unknown_flag`.
+- `--username` fails with `config.unknown_flag` and the message that username/password auth
+  was removed and `--rig <id>` should be used.
+- Any argument whose name starts with `--password`, `--token`, `--secret`, or `--bearer`
+  fails with `config.secret_on_cli`. `--rig` is the only credential flag.
+- `--device`, `--accounting-mode`, `--channel`, and `--auto-update` validate their values
+  while parsing (`config.invalid_device`, `config.invalid_accounting_mode`,
+  `config.invalid_channel`, `config.invalid_auto_update`).
+
+## Environment variables
+
+| Variable | Resolved field | Accepted values |
+| --- | --- | --- |
+| `GLYPH_POOL_API_URL` | `api_url` | Origin URL (see [URL rules](#url-rules)) |
+| `GLYPH_POOL_WS_URL` | `ws_url` | Origin URL (see [URL rules](#url-rules)) |
+| `GLYPH_SCORER_PATH` | `scorer_path` | Shared-library path; an empty value is treated as unset |
+| `GLYPH_SCORER_DEVICE` | `device` | `cpu`, `gpu`, `auto` |
+| `GLYPH_RIG_ID` | `rig_id` | Rig ID credential |
+| `GLYPH_ACCOUNTING_MODE` | `accounting_mode` | `solo`, `pplns` |
+| `GLYPH_MINER_CHANNEL` | `channel` | `stable`, `beta`, `nightly` |
+| `GLYPH_MINER_AUTO_UPDATE` | `update_check` | `notify` means enabled, `off` means disabled |
+
+`GLYPH_SCORER_LIB` is not part of config resolution. It is a runtime scorer-library
+candidate handled by the mining start-up (see [Scorer library](#scorer-library)).
+
+Path resolution uses these environment variables:
+
+| Variable | Effect |
+| --- | --- |
+| `XDG_CONFIG_HOME` | Default config directory, only when absolute |
+| `XDG_CACHE_HOME` | Artifact cache base, only when absolute |
+| `XDG_STATE_HOME` | Pending-share state base, only when absolute |
+
+The update subcommand additionally reads `GLYPH_MINER_MANIFEST_URL`,
+`GLYPH_MINER_RELEASES_BASE_URL`, and `GLYPH_MINER_INSTALL_PATH`; see
+[Update command](#update-command).
 
 ## Config file
 
 ```toml
-# ~/.config/glyph-pool/config.toml
-# Never place passwords, Rig IDs, session tokens, cookies, or API keys in this file.
+# <home>/.config/glyph-pool/config.toml
+# Never place a Rig ID, password, session token, cookie, or API key in this file.
 
 api_url = "https://api.pool.glyphq.org"
 ws_url = "wss://api.pool.glyphq.org"
-# scorer_path = "/opt/glyph/bin/libglyph_scorer.so"  # omit for bundled resolution
-# device = "cpu"  # cpu | gpu | auto; GPU scoring is not implemented yet
-# accounting_mode = "pplns"  # solo | pplns; omit to keep the pool's mode
-
-theme = "graphite"
-ascii = false
-color = true
-reduced_motion = false
-
+# scorer_path = "/opt/glyph/bin/libglyph_scorer.so"
+# device = "cpu"           # cpu | gpu | auto
+# accounting_mode = "pplns" # solo | pplns; omit to keep the pool's mode
 channel = "stable"
 auto_update = "notify"
 ```
 
-### Keys and validation
-
 | Key | Type | Default | Validation |
 | --- | --- | --- | --- |
-| `api_url` | string | `https://api.pool.glyphq.org` | HTTPS origin; loopback HTTP allowed |
-| `ws_url` | string | `wss://api.pool.glyphq.org` | WSS origin without path; loopback WS allowed |
-| `scorer_path` | string | omitted | Explicit shared-library path; omit the key for bundled resolution |
-| `device` | string | `cpu` | `cpu`, `gpu`, or `auto`; `gpu`/`auto` fail closed until a GPU kernel is shipped |
-| `accounting_mode` | string | unset | `solo` or `pplns`; omitted keeps the pool's stored rig mode, then the owner default |
-| `theme` | string | `graphite` | `graphite`, `monochrome`, `high-contrast` |
-| `ascii` | bool | `false` | Forces ASCII glyph set |
-| `color` | bool | `true` | `false` behaves like monochrome |
-| `reduced_motion` | bool | `false` | No animated sparkline/tree redraws |
-| `channel` | string | `stable` | `stable`, `beta`, `nightly` |
-| `auto_update` | string | `notify` | `notify`, `off` |
-| `rig_id` | — | — | Forbidden in the file; use `--rig`/`GLYPH_RIG_ID`/prompt |
+| `api_url` | string | `https://api.pool.glyphq.org` | HTTPS origin; plain HTTP only for loopback |
+| `ws_url` | string | `wss://api.pool.glyphq.org` | WSS origin; plain WS only for loopback |
+| `scorer_path` | string | unset | Non-empty path; omit to use environment or no library |
+| `device` | string | `cpu` | `cpu`, `gpu`, or `auto` |
+| `accounting_mode` | string | unset | `solo` or `pplns`; unset sends no mode |
+| `channel` | string | `stable` | `stable`, `beta`, or `nightly` |
+| `auto_update` | string | `notify` | `notify` or `off` |
 
-Unknown keys are errors, not warnings, so a typo cannot silently downgrade a setting. Type
-mismatches and out-of-range values report the key and line. The TOML parser is `smol-toml`;
-the resolved object is validated with `zod` in `src/lib/config`.
-
-Path values accept a leading `~/` and are expanded against the current user's home
-directory. Relative paths in the config file are resolved against the config file's
-directory. `scorer_path` is a shared-library path, not a `PATH` lookup; omit the key to use
-bundled resolution (`GLYPH_SCORER_LIB`, executable directory, then XDG cache). A bare name
-is passed to the dynamic loader as-is and normally fails with `scorer.unavailable`.
-
-`device` is passed to `glyph_scorer_select_backend()` rather than inferred from the host.
-`cpu` selects the CPU backend. `gpu` requests GPU only and `auto` requests CPU|GPU; both
-fail startup with `scorer.backend_unavailable` on the current CPU-only scorer instead of
-silently substituting CPU work. See [`SCORER.md`](SCORER.md#device-selection).
-
-### URL rules
-
-- `api_url` and `ws_url` must be origins: scheme + host + optional port. A path other than
-  `/`, query, fragment, username, or password is rejected with `config.url_not_origin`.
-- `api_url` must be `https`, and `ws_url` must be `wss`. Plain `http`/`ws` is accepted only
-  for `localhost`, `127.0.0.1`, or `::1` so local pool development works without TLS.
-- Trailing slashes are ignored. The effective GPP/1 endpoint is always
-  `${ws_url}/gpp/v1`; version selection stays in one place.
-- Redirects from the API to another origin are not followed for authenticated requests.
-- Config file ownership: if the file is group- or world-writable, the miner refuses to load
-  it with `config.permissions`. This prevents another local user from redirecting the
-  miner's pool endpoint.
+- Malformed TOML is `config.toml_invalid` with the file path and parser message.
+- Unknown keys and wrong value types are `config.invalid`, so a typo cannot silently
+  downgrade a setting.
+- An invalid `device`, `accounting_mode`, `channel`, or `auto_update` value is also
+  `config.invalid` with the key named.
+- An empty `scorer_path` is `config.invalid`.
+- The file is read, not rewritten, during a normal run; no file mode is enforced on it.
 
 ### Forbidden secret fields
 
-Keys named `password`, `token`, `cookie`, `api_key`, `secret`, `session_token`, `rig`, `rig_id`,
-or `rigid` in the config file are rejected with
-`config.secret_forbidden`. There is no secret interpolation, no `${ENV}` expansion, and no
-config include mechanism.
+These top-level keys are rejected with `config.secret_forbidden` before the typed parse:
+`password`, `token`, `bearer`, `cookie`, `set-auth-token`, `api_key`, `secret`,
+`session_token`, `rig`, `rig_id`.
+
+There is no config-file path for a Rig ID. Use `--rig`, `GLYPH_RIG_ID`, the credential
+file, or the first-run prompt.
+
+### Rig ID validation
+
+A Rig ID supplied by `--rig` or `GLYPH_RIG_ID` is trimmed, must be non-empty, must be at
+most 4096 bytes, and must contain no internal whitespace. Failures are
+`config.invalid_rig`. File-supplied Rig IDs follow the separate rules in
+[`AUTH.md`](AUTH.md).
+
+## URL rules
+
+`api_url` and `ws_url` are reduced to an origin: `scheme://host[:port]`.
+
+- `config.url_invalid_api` / `config.url_invalid_ws`: the value is not a parseable URL.
+- `config.url_not_origin_api` / `config.url_not_origin_ws`: a path other than `/`, a query,
+  a fragment, a username, or a password is present.
+- `config.url_insecure_api`: `api_url` is not `https`. Plain `http` is accepted only for
+  `localhost`, `127.0.0.1`, `::1`, or `[::1]`.
+- `config.url_insecure_ws`: `ws_url` is not `wss`. Plain `ws` is accepted only for the same
+  loopback hosts.
+- Trailing slashes and default ports are dropped; the canonical origin is what the config
+  object and UI carry.
+- The effective GPP/1 endpoint is `${ws_url}/gpp/v1`. The WebSocket client appends the route
+  once, so it does not duplicate an existing `/gpp/v1`.
+
+The API origin is validated and displayed in the UI. The mining session itself is GPP/1 over
+`ws_url`; task artifacts are fetched from the provider-supplied HTTPS URL, not from
+`api_url`.
+
+## Accounting mode
+
+`--accounting-mode`, `GLYPH_ACCOUNTING_MODE`, or `accounting_mode` sets an optional mode.
+When set, it is sent as `accountingMode` in the GPP/1 `hello` frame so the pool applies it to
+this rig. When unset, no field is sent and the pool keeps its stored mode. Accepted values
+are exactly `solo` and `pplns`.
+
+## Device selection
+
+`device` is passed to the scorer library instead of being inferred from the host.
+
+| Mode | Requested backend |
+| --- | --- |
+| `cpu` | CPU only |
+| `gpu` | GPU only |
+| `auto` | CPU and GPU |
+
+GPU scoring is not implemented in the current scorer. `gpu` and `auto` therefore fail closed
+with `scorer.backend_unavailable`; CPU work is never substituted silently.
+
+## Scorer library
+
+The miner builds an ordered candidate list at mining start-up:
+
+1. `GLYPH_SCORER_LIB`, when set to a non-blank value.
+2. The resolved `scorer_path` from `--scorer`, `GLYPH_SCORER_PATH`, or `config.toml`
+   (CLI over environment over file).
+
+Both may be present; the environment override is tried first and the configured path is
+still tried if it fails. Empty and whitespace-only values are treated as unset. No directory
+is scanned implicitly: there is no executable-directory or XDG-cache fallback in the miner
+start-up. If the list is empty the scorer reports `scorer.library_missing`.
+
+Candidates are tried in order. The first library that loads, exports the required symbols,
+and reports ABI version 2 wins. If none loads, the scorer reports `scorer.unavailable`,
+`scorer.abi_mismatch`, or the specific device error (`scorer.backend_unavailable`) with the
+attempted paths. The resolved path is shown in Settings and Mining.
+
+## Update command
+
+```text
+glyph-miner update [options]
+
+  --channel <name>     stable | beta | nightly (default: config channel)
+  --check              Check for an update without downloading
+  --allow-downgrade    Allow installing an older release
+  --rollback           Restore the binary and scorer library from the previous update
+  --config <path>      Config TOML path (default: XDG config path)
+  --help               Print usage and exit
+  --version            Print installed version and exit
+```
+
+- `--channel` wins; otherwise the channel is resolved through the normal CLI > env > file >
+  default chain (`GLYPH_MINER_CHANNEL`, then `channel`, then `stable`).
+- `--config` uses the same path rules as the main command and loads the TOML (so a missing
+  explicit file is `config.config_missing`).
+- `--rollback` runs before config loading and restores the previous `<binary>` and
+  `<library>` pair kept as `<file>.rollback`.
+- `--check` prints the available update, the up-to-date result, or the downgrade hint; it
+  never installs. Installing an older release without `--allow-downgrade` fails with
+  `update.downgrade_refused`.
+- Without `--check`, the updater verifies the manifest, the scorer ABI, and both SHA-256
+  values, stages both files beside the installed binary/library, renames them into place,
+  and preserves their existing modes. A failure after the first rename restores the previous
+  pair.
+- `GLYPH_MINER_MANIFEST_URL` overrides the manifest URL; it must be a secure URL.
+- `GLYPH_MINER_RELEASES_BASE_URL` changes the GitHub Releases base used for
+  `<base>/latest/download/manifest.json` (stable) or
+  `<base>/download/<channel>/manifest.json`.
+- `GLYPH_MINER_INSTALL_PATH` overrides the installed binary path used as the update target.
+
+`auto_update` is resolved and displayed in Settings, but this build does not run a release
+check at startup. Updates are checked or installed only through `glyph-miner update`.
 
 ## Paths and state
 
 | Purpose | Path | Permissions |
 | --- | --- | --- |
-| Config | `$XDG_CONFIG_HOME/glyph-pool/config.toml` | `0600`, user-owned |
-| Rig credential | `~/.config/glyph-pool/credentials` | `0600` file, `0700` directory |
-| Update staging | same directory as the installed binary | temporary, `0600` then final mode |
-| Scorer library | beside the binary: `libglyph_scorer.so` / `.dylib` | `0755`, existing mode preserved |
-| Update/rollback | `<file>.rollback` beside each installed file | previous binary/library pair |
-| Scorer cache | `$XDG_CACHE_HOME/glyph-pool/scorer/libglyph_scorer.{so,dylib}` | runtime fallback, not required |
-| Pending shares | `$XDG_STATE_HOME/glyph-pool/pending-shares.json` | `0600` file, `0700` directory |
+| Config | `$XDG_CONFIG_HOME/glyph-pool/config.toml` or `<home>/.config/glyph-pool/config.toml` | Read only; no mode check |
+| Rig credential | `<home>/.config/glyph-pool/credentials` | `0600` file; directory created `0700` |
+| Pending shares | `$XDG_STATE_HOME/glyph-pool/pending-shares.json` or `<home>/.local/state/glyph-pool/pending-shares.json` | `0600` file; directory restricted `0700` |
+| Artifact cache | `$XDG_CACHE_HOME/glyph-pool/artifacts` or `<home>/.cache/glyph-pool/artifacts` | Cached files written `0600` |
+| Update target | Installed binary, with the scorer library beside it | Existing modes preserved |
+| Update rollback | `<binary>.rollback` and `<library>.rollback` beside each file | Previous pair's modes |
 
-The rig credential JSON is `{ "apiOrigin": "...", "rigId": "..." }`, written through a
-temporary file and atomic rename. A group/world-readable file is refused. The full Rig ID
-is never stored in the config, `.env`, cache, state, logs, or terminal output.
-
-When `XDG_CONFIG_HOME` is unset or not absolute, the default is `~/.config`. When
-`XDG_STATE_HOME` is unset or not absolute, pending shares live under `~/.local/state`; the
-queue holds only unresolved share IDs, job IDs, nonces, solutions, and envelope ids. The update
-staging file is removed on success or failure; the installed binary is only replaced after
-SHA-256 verification.
+`XDG_STATE_HOME` and `XDG_CACHE_HOME` apply only when absolute. Pending shares store only
+unresolved share records in a bounded JSON file; a corrupt or oversized file is treated as
+empty. The mining start-up always supplies an artifact cache directory and a pending-share
+path.
 
 ## Precedence example
 
@@ -182,42 +256,39 @@ SHA-256 verification.
 # config.toml
 channel = "beta"
 auto_update = "off"
-theme = "graphite"
 device = "gpu"
 ```
 
 ```sh
 GLYPH_POOL_API_URL=http://127.0.0.1:4000 \
 GLYPH_MINER_CHANNEL=nightly \
-glyph-miner --theme high-contrast --device cpu --rig "$RIG_ID"
+GLYPH_SCORER_DEVICE=auto \
+glyph-miner --device cpu --channel beta --rig "$RIG_ID"
 ```
 
 Resolved values:
 
-| Key | Source | Value |
+| Field | Source | Value |
 | --- | --- | --- |
 | `api_url` | environment | `http://127.0.0.1:4000` |
 | `ws_url` | default | `wss://api.pool.glyphq.org` |
-| `theme` | CLI | `high-contrast` |
-| `channel` | environment | `nightly` |
-| `auto_update` | config file | `off` |
+| `channel` | CLI | `beta` |
+| `auto_update` | file | `off` |
 | `device` | CLI | `cpu` |
-| `rig_id` | CLI | persisted to the `0600` credential file |
+| `rig_id` | CLI | Used for the session and written to the credential file |
 
-## Startup validation order
+## Startup sequence
 
-1. Parse CLI; reject unknown flags and secret-bearing flags.
-2. Load and parse TOML if present; reject unknown keys and forbidden secrets.
-3. Apply environment values over file values, then CLI values over environment values.
-4. Validate the merged object with the schema, including URL origin/TLS, channel,
-   auto-update, device mode, and Rig ID length/whitespace.
-5. Resolve paths and check the config file's ownership/permissions.
-6. Load the Rig ID from CLI/env, then the `0600` credential file; if none exists, open the
-   rig prompt. A file write failure keeps the current run in memory with a warning.
-7. Start mining; the scorer worker resolves the library candidates, selects the configured
-   device, and reports version, ABI, capabilities, and CPU backend. A missing or
-   ABI-mismatched library is an explicit `scorer.unavailable` / `scorer.abi_mismatch`, and
-   an unavailable GPU/auto request is `scorer.backend_unavailable`; never a fabricated
-   score or silent CPU substitution.
-8. Start the TUI. If `auto_update = "notify"`, run one notify-only manifest check; never
-   download or install without `glyph-miner update`.
+1. `--help` / `--version` print and exit 0; the `update` subcommand is dispatched first.
+2. Parse the CLI. Unknown, secret-bearing, and malformed arguments fail.
+3. Resolve the config path, read the TOML if present, then apply environment and CLI values.
+4. Normalize and validate URLs, the Rig ID, device, accounting mode, channel, and
+   auto-update.
+5. Resolve the Rig ID from CLI, environment, or the credential file; if none is available,
+   prompt on the terminal. See [`AUTH.md`](AUTH.md).
+6. Start the mining supervisor, which resolves the scorer candidate list, loads the library,
+   selects the configured device, and reports its version, ABI, capabilities, and backend.
+7. Open the OpenTUI shell. Missing values remain explicit (`—`, `awaiting assignment`,
+   `scorer unavailable`); the UI does not fabricate state.
+8. On quit, send `Stop`: stop producing shares, close GPP/1, stop the scorer, restore the
+   terminal.
