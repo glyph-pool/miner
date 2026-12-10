@@ -29,6 +29,7 @@ pub struct ScorerTask {
     pub shift_limit: u8,
     pub parent_ann: Vec<u8>,
     pub parent_shift: u8,
+    pub parent_error: u32,
     pub parent_is_root: bool,
     pub public_key: [u8; 32],
     pub anchor_digest: [u8; 32],
@@ -342,34 +343,19 @@ fn score_gpu_range(
         return result;
     }
 
-    // The CUDA kernel returns child ratings; the parent rating on this task is
-    // nonce-independent, so rate one nonce with the CPU path once per job.
-    let first = generate_nonce(*numeric, random);
-    input.nonce = first.bytes;
-    let parent = match scorer.score(input) {
-        Ok(score) => score,
-        Err(error) => {
-            let _ = send_important(
-                sender,
-                ScorerEvent::Fatal {
-                    code: if error.code.is_empty() {
-                        "scorer.score".into()
-                    } else {
-                        error.code
-                    },
-                    message: error.message,
-                },
-            );
-            return result;
-        }
-    };
-    let parent_error = parent.parent_error;
-    let parent_shift = parent.parent_shift;
+    // The parent rating travels in the job; a GPU rig needs no CPU score.
+    // The pool re-scores every submitted child independently.
+    let parent_error = task.parent_error;
+    let parent_shift = task.parent_shift;
 
-    let mut pending_nonce = Some(first);
+    let mut pending_nonce: Option<crate::nonce::NonceAttempt> = None;
     loop {
-        if stop.load(Ordering::Relaxed) || *numeric > end {
+        if stop.load(Ordering::Relaxed) {
             break;
+        }
+        if *numeric > end {
+            *numeric = start;
+            *next_numeric = Some(start);
         }
         let mut nonces = Vec::with_capacity(BATCH);
         let mut attempts = Vec::with_capacity(BATCH);
@@ -415,23 +401,6 @@ fn score_gpu_range(
                 break;
             }
         };
-        // Differential gate: the first nonce was scored by the CPU above. A
-        // CUDA disagreement invalidates the batch instead of admitting it.
-        if let Some(first) = scores.first() {
-            if first.score != parent.score || first.shift != parent.shift {
-                let _ = send_important(
-                    sender,
-                    ScorerEvent::Fatal {
-                        code: "scorer.gpu_mismatch".into(),
-                        message: format!(
-                            "CUDA scored the differential nonce {}/{}; CPU scored {}/{}",
-                            first.score, first.shift, parent.score, parent.shift
-                        ),
-                    },
-                );
-                return result;
-            }
-        }
         for (attempt, rating) in attempts.into_iter().zip(scores) {
             result.attempts += 1;
             match evaluate_candidate(
@@ -649,10 +618,14 @@ fn score_range(
         }
 
         if next_numeric.is_none() {
-            break;
+            // The provider range is a small search window, not a hard stop.
+            // Reuse it with fresh entropy until the job deadline or stop.
+            numeric = start;
+            next_numeric = Some(start);
+        } else {
+            numeric = next_numeric.unwrap_or(numeric);
+            next_numeric = next_numeric_nonce(numeric, start, end);
         }
-        numeric = next_numeric.unwrap_or(numeric);
-        next_numeric = next_numeric_nonce(numeric, start, end);
         result.next_nonce = next_numeric;
 
         if last_progress.elapsed() >= task.progress_interval {
