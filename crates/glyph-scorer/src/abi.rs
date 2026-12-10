@@ -72,6 +72,22 @@ type ScoreWithParentFn = unsafe extern "C" fn(
     *mut c_char,
     usize,
 ) -> i32;
+type ScoreBatchActiveFn = unsafe extern "C" fn(
+    *const u8,
+    usize,
+    u32,
+    *const u8,
+    usize,
+    u32,
+    *const u8,
+    *const u8,
+    usize,
+    *const u8,
+    *mut u32,
+    *mut u32,
+    *mut c_char,
+    usize,
+) -> i32;
 type ScoreFn = unsafe extern "C" fn(
     *const u8,
     usize,
@@ -148,6 +164,7 @@ pub struct Scorer {
     shutdown_fn: Option<ShutdownFn>,
     score_with_parent: Option<ScoreWithParentFn>,
     score_only: Option<ScoreFn>,
+    score_batch: Option<ScoreBatchActiveFn>,
     shutdown_done: AtomicBool,
 }
 
@@ -218,6 +235,12 @@ impl Scorer {
         let score_with_parent_symbol =
             unsafe { library.get::<ScoreWithParentFn>(b"glyph_score_with_parent\0") };
         let score_symbol = unsafe { library.get::<ScoreFn>(b"glyph_score\0") };
+        let score_batch = unsafe {
+            library
+                .get::<ScoreBatchActiveFn>(b"glyph_scorer_score_batch_active\0")
+                .ok()
+                .map(|symbol| *symbol)
+        };
         let shutdown = unsafe { library.get::<ShutdownFn>(b"glyph_scorer_shutdown\0") }
             .ok()
             .map(|symbol| *symbol);
@@ -290,7 +313,12 @@ impl Scorer {
                 .ok()
                 .map(|symbol| *symbol)
         };
-        validate_backend(select_backend, capabilities, device.request_mask())?;
+        let selected_mask = validate_backend(select_backend, capabilities, device.request_mask())?;
+        let backend = if (selected_mask & crate::device::SCORER_BACKEND_GPU) != 0 {
+            "cuda".to_string()
+        } else {
+            backend
+        };
 
         // SAFETY: null-terminated static string per the ABI.
         let version = unsafe { c_string(version_fn()) }
@@ -317,12 +345,83 @@ impl Scorer {
             shutdown_fn: shutdown,
             score_with_parent,
             score_only,
+            score_batch,
             shutdown_done: AtomicBool::new(false),
         })
     }
 
     pub fn metadata(&self) -> &ScorerMetadata {
         &self.metadata
+    }
+
+    /// True when this library exposes the batched CUDA entry point.
+    pub fn supports_batch(&self) -> bool {
+        self.score_batch.is_some()
+    }
+
+    /// Scores a batch of ant nonces. Parent ratings are supplied by the
+    /// caller because the batch kernel returns child ratings only.
+    pub fn score_batch(
+        &self,
+        input: &ScoreInput,
+        nonces: &[[u8; 32]],
+        parent_error: u32,
+        parent_shift: u8,
+    ) -> Result<Vec<Score>, Error> {
+        let Some(score_batch) = self.score_batch else {
+            return Err(Error::scorer(
+                "scorer.abi_mismatch",
+                "this scorer library does not export glyph_scorer_score_batch_active",
+            ));
+        };
+        if nonces.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut flat = Vec::with_capacity(nonces.len() * 32);
+        for nonce in nonces {
+            flat.extend_from_slice(nonce);
+        }
+        let mut errors = vec![0u32; nonces.len()];
+        let mut shifts = vec![0u32; nonces.len()];
+        let mut error_buffer = [0 as c_char; ERROR_CAPACITY];
+        let status = unsafe {
+            score_batch(
+                input.targets.as_ptr(),
+                input.targets.len(),
+                u32::from(input.shift_limit),
+                input.parent_ann.as_ptr(),
+                input.parent_ann.len(),
+                u32::from(input.parent_shift),
+                input.public_key.as_ptr(),
+                flat.as_ptr(),
+                nonces.len(),
+                input.anchor_digest.as_ptr(),
+                errors.as_mut_ptr(),
+                shifts.as_mut_ptr(),
+                error_buffer.as_mut_ptr(),
+                error_buffer.len(),
+            )
+        };
+        if status != 0 {
+            return Err(Error::scorer(
+                "scorer.score_batch",
+                status_message(&error_buffer, "glyph_scorer_score_batch_active", status),
+            ));
+        }
+        Ok(errors
+            .into_iter()
+            .zip(shifts)
+            .map(|(score, shift)| Score {
+                score,
+                shift: shift.min(u32::from(u8::MAX)) as u8,
+                ranking: format!(
+                    "{:08x}",
+                    ((0xFFFFu32 - (shift & 0xFFFF)) << 16) | (score & 0xFFFF)
+                ),
+                parent_error,
+                parent_shift,
+            })
+            .collect())
     }
 
     /// Initializes the epoch random pool from the job mining seed.

@@ -274,7 +274,11 @@ fn run_scorer(task: ScorerTask, stop: Arc<AtomicBool>, sender: mpsc::Sender<Scor
         return;
     }
 
-    let threads = task.threads.clamp(1, 64);
+    let threads = if matches!(task.device, Device::Gpu | Device::Auto) && scorer.supports_batch() {
+        1
+    } else {
+        task.threads.clamp(1, 64)
+    };
     let started = Instant::now();
     let scorer = Arc::new(scorer);
     let results: Vec<ThreadResult> = std::thread::scope(|scope| {
@@ -316,6 +320,184 @@ fn run_scorer(task: ScorerTask, stop: Arc<AtomicBool>, sender: mpsc::Sender<Scor
     );
 }
 
+#[allow(clippy::too_many_arguments)]
+fn score_gpu_range(
+    scorer: &Scorer,
+    task: &ScorerTask,
+    input: &mut ScoreInput,
+    start: u64,
+    end: u64,
+    numeric: &mut u64,
+    next_numeric: &mut Option<u64>,
+    random: &mut OsRandom,
+    best: &mut Option<BestView>,
+    stop: &AtomicBool,
+    sender: &mpsc::Sender<ScorerEvent>,
+    started: Instant,
+    last_progress: &mut Instant,
+) -> ThreadResult {
+    let mut result = ThreadResult::default();
+    const BATCH: usize = 512;
+    if *numeric > end {
+        return result;
+    }
+
+    // The CUDA kernel returns child ratings; the parent rating on this task is
+    // nonce-independent, so rate one nonce with the CPU path once per job.
+    let first = generate_nonce(*numeric, random);
+    input.nonce = first.bytes;
+    let parent = match scorer.score(input) {
+        Ok(score) => score,
+        Err(error) => {
+            let _ = send_important(
+                sender,
+                ScorerEvent::Fatal {
+                    code: if error.code.is_empty() {
+                        "scorer.score".into()
+                    } else {
+                        error.code
+                    },
+                    message: error.message,
+                },
+            );
+            return result;
+        }
+    };
+    let parent_error = parent.parent_error;
+    let parent_shift = parent.parent_shift;
+
+    let mut pending_nonce = Some(first);
+    loop {
+        if stop.load(Ordering::Relaxed) || *numeric > end {
+            break;
+        }
+        let mut nonces = Vec::with_capacity(BATCH);
+        let mut attempts = Vec::with_capacity(BATCH);
+        let mut cursor = *numeric;
+        let mut cursor_next = *next_numeric;
+        loop {
+            let attempt = match pending_nonce.take() {
+                Some(attempt) => attempt,
+                None => generate_nonce(cursor, random),
+            };
+            nonces.push(attempt.bytes);
+            attempts.push(attempt);
+            if nonces.len() >= BATCH {
+                cursor = cursor_next.unwrap_or(cursor);
+                break;
+            }
+            let Some(next) = cursor_next else {
+                cursor = end.saturating_add(1);
+                break;
+            };
+            if next > end {
+                cursor = end.saturating_add(1);
+                break;
+            }
+            cursor = next;
+            cursor_next = next_numeric_nonce(cursor, start, end);
+        }
+
+        let scores = match scorer.score_batch(input, &nonces, parent_error, parent_shift) {
+            Ok(scores) => scores,
+            Err(error) => {
+                let _ = send_important(
+                    sender,
+                    ScorerEvent::Fatal {
+                        code: if error.code.is_empty() {
+                            "scorer.score_batch".into()
+                        } else {
+                            error.code
+                        },
+                        message: error.message,
+                    },
+                );
+                break;
+            }
+        };
+        for (attempt, rating) in attempts.into_iter().zip(scores) {
+            result.attempts += 1;
+            match evaluate_candidate(
+                rating.score,
+                rating.shift,
+                Some(rating.parent_error),
+                Some(rating.parent_shift),
+                task.shift_limit,
+                task.threshold,
+                task.parent_is_root,
+                task.parent_shift,
+            ) {
+                Err(CandidateRejection::ParentShiftMismatch) => {
+                    let _ = send_important(
+                        sender,
+                        ScorerEvent::Fatal {
+                            code: "scorer.parent_shift_mismatch".into(),
+                            message: format!(
+                                "the scorer returned parent shift {}, expected {}",
+                                rating.parent_shift, task.parent_shift
+                            ),
+                        },
+                    );
+                    return result;
+                }
+                Err(_) => {}
+                Ok(()) => {
+                    let beats = best.as_ref().is_none_or(|current| {
+                        candidate_beats_best(
+                            (rating.score, rating.shift),
+                            (current.score, current.shift),
+                        )
+                    });
+                    if beats {
+                        *best = Some(BestView {
+                            score: rating.score,
+                            shift: rating.shift,
+                            ranking: rating.ranking.clone(),
+                            nonce: attempt.numeric_decimal.clone(),
+                            parent_error: Some(rating.parent_error),
+                            parent_shift: Some(rating.parent_shift),
+                        });
+                    }
+                    result.candidates += 1;
+                    let candidate = ScoredCandidate {
+                        nonce: attempt.numeric_decimal,
+                        solution: attempt.bytes,
+                        score: rating.score,
+                        shift: rating.shift,
+                        ranking: rating.ranking,
+                        parent_error: rating.parent_error,
+                        parent_shift: rating.parent_shift,
+                    };
+                    if !send_important(sender, ScorerEvent::Candidate(candidate)) {
+                        return result;
+                    }
+                }
+            }
+        }
+        *numeric = cursor;
+        *next_numeric = if cursor > end {
+            None
+        } else {
+            next_numeric_nonce(cursor, start, end)
+        };
+        result.next_nonce = *next_numeric;
+        if last_progress.elapsed() >= task.progress_interval {
+            *last_progress = Instant::now();
+            send_progress(
+                sender,
+                ScorerEvent::Progress {
+                    attempts: result.attempts,
+                    elapsed_ms: started.elapsed().as_millis() as u64,
+                    best: best.clone(),
+                    candidates: result.candidates,
+                    next_nonce: *next_numeric,
+                },
+            );
+        }
+    }
+    result
+}
+
 #[derive(Default)]
 struct ThreadResult {
     attempts: u64,
@@ -349,6 +531,24 @@ fn score_range(
     let mut numeric = start;
     let mut next_numeric = next_numeric_nonce(numeric, start, end);
     let mut random = OsRandom;
+
+    if scorer.supports_batch() && matches!(task.device, Device::Gpu | Device::Auto) {
+        return score_gpu_range(
+            scorer,
+            task,
+            &mut input,
+            start,
+            end,
+            &mut numeric,
+            &mut next_numeric,
+            &mut random,
+            &mut best,
+            stop,
+            sender,
+            started,
+            &mut last_progress,
+        );
+    }
 
     while numeric <= end {
         if stop.load(Ordering::Relaxed) {
