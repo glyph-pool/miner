@@ -337,7 +337,7 @@ fn score_gpu_range(
     last_progress: &mut Instant,
 ) -> ThreadResult {
     let mut result = ThreadResult::default();
-    const BATCH: usize = 512;
+    const BATCH: usize = 1024;
     if *numeric > end {
         return result;
     }
