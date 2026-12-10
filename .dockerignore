@@ -2,15 +2,11 @@
 .github
 .gitignore
 node_modules
+target
 dist
 coverage
-test
-docs
-*.md
 *.log
 .env
 .env.*
 !.env.example
-lefthook.yml
-commitlint.config.mjs
-biome.jsonc
+protocol

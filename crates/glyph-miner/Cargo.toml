@@ -1,0 +1,20 @@
+[package]
+name = "glyph-miner"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "glyph-miner"
+path = "src/main.rs"
+
+[dependencies]
+config = { path = "../config" }
+directories.workspace = true
+glyph-scorer = { path = "../glyph-scorer" }
+mining = { path = "../mining" }
+rpassword = "7"
+tokio.workspace = true
+ui = { path = "../ui" }
+update = { path = "../update" }

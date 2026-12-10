@@ -18,12 +18,10 @@ jobs:
     name: workflows
     uses: glyph-pool/.github/.github/workflows/workflow-lint.yml@main
 
-  ci:
-    name: bun
+  rust:
+    name: rust
     runs-on: ubuntu-latest
-    timeout-minutes: 15
-    env:
-      PROTOCOL_FIXTURES: ${{ github.workspace }}/protocol/fixtures
+    timeout-minutes: 30
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -34,19 +32,28 @@ jobs:
           repository: glyph-pool/protocol
           path: protocol
 
-      - name: Set up Bun
-        uses: oven-sh/setup-bun@v2
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
         with:
-          bun-version: 1.4.x
+          components: rustfmt, clippy
 
-      - name: Install
-        run: bun install --frozen-lockfile
+      - name: Cache Rust build
+        uses: Swatinem/rust-cache@v2
 
-      - name: Lint
-        run: bun run lint
+      - name: Fetch OpenTUI native library
+        run: scripts/fetch-opentui.sh --platform linux-x64
 
-      - name: Typecheck
-        run: bun run typecheck
+      - name: Format
+        run: cargo fmt --all -- --check
+
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
       - name: Test
-        run: bun run test
+        run: cargo test --workspace --locked
+
+      - name: Build release
+        run: cargo build --release --locked --package glyph-miner
+
+      - name: Smoke
+        run: ./target/release/glyph-miner --version

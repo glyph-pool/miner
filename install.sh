@@ -22,20 +22,19 @@ Usage:
 
 Options:
   --channel <name>   stable | beta | nightly (default: stable)
-  --version <ver>    Install a pinned version, e.g. 0.1.0 or v0.1.0
+  --version <ver>    Install a pinned version, e.g. 0.2.0 or v0.2.0
   --prefix <dir>     Install directory (default: ${PREFIX:-$HOME/.local/bin})
   --dry-run          Print resolved sources, destinations, and cache; no network/writes
   --rollback         Restore the binary and scorer library from the previous install
   --no-sudo          Accepted for clarity; the installer never uses sudo
   --help             Show this help
 
-Supported platforms: Linux x86_64, Linux aarch64, macOS arm64.
+Supported platforms: Linux x86_64. Use install.ps1 on Windows x64.
 
 The installer downloads the miner binary and the matching scorer library, verifies
 both SHA-256 values against SHA256SUMS, and stages both beside the destination:
   <prefix>/glyph-miner
   <prefix>/libglyph_scorer.so   (Linux)
-  <prefix>/libglyph_scorer.dylib (macOS)
 Each file is replaced by an atomic rename in the install directory; the previous
 pair is kept as <file>.rollback for explicit rollback. Re-running is idempotent
 and preserves config.toml and the stored Rig ID.
@@ -44,7 +43,7 @@ Channel switching:
   install.sh --channel beta
 
 Pinned rollback:
-  install.sh --version 0.1.0
+  install.sh --version 0.2.0
   install.sh --rollback
 
 Advanced:
@@ -140,7 +139,7 @@ if [ -n "$VERSION" ]; then
   esac
   printf '%s\n' "$VERSION" | grep -Eq \
     '^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-((0|[1-9][0-9]*|[0-9A-Za-z-]*[A-Za-z-][0-9A-Za-z-]*)(\.(0|[1-9][0-9]*|[0-9A-Za-z-]*[A-Za-z-][0-9A-Za-z-]*))*))?(\+([0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*))?$' \
-    || die "version must be a semantic version like 0.1.0 or 0.1.0-beta.1: $VERSION"
+    || die "version must be a semantic version like 0.2.0 or 0.2.0-beta.1: $VERSION"
 fi
 
 OS="$(uname -s)"

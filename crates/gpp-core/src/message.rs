@@ -1,0 +1,1156 @@
+//! GPP/1 envelopes and typed payloads.
+//!
+//! Wire fields are camelCase MessagePack map keys; byte fields are `bin` on the
+//! wire and become fixed-size Rust arrays. Field validators run during
+//! deserialization so `decode_payload` rejects values the schema forbids.
+
+use rmpv::Value;
+use serde::de::{self, DeserializeOwned};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+use crate::codec::{DEFAULT_LIMITS, decode_message_pack, encode_message_pack};
+use crate::error::{Error, protocol};
+use crate::ids;
+use crate::validate;
+
+pub const PROTOCOL_VERSION: &str = "1.0.0";
+pub const SUBPROTOCOL: &str = "gpp.v1";
+pub const MAX_FRAME_BYTES: usize = 262_144;
+pub const PARENT_ANN_BYTES: usize = 34_816;
+pub const MAX_TARGET_LENGTH: usize = 65_536;
+pub const TASK_WINDOW_WIDTH: usize = 8_760;
+pub const CLIENT_NAME: &str = "glyph-tui";
+
+pub const MESSAGE_TYPES: [&str; 15] = [
+    "hello",
+    "welcome",
+    "epoch",
+    "job",
+    "job_cancel",
+    "difficulty",
+    "share",
+    "verdict",
+    "hashrate",
+    "credit",
+    "stats",
+    "ping",
+    "pong",
+    "error",
+    "close",
+];
+
+pub const ACCOUNTING_MODES: [&str; 2] = ["solo", "pplns"];
+pub const EPOCH_PHASES: [&str; 4] = ["open", "mining", "closing", "closed"];
+
+pub fn is_message_type(kind: &str) -> bool {
+    MESSAGE_TYPES.contains(&kind)
+}
+
+/// One decoded GPP/1 envelope. The payload stays a raw MessagePack value until
+/// the caller picks its typed shape.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Envelope {
+    pub version: u8,
+    pub kind: String,
+    pub id: String,
+    pub timestamp: u64,
+    pub payload: Value,
+}
+
+fn map_entries(value: &Value) -> Option<&[(Value, Value)]> {
+    match value {
+        Value::Map(entries) => Some(entries),
+        _ => None,
+    }
+}
+
+fn lookup<'a>(entries: &'a [(Value, Value)], key: &str) -> Option<&'a Value> {
+    entries
+        .iter()
+        .find(|(candidate, _)| candidate.as_str() == Some(key))
+        .map(|(_, value)| value)
+}
+
+fn value_string(value: &Value) -> Option<&str> {
+    value.as_str()
+}
+
+fn value_u64(value: &Value) -> Option<u64> {
+    match value {
+        Value::Integer(integer) => integer.as_u64(),
+        _ => None,
+    }
+}
+
+fn envelope_error(message: impl Into<String>, field: &str) -> Error {
+    protocol("protocol.violation", message).with_detail("field", field)
+}
+
+/// Decodes exactly one canonical-profile envelope from `bytes`.
+pub fn decode_envelope(bytes: &[u8]) -> Result<Envelope, Error> {
+    let value = decode_message_pack(bytes, DEFAULT_LIMITS)?;
+    let entries =
+        map_entries(&value).ok_or_else(|| envelope_error("invalid GPP/1 envelope", "envelope"))?;
+
+    let version = match lookup(entries, "v") {
+        Some(value) => {
+            let version = value_u64(value)
+                .ok_or_else(|| envelope_error("invalid GPP/1 envelope at v", "v"))?;
+            if version != 1 {
+                return Err(
+                    protocol("protocol.version", "unsupported GPP/1 envelope major")
+                        .with_detail("version", version.to_string()),
+                );
+            }
+            version as u8
+        }
+        None => return Err(envelope_error("invalid GPP/1 envelope at v", "v")),
+    };
+
+    let kind = lookup(entries, "type")
+        .and_then(value_string)
+        .ok_or_else(|| envelope_error("invalid GPP/1 envelope at type", "type"))?;
+    if kind.is_empty() || kind.len() > 64 {
+        return Err(envelope_error("invalid GPP/1 envelope at type", "type"));
+    }
+    if !is_message_type(kind) {
+        return Err(protocol(
+            "protocol.unknown_type",
+            format!("unknown GPP/1 type {kind}"),
+        ));
+    }
+
+    let id = lookup(entries, "id")
+        .and_then(value_string)
+        .ok_or_else(|| envelope_error("invalid GPP/1 envelope at id", "id"))?;
+    if !ids::is_ulid(id) {
+        return Err(envelope_error("invalid GPP/1 envelope at id", "id"));
+    }
+
+    let timestamp = lookup(entries, "ts")
+        .and_then(value_u64)
+        .ok_or_else(|| envelope_error("invalid GPP/1 envelope at ts", "ts"))?;
+
+    let payload = lookup(entries, "payload")
+        .ok_or_else(|| envelope_error("invalid GPP/1 envelope at payload", "payload"))?;
+    if !matches!(payload, Value::Map(_)) {
+        return Err(envelope_error(
+            "invalid GPP/1 envelope at payload",
+            "payload",
+        ));
+    }
+
+    Ok(Envelope {
+        version,
+        kind: kind.to_owned(),
+        id: id.to_owned(),
+        timestamp,
+        payload: payload.clone(),
+    })
+}
+
+/// Canonically encodes one envelope.
+pub fn encode_envelope(envelope: &Envelope) -> Result<Vec<u8>, Error> {
+    if envelope.version != 1 {
+        return Err(protocol(
+            "protocol.encode",
+            format!("unsupported GPP/1 envelope major {}", envelope.version),
+        ));
+    }
+    if !is_message_type(&envelope.kind) {
+        return Err(protocol(
+            "protocol.encode",
+            format!("unknown GPP/1 type {}", envelope.kind),
+        ));
+    }
+    if !ids::is_ulid(&envelope.id) {
+        return Err(protocol(
+            "protocol.encode",
+            "envelope id must be a canonical ULID",
+        ));
+    }
+    if !matches!(envelope.payload, Value::Map(_)) {
+        return Err(protocol(
+            "protocol.encode",
+            "envelope payload must be a MessagePack map",
+        ));
+    }
+    let value = Value::Map(vec![
+        (Value::from("v"), Value::from(u64::from(envelope.version))),
+        (Value::from("type"), Value::from(envelope.kind.as_str())),
+        (Value::from("id"), Value::from(envelope.id.as_str())),
+        (Value::from("ts"), Value::from(envelope.timestamp)),
+        (Value::from("payload"), envelope.payload.clone()),
+    ]);
+    encode_message_pack(&value)
+}
+
+/// Deserializes a typed payload from a decoded envelope.
+pub fn decode_payload<T: DeserializeOwned>(payload: &Value) -> Result<T, Error> {
+    if !matches!(payload, Value::Map(_)) {
+        return Err(protocol(
+            "protocol.invalid_payload",
+            "payload must be a MessagePack map",
+        ));
+    }
+    rmpv::ext::from_value(payload.clone()).map_err(|error| {
+        protocol(
+            "protocol.invalid_payload",
+            format!("invalid payload: {error}"),
+        )
+    })
+}
+
+// ---------------------------------------------------------------------------
+// hello
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Hello {
+    pub protocol_version: String,
+    pub client_version: String,
+    pub platform: String,
+    pub arch: String,
+    pub capabilities: Vec<String>,
+    pub auth: Auth,
+    pub accounting_mode: Option<String>,
+    pub resume_token: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Auth {
+    #[serde(deserialize_with = "validate::rig_token")]
+    pub rig_token: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct HelloClientWire {
+    #[serde(deserialize_with = "validate::client_name")]
+    name: String,
+    #[serde(deserialize_with = "validate::client_version")]
+    version: String,
+    #[serde(deserialize_with = "validate::platform")]
+    platform: String,
+    #[serde(default)]
+    arch: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct HelloAuthWire {
+    #[serde(default)]
+    rig_token: Option<String>,
+    #[serde(default)]
+    bearer: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct HelloResumeWire {
+    #[serde(deserialize_with = "validate::resume_token")]
+    token: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct HelloWire {
+    #[serde(deserialize_with = "validate::semver")]
+    protocol_version: String,
+    client: HelloClientWire,
+    #[serde(deserialize_with = "validate::capabilities")]
+    capabilities: Vec<String>,
+    auth: HelloAuthWire,
+    #[serde(default)]
+    accounting_mode: Option<String>,
+    #[serde(default)]
+    resume: Option<HelloResumeWire>,
+}
+
+impl<'de> Deserialize<'de> for Hello {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let wire = HelloWire::deserialize(deserializer)?;
+        if wire.client.name.is_empty() {
+            return Err(de::Error::custom("client.name must not be empty"));
+        }
+        let arch = wire.client.arch.unwrap_or_else(|| "other".to_owned());
+        if !matches!(arch.as_str(), "x86_64" | "aarch64" | "other") {
+            return Err(de::Error::custom(format!("arch is not canonical: {arch}")));
+        }
+        let accounting_mode = match wire.accounting_mode {
+            Some(mode) if matches!(mode.as_str(), "solo" | "pplns") => Some(mode),
+            Some(mode) => {
+                return Err(de::Error::custom(format!(
+                    "accounting mode is not canonical: {mode}"
+                )));
+            }
+            None => None,
+        };
+        let rig_token = wire
+            .auth
+            .rig_token
+            .or(wire.auth.bearer)
+            .ok_or_else(|| de::Error::custom("auth must carry a rig token"))?;
+        if rig_token.is_empty() || rig_token.len() > 4096 {
+            return Err(de::Error::custom("rig token must be 1..=4096 bytes"));
+        }
+        Ok(Hello {
+            protocol_version: wire.protocol_version,
+            client_version: wire.client.version,
+            platform: wire.client.platform,
+            arch,
+            capabilities: wire.capabilities,
+            auth: Auth { rig_token },
+            accounting_mode,
+            resume_token: wire.resume.map(|resume| resume.token),
+        })
+    }
+}
+
+impl Serialize for Hello {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        #[derive(Serialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Client<'a> {
+            name: &'a str,
+            version: &'a str,
+            platform: &'a str,
+            arch: &'a str,
+        }
+        #[derive(Serialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Auth<'a> {
+            rig_token: &'a str,
+        }
+        #[derive(Serialize)]
+        struct Resume<'a> {
+            token: &'a str,
+        }
+        #[derive(Serialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Wire<'a> {
+            protocol_version: &'a str,
+            client: Client<'a>,
+            capabilities: &'a [String],
+            auth: Auth<'a>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            accounting_mode: Option<&'a str>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            resume: Option<Resume<'a>>,
+        }
+        Wire {
+            protocol_version: &self.protocol_version,
+            client: Client {
+                name: CLIENT_NAME,
+                version: &self.client_version,
+                platform: &self.platform,
+                arch: &self.arch,
+            },
+            capabilities: &self.capabilities,
+            auth: Auth {
+                rig_token: &self.auth.rig_token,
+            },
+            accounting_mode: self.accounting_mode.as_deref(),
+            resume: self.resume_token.as_deref().map(|token| Resume { token }),
+        }
+        .serialize(serializer)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// welcome
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Welcome {
+    #[serde(deserialize_with = "validate::ulid")]
+    pub session_id: String,
+    #[serde(deserialize_with = "validate::semver")]
+    pub protocol_version: String,
+    #[serde(deserialize_with = "validate::capabilities")]
+    pub capabilities: Vec<String>,
+    pub server_time: u64,
+    pub heartbeat: Heartbeat,
+    #[serde(default, deserialize_with = "validate::option_string")]
+    pub resume_token: Option<String>,
+    pub resumed: bool,
+    pub limits: Limits,
+    #[serde(default)]
+    pub rig_id: Option<String>,
+    #[serde(default)]
+    pub user_id: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Heartbeat {
+    pub interval_ms: u64,
+    pub timeout_ms: u64,
+}
+
+impl<'de> Deserialize<'de> for Heartbeat {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Raw {
+            interval_ms: u64,
+            timeout_ms: u64,
+        }
+        let raw = Raw::deserialize(deserializer)?;
+        if !(5_000..=60_000).contains(&raw.interval_ms) {
+            return Err(de::Error::custom(
+                "heartbeat intervalMs outside 5000..=60000",
+            ));
+        }
+        if !(10_000..=180_000).contains(&raw.timeout_ms) {
+            return Err(de::Error::custom(
+                "heartbeat timeoutMs outside 10000..=180000",
+            ));
+        }
+        if raw.timeout_ms < raw.interval_ms.saturating_mul(2) {
+            return Err(de::Error::custom("timeoutMs must be >= 2x intervalMs"));
+        }
+        Ok(Heartbeat {
+            interval_ms: raw.interval_ms,
+            timeout_ms: raw.timeout_ms,
+        })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Limits {
+    pub max_frame_bytes: u64,
+    pub max_inflight_shares: u64,
+    pub share_deadline_grace_ms: u64,
+}
+
+impl<'de> Deserialize<'de> for Limits {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Raw {
+            max_frame_bytes: u64,
+            max_inflight_shares: u64,
+            share_deadline_grace_ms: u64,
+        }
+        let raw = Raw::deserialize(deserializer)?;
+        if raw.max_frame_bytes != MAX_FRAME_BYTES as u64 {
+            return Err(de::Error::custom("maxFrameBytes must equal 262144"));
+        }
+        if !(1..=64).contains(&raw.max_inflight_shares) {
+            return Err(de::Error::custom("maxInflightShares outside 1..=64"));
+        }
+        if raw.share_deadline_grace_ms > 30_000 {
+            return Err(de::Error::custom("shareDeadlineGraceMs outside 0..=30000"));
+        }
+        Ok(Limits {
+            max_frame_bytes: raw.max_frame_bytes,
+            max_inflight_shares: raw.max_inflight_shares,
+            share_deadline_grace_ms: raw.share_deadline_grace_ms,
+        })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// epoch
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Epoch {
+    pub epoch: u64,
+    pub phase: String,
+    pub starts_at: u64,
+    pub ends_at: u64,
+}
+
+impl<'de> Deserialize<'de> for Epoch {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Raw {
+            epoch: u64,
+            phase: String,
+            starts_at: u64,
+            ends_at: u64,
+        }
+        let raw = Raw::deserialize(deserializer)?;
+        if raw.phase.is_empty() || raw.phase.len() > 32 {
+            return Err(de::Error::custom("phase must be 1..=32 bytes"));
+        }
+        if raw.ends_at <= raw.starts_at {
+            return Err(de::Error::custom("endsAt must be after startsAt"));
+        }
+        Ok(Epoch {
+            epoch: raw.epoch,
+            phase: raw.phase,
+            starts_at: raw.starts_at,
+            ends_at: raw.ends_at,
+        })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// job
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Job {
+    pub job_id: String,
+    pub epoch: u64,
+    pub issued_at: u64,
+    pub deadline: u64,
+    pub anchor: Anchor,
+    pub seed: [u8; 32],
+    pub parent: Parent,
+    pub task: Task,
+    pub thresholds: Thresholds,
+    pub nonce: NonceRange,
+    pub algorithm: Algorithm,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Anchor {
+    pub tick: u64,
+    #[serde(
+        serialize_with = "validate::bytes32::serialize",
+        deserialize_with = "validate::bytes32::deserialize"
+    )]
+    pub digest: [u8; 32],
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Parent {
+    pub tick: u64,
+    pub index: u32,
+    #[serde(deserialize_with = "validate::decimal")]
+    pub score: String,
+    #[serde(default, deserialize_with = "validate::option_shift")]
+    pub shift: Option<u8>,
+    #[serde(
+        serialize_with = "validate::ann_bytes::serialize",
+        deserialize_with = "validate::ann_bytes::deserialize"
+    )]
+    pub ann: Vec<u8>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Task {
+    #[serde(
+        serialize_with = "validate::bytes32::serialize",
+        deserialize_with = "validate::bytes32::deserialize"
+    )]
+    pub topology_hash: [u8; 32],
+    #[serde(
+        serialize_with = "validate::bytes32::serialize",
+        deserialize_with = "validate::bytes32::deserialize"
+    )]
+    pub data_hash: [u8; 32],
+    #[serde(deserialize_with = "validate::https_url")]
+    pub artifact_url: String,
+    #[serde(
+        serialize_with = "validate::bytes32::serialize",
+        deserialize_with = "validate::bytes32::deserialize"
+    )]
+    pub artifact_sha256: [u8; 32],
+    #[serde(deserialize_with = "validate::positive_u64")]
+    pub size_bytes: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Thresholds {
+    #[serde(deserialize_with = "validate::positive_decimal")]
+    pub pool: String,
+    #[serde(deserialize_with = "validate::positive_decimal")]
+    pub network: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NonceRange {
+    pub min: String,
+    pub max: String,
+}
+
+impl<'de> Deserialize<'de> for NonceRange {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        struct Raw {
+            #[serde(deserialize_with = "validate::decimal")]
+            min: String,
+            #[serde(deserialize_with = "validate::decimal")]
+            max: String,
+        }
+        let raw = Raw::deserialize(deserializer)?;
+        if !decimal_leq(&raw.min, &raw.max) {
+            return Err(de::Error::custom("nonce min exceeds max"));
+        }
+        Ok(NonceRange {
+            min: raw.min,
+            max: raw.max,
+        })
+    }
+}
+
+fn decimal_leq(left: &str, right: &str) -> bool {
+    left.len() < right.len() || (left.len() == right.len() && left <= right)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Algorithm {
+    #[serde(deserialize_with = "validate::algorithm_id")]
+    pub id: String,
+    #[serde(deserialize_with = "validate::algorithm_version")]
+    pub version: String,
+}
+
+impl<'de> Deserialize<'de> for Job {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Raw {
+            #[serde(deserialize_with = "validate::ulid")]
+            job_id: String,
+            epoch: u64,
+            issued_at: u64,
+            deadline: u64,
+            anchor: Anchor,
+            #[serde(deserialize_with = "validate::bytes32::deserialize")]
+            seed: [u8; 32],
+            parent: Parent,
+            task: Task,
+            thresholds: Thresholds,
+            nonce: NonceRange,
+            algorithm: Algorithm,
+        }
+        let raw = Raw::deserialize(deserializer)?;
+        if raw.deadline <= raw.issued_at {
+            return Err(de::Error::custom("deadline must be after issuedAt"));
+        }
+        Ok(Job {
+            job_id: raw.job_id,
+            epoch: raw.epoch,
+            issued_at: raw.issued_at,
+            deadline: raw.deadline,
+            anchor: raw.anchor,
+            seed: raw.seed,
+            parent: raw.parent,
+            task: raw.task,
+            thresholds: raw.thresholds,
+            nonce: raw.nonce,
+            algorithm: raw.algorithm,
+        })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// job_cancel
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct JobCancel {
+    #[serde(deserialize_with = "validate::ulid")]
+    pub job_id: String,
+    #[serde(deserialize_with = "validate::cancel_reason")]
+    pub reason: String,
+    #[serde(default, deserialize_with = "validate::option_ulid")]
+    pub replacement_job_id: Option<String>,
+}
+
+// ---------------------------------------------------------------------------
+// difficulty
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Difficulty {
+    #[serde(deserialize_with = "validate::positive_decimal")]
+    pub pool: String,
+    #[serde(deserialize_with = "validate::positive_decimal")]
+    pub network: String,
+    pub effective_from: u64,
+}
+
+// ---------------------------------------------------------------------------
+// share
+// ---------------------------------------------------------------------------
+
+/// Wire `share` payload: the idempotency key plus the candidate nonce.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SharePayload {
+    #[serde(deserialize_with = "validate::uuid_v7")]
+    pub share_id: String,
+    #[serde(deserialize_with = "validate::ulid")]
+    pub job_id: String,
+    #[serde(deserialize_with = "validate::decimal")]
+    pub nonce: String,
+    #[serde(
+        serialize_with = "validate::bytes32::serialize",
+        deserialize_with = "validate::bytes32::deserialize"
+    )]
+    pub solution: [u8; 32],
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hashrate: Option<ShareHashrate>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ShareHashrate {
+    #[serde(deserialize_with = "validate::decimal_fraction")]
+    pub hashes_per_second: String,
+}
+
+/// Locally scored candidate handed to the GPP client for submission.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Share {
+    #[serde(deserialize_with = "validate::ulid")]
+    pub job_id: String,
+    #[serde(
+        serialize_with = "validate::bytes32::serialize",
+        deserialize_with = "validate::bytes32::deserialize"
+    )]
+    pub solution: [u8; 32],
+    #[serde(deserialize_with = "validate::decimal")]
+    pub nonce: String,
+    #[serde(deserialize_with = "validate::decimal")]
+    pub score: String,
+    #[serde(deserialize_with = "validate::shift")]
+    pub shift: u8,
+    pub ranking: String,
+    #[serde(deserialize_with = "validate::decimal")]
+    pub parent_error: String,
+    #[serde(deserialize_with = "validate::shift")]
+    pub parent_shift: u8,
+}
+
+// ---------------------------------------------------------------------------
+// verdict
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Verdict {
+    pub share_id: String,
+    pub status: String,
+    pub stage: String,
+    #[serde(rename = "final")]
+    pub final_: bool,
+    pub score: Option<String>,
+    pub shift: Option<u8>,
+    pub reason_code: Option<String>,
+    pub duplicate: bool,
+    pub credit: Option<String>,
+}
+
+impl<'de> Deserialize<'de> for Verdict {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Raw {
+            #[serde(deserialize_with = "validate::uuid_v7")]
+            share_id: String,
+            status: String,
+            stage: String,
+            #[serde(rename = "final")]
+            final_: bool,
+            #[serde(default, deserialize_with = "validate::option_decimal")]
+            score: Option<String>,
+            #[serde(default, deserialize_with = "validate::option_shift")]
+            shift: Option<u8>,
+            #[serde(default, deserialize_with = "validate::option_reason_code")]
+            reason_code: Option<String>,
+            duplicate: bool,
+            #[serde(default, deserialize_with = "validate::option_decimal")]
+            credit: Option<String>,
+        }
+        let raw = Raw::deserialize(deserializer)?;
+        if !matches!(raw.status.as_str(), "accepted" | "rejected" | "stale") {
+            return Err(de::Error::custom(
+                "verdict status is not accepted/rejected/stale",
+            ));
+        }
+        if !matches!(raw.stage.as_str(), "pool" | "provider") {
+            return Err(de::Error::custom("verdict stage is not pool/provider"));
+        }
+        if raw.status != "accepted" && raw.reason_code.is_none() {
+            return Err(de::Error::custom(
+                "reasonCode is required for a non-accepted verdict",
+            ));
+        }
+        Ok(Verdict {
+            share_id: raw.share_id,
+            status: raw.status,
+            stage: raw.stage,
+            final_: raw.final_,
+            score: raw.score,
+            shift: raw.shift,
+            reason_code: raw.reason_code,
+            duplicate: raw.duplicate,
+            credit: raw.credit,
+        })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// credit
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Credit {
+    pub epoch: u64,
+    pub accepted_shares: u64,
+    #[serde(deserialize_with = "validate::decimal")]
+    pub credited_score: String,
+    #[serde(deserialize_with = "validate::decimal")]
+    pub pending_score: String,
+    #[serde(deserialize_with = "validate::credit_unit")]
+    pub unit: String,
+}
+
+// ---------------------------------------------------------------------------
+// hashrate
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Hashrate {
+    pub sampled_at: u64,
+    #[serde(deserialize_with = "validate::hashrate_window")]
+    pub window_ms: u64,
+    #[serde(deserialize_with = "validate::decimal_fraction")]
+    pub hashes_per_second: String,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub devices: Vec<HashrateDevice>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HashrateDevice {
+    pub id: String,
+    #[serde(deserialize_with = "validate::decimal_fraction")]
+    pub hashes_per_second: String,
+}
+
+impl<'de> Deserialize<'de> for Hashrate {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Raw {
+            sampled_at: u64,
+            #[serde(deserialize_with = "validate::hashrate_window")]
+            window_ms: u64,
+            #[serde(deserialize_with = "validate::decimal_fraction")]
+            hashes_per_second: String,
+            #[serde(default)]
+            devices: Vec<HashrateDevice>,
+        }
+        let raw = Raw::deserialize(deserializer)?;
+        if raw.devices.len() > 16 {
+            return Err(de::Error::custom("devices exceed the 16-entry cap"));
+        }
+        for (index, device) in raw.devices.iter().enumerate() {
+            if device.id.is_empty() || device.id.len() > 64 {
+                return Err(de::Error::custom("device id must be 1..=64 bytes"));
+            }
+            if raw.devices[..index].iter().any(|seen| seen.id == device.id) {
+                return Err(de::Error::custom("device ids must be unique"));
+            }
+        }
+        Ok(Hashrate {
+            sampled_at: raw.sampled_at,
+            window_ms: raw.window_ms,
+            hashes_per_second: raw.hashes_per_second,
+            devices: raw.devices,
+        })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// stats
+// ---------------------------------------------------------------------------
+
+/// Display-oriented aggregate: selected wire fields plus the untouched payload.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Stats {
+    pub pool_hashrate: Option<String>,
+    pub miners: Option<u64>,
+    pub epoch_progress: Option<f64>,
+    pub raw: Value,
+}
+
+impl<'de> Deserialize<'de> for Stats {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let raw = Value::deserialize(deserializer)?;
+        let entries =
+            map_entries(&raw).ok_or_else(|| de::Error::custom("stats payload must be a map"))?;
+        let pool_hashrate = match lookup(entries, "poolHashrate") {
+            Some(value) => {
+                let text = value
+                    .as_str()
+                    .ok_or_else(|| de::Error::custom("poolHashrate must be a string"))?;
+                if !ids::is_decimal_fraction(text) {
+                    return Err(de::Error::custom("poolHashrate is not a decimal fraction"));
+                }
+                Some(text.to_owned())
+            }
+            None => None,
+        };
+        let miners = match lookup(entries, "minersOnline") {
+            Some(value) => Some(
+                value_u64(value).ok_or_else(|| de::Error::custom("minersOnline must be uint64"))?,
+            ),
+            None => None,
+        };
+        let epoch_progress = match lookup(entries, "epochProgress") {
+            Some(Value::F32(value)) => Some(f64::from(*value)),
+            Some(Value::F64(value)) => Some(*value),
+            Some(Value::Integer(integer)) => integer.as_f64(),
+            Some(_) => return Err(de::Error::custom("epochProgress must be numeric")),
+            None => None,
+        };
+        if let Some(progress) = epoch_progress
+            && !(0.0..=1.0).contains(&progress)
+        {
+            return Err(de::Error::custom("epochProgress must be within 0..=1"));
+        }
+        Ok(Stats {
+            pool_hashrate,
+            miners,
+            epoch_progress,
+            raw,
+        })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// ping / pong / close
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Ping {
+    pub nonce: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Pong {
+    pub nonce: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Close {
+    pub code: u16,
+    #[serde(deserialize_with = "validate::close_reason")]
+    pub reason: String,
+    pub retryable: bool,
+}
+
+/// Type string for a decoded envelope, or `None` when it is not a GPP/1 type.
+pub fn message_type(envelope: &Envelope) -> Option<&'static str> {
+    MESSAGE_TYPES
+        .into_iter()
+        .find(|kind| *kind == envelope.kind)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn object(entries: Vec<(&str, Value)>) -> Value {
+        Value::Map(
+            entries
+                .into_iter()
+                .map(|(key, value)| (Value::from(key), value))
+                .collect(),
+        )
+    }
+
+    fn text(value: &str) -> Value {
+        Value::from(value)
+    }
+
+    fn number(value: u64) -> Value {
+        Value::from(value)
+    }
+
+    fn hello(auth: Value) -> Value {
+        object(vec![
+            ("protocolVersion", text("1.0.0")),
+            (
+                "client",
+                object(vec![
+                    ("name", text("glyph-tui")),
+                    ("version", text("0.1.0")),
+                    ("platform", text("linux")),
+                    ("arch", text("x86_64")),
+                ]),
+            ),
+            ("capabilities", Value::Array(vec![text("gpp/resume-1")])),
+            ("auth", auth),
+        ])
+    }
+
+    #[test]
+    fn hello_requires_a_rig_token() {
+        assert!(decode_payload::<Hello>(&hello(object(vec![]))).is_err());
+        assert!(decode_payload::<Hello>(&hello(object(vec![("rigToken", text(""))]))).is_err());
+        let parsed =
+            decode_payload::<Hello>(&hello(object(vec![("rigToken", text("gpr_token"))]))).unwrap();
+        assert_eq!(parsed.auth.rig_token, "gpr_token");
+        assert_eq!(parsed.arch, "x86_64");
+        assert_eq!(parsed.accounting_mode, None);
+    }
+
+    #[test]
+    fn hello_rejects_unknown_capabilities_and_platforms() {
+        let mut payload = hello(object(vec![("rigToken", text("token"))]));
+        if let Value::Map(entries) = &mut payload {
+            for (key, value) in entries.iter_mut() {
+                if key.as_str() == Some("capabilities") {
+                    *value = Value::Array(vec![text("gpp/Resume-1")]);
+                }
+                if key.as_str() == Some("client")
+                    && let Value::Map(client) = value
+                {
+                    for (key, value) in client.iter_mut() {
+                        if key.as_str() == Some("platform") {
+                            *value = text("plan9");
+                        }
+                    }
+                }
+            }
+        }
+        assert!(decode_payload::<Hello>(&payload).is_err());
+    }
+
+    #[test]
+    fn welcome_limits_and_heartbeat_are_bounded() {
+        let welcome = |frame: u64, interval: u64, timeout: u64| {
+            object(vec![
+                ("sessionId", text("01KC1C98W00000000000000003")),
+                ("protocolVersion", text("1.0.0")),
+                ("capabilities", Value::Array(vec![])),
+                ("serverTime", number(1_765_278_000_123)),
+                (
+                    "heartbeat",
+                    object(vec![
+                        ("intervalMs", number(interval)),
+                        ("timeoutMs", number(timeout)),
+                    ]),
+                ),
+                ("resumed", Value::Boolean(false)),
+                (
+                    "limits",
+                    object(vec![
+                        ("maxFrameBytes", number(frame)),
+                        ("maxInflightShares", number(8)),
+                        ("shareDeadlineGraceMs", number(2_000)),
+                    ]),
+                ),
+            ])
+        };
+        assert!(decode_payload::<Welcome>(&welcome(262_144, 15_000, 45_000)).is_ok());
+        assert!(decode_payload::<Welcome>(&welcome(262_143, 15_000, 45_000)).is_err());
+        assert!(decode_payload::<Welcome>(&welcome(262_144, 5_000, 9_999)).is_err());
+        assert!(decode_payload::<Welcome>(&welcome(262_144, 15_000, 29_999)).is_err());
+    }
+
+    #[test]
+    fn epoch_requires_ordered_bounds() {
+        let epoch = |starts_at: u64, ends_at: u64| {
+            object(vec![
+                ("epoch", number(42)),
+                ("phase", text("mining")),
+                ("startsAt", number(starts_at)),
+                ("endsAt", number(ends_at)),
+            ])
+        };
+        assert!(decode_payload::<Epoch>(&epoch(10, 11)).is_ok());
+        assert!(decode_payload::<Epoch>(&epoch(10, 10)).is_err());
+    }
+
+    #[test]
+    fn nonce_range_rejects_inverted_bounds() {
+        assert!(
+            decode_payload::<NonceRange>(&object(vec![
+                ("min", text("1")),
+                ("max", text("18446744073709551615")),
+            ]))
+            .is_ok()
+        );
+        assert!(
+            decode_payload::<NonceRange>(&object(vec![("min", text("2")), ("max", text("1")),]))
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn verdict_requires_a_reason_unless_accepted() {
+        let verdict = |status: &str, reason: Option<&str>| {
+            let mut entries = vec![
+                ("shareId", text("0192f3a4-5b6c-7d8e-9f01-23456789abcd")),
+                ("status", text(status)),
+                ("stage", text("pool")),
+                ("final", Value::Boolean(true)),
+                ("duplicate", Value::Boolean(false)),
+            ];
+            if let Some(reason) = reason {
+                entries.push(("reasonCode", text(reason)));
+            }
+            object(entries)
+        };
+        assert!(decode_payload::<Verdict>(&verdict("accepted", None)).is_ok());
+        assert!(decode_payload::<Verdict>(&verdict("rejected", None)).is_err());
+        assert!(decode_payload::<Verdict>(&verdict("rejected", Some("JOB_STALE"))).is_ok());
+        assert!(decode_payload::<Verdict>(&verdict("unknown", Some("JOB_STALE"))).is_err());
+    }
+
+    #[test]
+    fn integral_fields_reject_floats() {
+        let ping = object(vec![("nonce", Value::F64(1.0))]);
+        assert!(decode_payload::<Ping>(&ping).is_err());
+    }
+}

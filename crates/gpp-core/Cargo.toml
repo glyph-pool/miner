@@ -1,0 +1,19 @@
+[package]
+name = "gpp-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+base64.workspace = true
+rmpv = { workspace = true, features = ["with-serde"] }
+serde.workspace = true
+serde_bytes.workspace = true
+serde_json.workspace = true
+ulid.workspace = true
+url.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true

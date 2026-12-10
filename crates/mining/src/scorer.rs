@@ -1,0 +1,489 @@
+//! Dedicated scorer thread.
+//!
+//! The library handle, `init` context and scoring loop live on one plain OS
+//! thread. The runtime only sees bounded, owned events; it never touches the
+//! scorer handle and never blocks on a score call.
+
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+use glyph_scorer::{Device, ScoreInput, Scorer};
+use tokio::sync::mpsc;
+
+use crate::nonce::{NONCE_LEN, OsRandom, generate_nonce, next_numeric_nonce};
+use crate::view::BestView;
+
+/// `0xffff_ffff` is Core's "parent rating unavailable" sentinel.
+pub const PARENT_RATING_UNAVAILABLE: u32 = 0xffff_ffff;
+const EVENT_CAPACITY: usize = 256;
+
+#[derive(Clone, Debug)]
+pub struct ScorerTask {
+    pub library_paths: Vec<PathBuf>,
+    pub device: Device,
+    pub job_id: String,
+    pub mining_seed: [u8; 32],
+    pub targets: Vec<u8>,
+    pub shift_limit: u8,
+    pub parent_ann: Vec<u8>,
+    pub parent_shift: u8,
+    pub parent_is_root: bool,
+    pub public_key: [u8; 32],
+    pub anchor_digest: [u8; 32],
+    pub threshold: u64,
+    pub nonce_min: u64,
+    pub nonce_max: u64,
+    pub progress_interval: Duration,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ScoredCandidate {
+    pub nonce: String,
+    pub solution: [u8; NONCE_LEN],
+    pub score: u32,
+    pub shift: u8,
+    pub ranking: String,
+    pub parent_error: u32,
+    pub parent_shift: u8,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum ScorerEvent {
+    Initializing,
+    Ready {
+        version: String,
+        library_path: String,
+        abi_version: u32,
+        backend: String,
+        feature_mask: Option<u32>,
+        device: Device,
+        capabilities: Option<u32>,
+    },
+    Unavailable {
+        code: String,
+        message: String,
+    },
+    Progress {
+        attempts: u64,
+        elapsed_ms: u64,
+        best: Option<BestView>,
+        candidates: u64,
+        next_nonce: Option<u64>,
+    },
+    Candidate(ScoredCandidate),
+    Fatal {
+        code: String,
+        message: String,
+    },
+    Stopped {
+        attempts: u64,
+        elapsed_ms: u64,
+        next_nonce: Option<u64>,
+    },
+}
+
+#[derive(Debug)]
+pub struct ScorerWorkerHandle {
+    pub stop: Arc<AtomicBool>,
+    pub events: mpsc::Receiver<ScorerEvent>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CandidateRejection {
+    ShiftAboveLimit,
+    ScoreBelowFloor,
+    ParentRatingUnavailable,
+    ParentShiftMismatch,
+    ParentNotBeaten,
+}
+
+/// Local depth gate. A candidate must stay inside the shift limit, clear the
+/// frame-0 error floor (`shift > 0 || score <= threshold`), and — unless the
+/// parent is the virtual root — strictly beat the parent re-rated on the
+/// child's task data (higher shift, then lower error). Missing ratings fail
+/// closed.
+#[allow(clippy::too_many_arguments)]
+pub fn evaluate_candidate(
+    score: u32,
+    shift: u8,
+    parent_error: Option<u32>,
+    parent_shift: Option<u8>,
+    shift_limit: u8,
+    threshold: u64,
+    parent_is_root: bool,
+    job_parent_shift: u8,
+) -> Result<(), CandidateRejection> {
+    if shift > shift_limit {
+        return Err(CandidateRejection::ShiftAboveLimit);
+    }
+    if !(shift > 0 || u64::from(score) <= threshold) {
+        return Err(CandidateRejection::ScoreBelowFloor);
+    }
+    if parent_is_root {
+        return Ok(());
+    }
+    let (Some(parent_error), Some(parent_shift)) = (parent_error, parent_shift) else {
+        return Err(CandidateRejection::ParentRatingUnavailable);
+    };
+    if parent_error == PARENT_RATING_UNAVAILABLE {
+        return Err(CandidateRejection::ParentRatingUnavailable);
+    }
+    if parent_shift != job_parent_shift {
+        return Err(CandidateRejection::ParentShiftMismatch);
+    }
+    if shift != parent_shift {
+        return if shift > parent_shift {
+            Ok(())
+        } else {
+            Err(CandidateRejection::ParentNotBeaten)
+        };
+    }
+    if score < parent_error {
+        Ok(())
+    } else {
+        Err(CandidateRejection::ParentNotBeaten)
+    }
+}
+
+/// Higher shift, then lower error. A tie keeps the first candidate.
+pub fn candidate_beats_best(candidate: (u32, u8), best: (u32, u8)) -> bool {
+    let (candidate_score, candidate_shift) = candidate;
+    let (best_score, best_shift) = best;
+    if candidate_shift != best_shift {
+        candidate_shift > best_shift
+    } else {
+        candidate_score < best_score
+    }
+}
+
+/// Spawn the scoring thread. The thread exits on `stop`, on nonce exhaustion,
+/// or when its event receiver is dropped.
+pub fn spawn_scorer(task: ScorerTask) -> ScorerWorkerHandle {
+    let (sender, events) = mpsc::channel(EVENT_CAPACITY);
+    let stop = Arc::new(AtomicBool::new(false));
+    let thread_stop = Arc::clone(&stop);
+    std::thread::Builder::new()
+        .name(format!("scorer-{}", task.job_id))
+        .spawn(move || run_scorer(task, thread_stop, sender))
+        .expect("cannot spawn the scorer thread");
+    ScorerWorkerHandle { stop, events }
+}
+
+fn send_important(sender: &mpsc::Sender<ScorerEvent>, event: ScorerEvent) -> bool {
+    sender.blocking_send(event).is_ok()
+}
+
+fn send_progress(sender: &mpsc::Sender<ScorerEvent>, event: ScorerEvent) {
+    // Progress is advisory: a saturated channel drops the sample rather than
+    // stalling the scorer.
+    let _ = sender.try_send(event);
+}
+
+fn run_scorer(task: ScorerTask, stop: Arc<AtomicBool>, sender: mpsc::Sender<ScorerEvent>) {
+    let paths: Vec<PathBuf> = task
+        .library_paths
+        .iter()
+        .filter(|path| !path.as_os_str().is_empty())
+        .cloned()
+        .collect();
+    if paths.is_empty() {
+        let _ = send_important(
+            &sender,
+            ScorerEvent::Unavailable {
+                code: "scorer.library_missing".into(),
+                message: "no scorer library is configured; set GLYPH_SCORER_LIB or reinstall glyph-miner with install.sh".into(),
+            },
+        );
+        return;
+    }
+    let scorer = match Scorer::load(&paths, task.device) {
+        Ok(scorer) => scorer,
+        Err(error) => {
+            let message = if paths.len() == 1 {
+                format!(
+                    "cannot load the scorer library {}: {}",
+                    paths[0].display(),
+                    error.message
+                )
+            } else {
+                format!(
+                    "cannot load the scorer library; tried {}",
+                    paths
+                        .iter()
+                        .map(|path| path.display().to_string())
+                        .collect::<Vec<_>>()
+                        .join("; ")
+                )
+            };
+            let code = if error.code.is_empty() {
+                "scorer.unavailable".to_string()
+            } else {
+                error.code
+            };
+            let _ = send_important(&sender, ScorerEvent::Unavailable { code, message });
+            return;
+        }
+    };
+
+    if !send_important(&sender, ScorerEvent::Initializing) {
+        return;
+    }
+    if let Err(error) = scorer.init(&task.mining_seed) {
+        let _ = send_important(
+            &sender,
+            ScorerEvent::Unavailable {
+                code: if error.code.is_empty() {
+                    "scorer.unavailable".into()
+                } else {
+                    error.code
+                },
+                message: error.message,
+            },
+        );
+        return;
+    }
+
+    let metadata = scorer.metadata();
+    if !send_important(
+        &sender,
+        ScorerEvent::Ready {
+            version: metadata.version.clone(),
+            library_path: metadata.path.display().to_string(),
+            abi_version: metadata.abi,
+            backend: metadata.backend.clone(),
+            feature_mask: metadata.feature_mask,
+            device: task.device,
+            capabilities: metadata.capabilities,
+        },
+    ) {
+        return;
+    }
+
+    if task.nonce_min > task.nonce_max {
+        let _ = send_important(
+            &sender,
+            ScorerEvent::Fatal {
+                code: "mining.nonce_range".into(),
+                message: "job nonce min exceeds max".into(),
+            },
+        );
+        return;
+    }
+
+    let mut input = ScoreInput {
+        targets: task.targets,
+        shift_limit: task.shift_limit,
+        parent_ann: task.parent_ann,
+        parent_shift: task.parent_shift,
+        parent_is_root: task.parent_is_root,
+        public_key: task.public_key,
+        nonce: [0u8; NONCE_LEN],
+        anchor_digest: task.anchor_digest,
+        threshold: task.threshold,
+    };
+
+    let started = Instant::now();
+    let mut last_progress = Instant::now();
+    let mut attempts = 0u64;
+    let mut candidates = 0u64;
+    let mut best: Option<BestView> = None;
+    let mut numeric = task.nonce_min;
+    let mut next_numeric = next_numeric_nonce(numeric, task.nonce_min, task.nonce_max);
+    let mut random = OsRandom;
+
+    while numeric <= task.nonce_max {
+        if stop.load(Ordering::Relaxed) {
+            break;
+        }
+        let attempt = generate_nonce(numeric, &mut random);
+        input.nonce = attempt.bytes;
+        let rating = match scorer.score(&input) {
+            Ok(rating) => rating,
+            Err(error) => {
+                let _ = send_important(
+                    &sender,
+                    ScorerEvent::Fatal {
+                        code: if error.code.is_empty() {
+                            "scorer.score".into()
+                        } else {
+                            error.code
+                        },
+                        message: error.message,
+                    },
+                );
+                break;
+            }
+        };
+        attempts += 1;
+        match evaluate_candidate(
+            rating.score,
+            rating.shift,
+            Some(rating.parent_error),
+            Some(rating.parent_shift),
+            task.shift_limit,
+            task.threshold,
+            task.parent_is_root,
+            task.parent_shift,
+        ) {
+            Err(CandidateRejection::ParentShiftMismatch) => {
+                let _ = send_important(
+                    &sender,
+                    ScorerEvent::Fatal {
+                        code: "scorer.parent_shift_mismatch".into(),
+                        message: format!(
+                            "the scorer returned parent shift {}, expected {}",
+                            rating.parent_shift, task.parent_shift
+                        ),
+                    },
+                );
+                break;
+            }
+            Err(_) => {}
+            Ok(()) => {
+                let beats = best.as_ref().is_none_or(|current| {
+                    candidate_beats_best(
+                        (rating.score, rating.shift),
+                        (current.score, current.shift),
+                    )
+                });
+                if beats {
+                    best = Some(BestView {
+                        score: rating.score,
+                        shift: rating.shift,
+                        ranking: rating.ranking.clone(),
+                        nonce: attempt.numeric_decimal.clone(),
+                        parent_error: Some(rating.parent_error),
+                        parent_shift: Some(rating.parent_shift),
+                    });
+                }
+                candidates += 1;
+                let candidate = ScoredCandidate {
+                    nonce: attempt.numeric_decimal.clone(),
+                    solution: attempt.bytes,
+                    score: rating.score,
+                    shift: rating.shift,
+                    ranking: rating.ranking,
+                    parent_error: rating.parent_error,
+                    parent_shift: rating.parent_shift,
+                };
+                if !send_important(&sender, ScorerEvent::Candidate(candidate)) {
+                    return;
+                }
+            }
+        }
+
+        if next_numeric.is_none() {
+            break;
+        }
+        numeric = next_numeric.unwrap_or(numeric);
+        next_numeric = next_numeric_nonce(numeric, task.nonce_min, task.nonce_max);
+
+        if last_progress.elapsed() >= task.progress_interval {
+            last_progress = Instant::now();
+            send_progress(
+                &sender,
+                ScorerEvent::Progress {
+                    attempts,
+                    elapsed_ms: started.elapsed().as_millis() as u64,
+                    best: best.clone(),
+                    candidates,
+                    next_nonce: next_numeric,
+                },
+            );
+        }
+    }
+
+    let _ = send_important(
+        &sender,
+        ScorerEvent::Stopped {
+            attempts,
+            elapsed_ms: started.elapsed().as_millis() as u64,
+            next_nonce: next_numeric.filter(|next| *next <= task.nonce_max),
+        },
+    );
+    // `scorer` drops here, which must shut the library context down.
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gate_enforces_shift_limit_and_floor() {
+        assert_eq!(
+            evaluate_candidate(10, 20, None, None, 10, 100, true, 0),
+            Err(CandidateRejection::ShiftAboveLimit)
+        );
+        assert_eq!(
+            evaluate_candidate(150, 0, None, None, 10, 100, true, 0),
+            Err(CandidateRejection::ScoreBelowFloor)
+        );
+        assert_eq!(
+            evaluate_candidate(150, 1, None, None, 10, 100, true, 0),
+            Ok(())
+        );
+        assert_eq!(
+            evaluate_candidate(100, 0, None, None, 10, 100, true, 0),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn gate_fails_closed_on_missing_or_mismatched_parent() {
+        assert_eq!(
+            evaluate_candidate(5, 2, None, None, 10, 100, false, 2),
+            Err(CandidateRejection::ParentRatingUnavailable)
+        );
+        assert_eq!(
+            evaluate_candidate(
+                5,
+                2,
+                Some(PARENT_RATING_UNAVAILABLE),
+                Some(2),
+                10,
+                100,
+                false,
+                2
+            ),
+            Err(CandidateRejection::ParentRatingUnavailable)
+        );
+        assert_eq!(
+            evaluate_candidate(5, 2, Some(9), Some(3), 10, 100, false, 2),
+            Err(CandidateRejection::ParentShiftMismatch)
+        );
+    }
+
+    #[test]
+    fn gate_requires_strictly_beating_the_parent() {
+        // Deeper shift wins regardless of error.
+        assert_eq!(
+            evaluate_candidate(90, 3, Some(5), Some(2), 10, 100, false, 2),
+            Ok(())
+        );
+        // Shallower shift never wins.
+        assert_eq!(
+            evaluate_candidate(1, 1, Some(5), Some(2), 10, 100, false, 2),
+            Err(CandidateRejection::ParentNotBeaten)
+        );
+        // Same shift needs a strictly lower error.
+        assert_eq!(
+            evaluate_candidate(5, 2, Some(5), Some(2), 10, 100, false, 2),
+            Err(CandidateRejection::ParentNotBeaten)
+        );
+        assert_eq!(
+            evaluate_candidate(4, 2, Some(5), Some(2), 10, 100, false, 2),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn best_prefers_shift_then_error() {
+        assert!(candidate_beats_best((10, 3), (1, 2)));
+        assert!(!candidate_beats_best((1, 2), (10, 3)));
+        assert!(candidate_beats_best((4, 2), (5, 2)));
+        assert!(!candidate_beats_best((5, 2), (4, 2)));
+        assert!(!candidate_beats_best((4, 2), (4, 2)));
+    }
+}

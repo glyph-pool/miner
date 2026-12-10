@@ -1,25 +1,18 @@
 # syntax=docker/dockerfile:1.7
 
-ARG BUN_VERSION=1.4.5
-FROM oven/bun:${BUN_VERSION} AS deps
+FROM rust:1.88-bookworm AS build
+
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends build-essential curl unzip ca-certificates \
+ && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /build
-COPY package.json bun.lock ./
-RUN bun install --frozen-lockfile
+COPY . .
 
-FROM deps AS build
-
-COPY tsconfig.json ./
-COPY src ./src
-
-ARG TARGET=bun-linux-x64
-ENV SOURCE_DATE_EPOCH=0
-RUN bun build src/cli.tsx \
-      --compile \
-      --minify \
-      --target="${TARGET}" \
-      --define 'process.env.OPENTUI_LIBC="glibc"' \
-      --outfile /out/glyph-miner
+# OpenTUI is linked statically on Linux; the native archive is pinned by the
+# fetch script and never committed.
+RUN sh scripts/fetch-opentui.sh --platform linux-x64 \
+ && cargo build --release --locked --package glyph-miner
 
 FROM debian:bookworm-slim AS runtime
 
@@ -28,7 +21,7 @@ RUN apt-get update \
  && rm -rf /var/lib/apt/lists/* \
  && useradd --system --uid 10001 --create-home --home-dir /home/glyph glyph
 
-COPY --from=build --chown=glyph:glyph /out/glyph-miner /usr/local/bin/glyph-miner
+COPY --from=build --chown=glyph:glyph /build/target/release/glyph-miner /usr/local/bin/glyph-miner
 
 USER glyph
 WORKDIR /home/glyph

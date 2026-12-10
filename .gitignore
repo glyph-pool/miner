@@ -22,3 +22,7 @@ coverage/
 
 # CI fixture checkout
 /protocol/
+
+# Rust
+/target/
+/vendor/

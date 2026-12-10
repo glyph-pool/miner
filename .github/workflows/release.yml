@@ -22,13 +22,17 @@ jobs:
         with:
           fetch-depth: 0
 
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
       - name: Require a semver tag on main
         env:
           TAG: ${{ github.ref_name }}
           COMMIT: ${{ github.sha }}
         run: |
+          set -euo pipefail
           if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
-            echo "::error::release tags must look like v0.1.0 or v0.1.0-beta.1"
+            echo "::error::release tags must look like v0.2.0 or v0.2.0-beta.1"
             exit 1
           fi
           git fetch --no-tags origin main:refs/remotes/origin/main
@@ -38,19 +42,21 @@ jobs:
           fi
           TAG_VERSION="${TAG#v}"
           BASE_VERSION="${TAG_VERSION%%-*}"
-          PACKAGE_VERSION="$(jq -r .version package.json)"
-          if [ "$BASE_VERSION" != "$PACKAGE_VERSION" ]; then
-            echo "::error::tag v$TAG_VERSION does not match package.json version $PACKAGE_VERSION"
+          CRATE_VERSION="$(cargo metadata --no-deps --format-version 1 |
+            jq -r '.packages[] | select(.name == "glyph-miner") | .version')"
+          if [ "$BASE_VERSION" != "$CRATE_VERSION" ]; then
+            echo "::error::tag v$TAG_VERSION does not match the glyph-miner crate version $CRATE_VERSION"
             exit 1
           fi
-          SCORER_VERSION="$(jq -r '.scorer.version' package.json)"
-          SCORER_ABI="$(jq -r '.scorer.abi' package.json)"
+          METADATA="$(cargo metadata --no-deps --format-version 1)"
+          SCORER_VERSION="$(jq -r '.metadata.scorer.version' <<<"$METADATA")"
+          SCORER_ABI="$(jq -r '.metadata.scorer.abi' <<<"$METADATA")"
           if [ -z "$SCORER_VERSION" ] || [ "$SCORER_VERSION" = "null" ]; then
-            echo "::error::package.json must pin scorer.version"
+            echo "::error::Cargo workspace metadata must pin scorer.version"
             exit 1
           fi
           if [ -z "$SCORER_ABI" ] || [ "$SCORER_ABI" = "null" ]; then
-            echo "::error::package.json must pin scorer.abi"
+            echo "::error::Cargo workspace metadata must pin scorer.abi"
             exit 1
           fi
 
@@ -60,151 +66,80 @@ jobs:
     runs-on: ${{ matrix.runner }}
     permissions:
       contents: read
-      id-token: write
-      attestations: write
+    defaults:
+      run:
+        shell: bash
     strategy:
       fail-fast: false
       matrix:
         include:
           - runner: ubuntu-latest
             target: linux-x64
-            script: build:linux-x64
-          - runner: ubuntu-latest
+            rust-target: x86_64-unknown-linux-gnu
+            binary: glyph-miner
+          - runner: windows-latest
             target: windows-x64
-            script: build:windows-x64
+            rust-target: x86_64-pc-windows-msvc
+            binary: glyph-miner.exe
     steps:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Set up Bun
-        uses: oven-sh/setup-bun@v2
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
         with:
-          bun-version: 1.4.5
+          targets: ${{ matrix.rust-target }}
 
-      - name: Install dependencies
-        run: bun install --frozen-lockfile
+      - name: Cache Rust build
+        uses: Swatinem/rust-cache@v2
 
-      - name: Install Windows TUI runtime
-        if: matrix.target == 'windows-x64'
-        run: |
-          set -euo pipefail
-          mkdir -p node_modules/@opentui/core-win32-x64
-          npm pack @opentui/core-win32-x64@0.9.17 --silent >/dev/null
-          tar -xzf opentui-core-win32-x64-0.9.17.tgz             -C node_modules/@opentui/core-win32-x64 --strip-components=1
+      - name: Fetch pinned OpenTUI native archive
+        run: scripts/fetch-opentui.sh --platform "${{ matrix.target }}"
 
       - name: Build native binary
-        run: bun run ${{ matrix.script }}
+        run: cargo build --release --locked --package glyph-miner --target "${{ matrix.rust-target }}"
 
       - name: Verify output
         env:
           TAG: ${{ github.ref_name }}
           TARGET: ${{ matrix.target }}
+          BINARY_NAME: ${{ matrix.binary }}
+          RUST_TARGET: ${{ matrix.rust-target }}
         run: |
           set -euo pipefail
+          BINARY="target/${RUST_TARGET}/release/${BINARY_NAME}"
+          test -s "$BINARY"
           if [ "$TARGET" = "windows-x64" ]; then
-            BINARY="dist/glyph-miner-${TARGET}.exe"
-            test -s "$BINARY"
-            file "$BINARY" | grep -q "PE32+ executable"
-            echo "$BINARY (cross-compiled)"
-          else
-            BINARY="dist/glyph-miner-${TARGET}"
-            test -x "$BINARY"
-            ACTUAL="$("$BINARY" --version)"
-            EXPECTED="glyph-miner ${TAG#v}"
-            if [ "$ACTUAL" != "$EXPECTED" ]; then
-              echo "::error::${TARGET} reports '$ACTUAL', expected '$EXPECTED'"
+            MAGIC="$(od -An -tx1 -N2 "$BINARY" | tr -d ' \n')"
+            if [ "$MAGIC" != "4d5a" ]; then
+              echo "::error::windows-x64 output is not a PE executable (magic $MAGIC)"
               exit 1
             fi
-            echo "$ACTUAL"
-          fi
-
-      - name: Bundle the matching scorer library
-        env:
-          GH_TOKEN: ${{ secrets.SCORER_RELEASE_TOKEN || secrets.GITHUB_TOKEN }}
-          TARGET: ${{ matrix.target }}
-        run: |
-          set -euo pipefail
-          SCORER_VERSION="$(jq -r '.scorer.version' package.json)"
-          SCORER_ABI="$(jq -r '.scorer.abi' package.json)"
-          SCORER_REPOSITORY="$(jq -r '.scorer.repository' package.json)"
-          SCORER_TAG="scorer-v${SCORER_VERSION}"
-          BUNDLE="dist/bundle-${TARGET}"
-          mkdir -p "$BUNDLE"
-          case "$TARGET" in
-            linux-x64)
-              LIB_LOCAL="libglyph_scorer.so"
-              mv "dist/glyph-miner-${TARGET}" "$BUNDLE/glyph-miner"
-              ;;
-            windows-x64)
-              LIB_LOCAL="libglyph_scorer.dll"
-              mv "dist/glyph-miner-${TARGET}.exe" "$BUNDLE/glyph-miner.exe"
-              ;;
-            *) echo "::error::unsupported target $TARGET"; exit 1 ;;
-          esac
-
-          SCORER_DIR="$RUNNER_TEMP/scorer-${SCORER_VERSION}"
-          mkdir -p "$SCORER_DIR"
-          gh release download "$SCORER_TAG" \
-            --repo "$SCORER_REPOSITORY" \
-            --pattern manifest.json \
-            --dir "$SCORER_DIR"
-
-          MANIFEST="$SCORER_DIR/manifest.json"
-          jq -e --arg version "$SCORER_VERSION" '.version == $version' "$MANIFEST" >/dev/null
-          jq -e --argjson abi "$SCORER_ABI" '.abiVersion == $abi' "$MANIFEST" >/dev/null
-          jq -e --arg target "$TARGET" '.platforms[$target] != null' "$MANIFEST" >/dev/null
-
-          LIB_ASSET="$(jq -r --arg target "$TARGET" '.platforms[$target].library' "$MANIFEST")"
-          LIB_SHA="$(jq -r --arg target "$TARGET" '.platforms[$target].librarySha256' "$MANIFEST")"
-          test -n "$LIB_ASSET" && test "$LIB_ASSET" != "null"
-          test -n "$LIB_SHA" && test "$LIB_SHA" != "null"
-
-          gh release download "$SCORER_TAG" \
-            --repo "$SCORER_REPOSITORY" \
-            --pattern "$LIB_ASSET" \
-            --dir "$SCORER_DIR"
-
-          if command -v sha256sum >/dev/null 2>&1; then
-            ACTUAL_SHA="$(sha256sum "$SCORER_DIR/$LIB_ASSET" | cut -d ' ' -f1)"
-          else
-            ACTUAL_SHA="$(shasum -a 256 "$SCORER_DIR/$LIB_ASSET" | cut -d ' ' -f1)"
-          fi
-          if [ "$ACTUAL_SHA" != "$LIB_SHA" ]; then
-            echo "::error::scorer library SHA-256 mismatch: expected $LIB_SHA, got $ACTUAL_SHA"
+          elif ldd "$BINARY" 2>/dev/null | grep -qi "libopentui"; then
+            echo "::error::linux-x64 must link OpenTUI statically"
             exit 1
           fi
-          cp "$SCORER_DIR/$LIB_ASSET" "$BUNDLE/$LIB_LOCAL"
-          chmod 0755 "$BUNDLE"/glyph-miner* "$BUNDLE/$LIB_LOCAL"
-          test -s "$BUNDLE/glyph-miner" 2>/dev/null || test -s "$BUNDLE/glyph-miner.exe"
-          test -s "$BUNDLE/$LIB_LOCAL"
+          ACTUAL="$("$BINARY" --version)"
+          EXPECTED="glyph-miner ${TAG#v}"
+          if [ "$ACTUAL" != "$EXPECTED" ]; then
+            echo "::error::${TARGET} reports '$ACTUAL', expected '$EXPECTED'"
+            exit 1
+          fi
 
-          # Record the pinned identity for the manifest assembly step.
-          jq -n \
-            --arg version "$SCORER_VERSION" \
-            --argjson abi "$SCORER_ABI" \
-            --arg file "$LIB_LOCAL" \
-            --arg asset "$LIB_ASSET" \
-            --arg sha256 "$LIB_SHA" \
-            '{version: $version, abi: $abi, file: $file, asset: $asset, sha256: $sha256}' \
-            > "$BUNDLE/scorer.json"
-
+      - name: Stage binary
+        env:
+          TARGET: ${{ matrix.target }}
+          BINARY_NAME: ${{ matrix.binary }}
+          RUST_TARGET: ${{ matrix.rust-target }}
+        run: |
+          set -euo pipefail
+          BUNDLE="dist/bundle-${TARGET}"
+          mkdir -p "$BUNDLE"
+          cp "target/${RUST_TARGET}/release/${BINARY_NAME}" "$BUNDLE/${BINARY_NAME}"
+          test -s "$BUNDLE/${BINARY_NAME}"
           ls -l "$BUNDLE"
 
-      - name: Generate SBOM
-        uses: anchore/sbom-action@v0
-        with:
-          path: dist/bundle-${{ matrix.target }}
-          format: spdx-json
-          output-file: dist/bundle-${{ matrix.target }}/sbom.spdx.json
-          upload-artifact: false
-          upload-release-assets: false
-
-      - name: Attest build provenance
-        uses: actions/attest-build-provenance@v4
-        with:
-          subject-path: dist/bundle-${{ matrix.target }}/*
-
-      - name: Upload binary and scorer bundle
+      - name: Upload binary
         uses: actions/upload-artifact@v4
         with:
           name: miner-bundle-${{ matrix.target }}
@@ -215,14 +150,85 @@ jobs:
     name: Publish release assets
     needs: build
     runs-on: ubuntu-latest
+    defaults:
+      run:
+        shell: bash
     steps:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Download bundles
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Download binaries
         uses: actions/download-artifact@v4
         with:
           path: dist
+
+      - name: Bundle the matching scorer libraries
+        env:
+          GH_TOKEN: ${{ secrets.SCORER_RELEASE_TOKEN || secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          METADATA="$(cargo metadata --no-deps --format-version 1)"
+          SCORER_VERSION="$(jq -r '.metadata.scorer.version' <<<"$METADATA")"
+          SCORER_ABI="$(jq -r '.metadata.scorer.abi' <<<"$METADATA")"
+          SCORER_REPOSITORY="$(jq -r '.metadata.scorer.repository' <<<"$METADATA")"
+          SCORER_TAG="scorer-v${SCORER_VERSION}"
+          mkdir -p release
+
+          for target in linux-x64 windows-x64; do
+            case "$target" in
+              linux-x64)
+                ext=so
+                miner_local=glyph-miner
+                miner_asset=glyph-miner-linux-x64
+                ;;
+              windows-x64)
+                ext=dll
+                miner_local=glyph-miner.exe
+                miner_asset=glyph-miner-windows-x64.exe
+                ;;
+            esac
+
+            source="dist/miner-bundle-${target}"
+            test -s "$source/$miner_local"
+
+            SCORER_DIR="$RUNNER_TEMP/scorer-${target}"
+            mkdir -p "$SCORER_DIR"
+            gh release download "$SCORER_TAG" \
+              --repo "$SCORER_REPOSITORY" \
+              --pattern manifest.json \
+              --dir "$SCORER_DIR"
+
+            MANIFEST="$SCORER_DIR/manifest.json"
+            jq -e --arg version "$SCORER_VERSION" '.version == $version' "$MANIFEST" >/dev/null
+            jq -e --argjson abi "$SCORER_ABI" '.abiVersion == $abi' "$MANIFEST" >/dev/null
+            jq -e --arg target "$target" '.platforms[$target] != null' "$MANIFEST" >/dev/null
+
+            LIB_ASSET="$(jq -r --arg target "$target" '.platforms[$target].library' "$MANIFEST")"
+            LIB_SHA="$(jq -r --arg target "$target" '.platforms[$target].librarySha256' "$MANIFEST")"
+            test -n "$LIB_ASSET" && test "$LIB_ASSET" != "null"
+            test -n "$LIB_SHA" && test "$LIB_SHA" != "null"
+
+            gh release download "$SCORER_TAG" \
+              --repo "$SCORER_REPOSITORY" \
+              --pattern "$LIB_ASSET" \
+              --dir "$SCORER_DIR"
+
+            ACTUAL_SHA="$(sha256sum "$SCORER_DIR/$LIB_ASSET" | cut -d ' ' -f1)"
+            if [ "$ACTUAL_SHA" != "$LIB_SHA" ]; then
+              echo "::error::scorer library SHA-256 mismatch: expected $LIB_SHA, got $ACTUAL_SHA"
+              exit 1
+            fi
+
+            cp "$source/$miner_local" "release/${miner_asset}"
+            cp "$SCORER_DIR/$LIB_ASSET" "release/libglyph_scorer-${target}.${ext}"
+          done
+
+          chmod 0755 release/glyph-miner-linux-x64 release/glyph-miner-windows-x64.exe \
+            release/libglyph_scorer-linux-x64.so release/libglyph_scorer-windows-x64.dll
+          ls -l release
 
       - name: Assemble release files, checksums, and manifest
         env:
@@ -241,43 +247,16 @@ jobs:
           echo "CHANNEL=$CHANNEL" >> "$GITHUB_ENV"
           echo "VERSION=$VERSION" >> "$GITHUB_ENV"
 
-          SCORER_VERSION="$(jq -r '.scorer.version' package.json)"
-          SCORER_ABI="$(jq -r '.scorer.abi' package.json)"
+          METADATA="$(cargo metadata --no-deps --format-version 1)"
+          SCORER_VERSION="$(jq -r '.metadata.scorer.version' <<<"$METADATA")"
+          SCORER_ABI="$(jq -r '.metadata.scorer.abi' <<<"$METADATA")"
           echo "SCORER_VERSION=$SCORER_VERSION" >> "$GITHUB_ENV"
           echo "SCORER_ABI=$SCORER_ABI" >> "$GITHUB_ENV"
 
-          mkdir -p release
-          for target in linux-x64 windows-x64; do
-            case "$target" in
-              linux-x64)
-                ext=so
-                lib_local=libglyph_scorer.so
-                miner_local=glyph-miner
-                miner_asset=glyph-miner-linux-x64
-                ;;
-              windows-x64)
-                ext=dll
-                lib_local=libglyph_scorer.dll
-                miner_local=glyph-miner.exe
-                miner_asset=glyph-miner-windows-x64.exe
-                ;;
-            esac
-            source="dist/miner-bundle-${target}"
-            # Artifact download does not preserve the executable bit; the copy
-            # below is chmod 0755. Check size, not mode.
-            test -s "$source/$miner_local"
-            test -s "$source/$lib_local"
-            test -s "$source/sbom.spdx.json"
-            cp "$source/$miner_local" "release/${miner_asset}"
-            cp "$source/$lib_local" "release/libglyph_scorer-${target}.${ext}"
-            cp "$source/sbom.spdx.json" "release/glyph-miner-${target}.spdx.json"
-            chmod 0755 "release/${miner_asset}" "release/libglyph_scorer-${target}.${ext}"
-          done
-
           cd release
           sha256sum \
-            glyph-miner-linux-x64 libglyph_scorer-linux-x64.so glyph-miner-linux-x64.spdx.json \
-            glyph-miner-windows-x64.exe libglyph_scorer-windows-x64.dll glyph-miner-windows-x64.spdx.json \
+            glyph-miner-linux-x64 libglyph_scorer-linux-x64.so \
+            glyph-miner-windows-x64.exe libglyph_scorer-windows-x64.dll \
             > SHA256SUMS
           sha256sum -c SHA256SUMS
 
@@ -363,7 +342,7 @@ jobs:
           TAG: ${{ github.ref_name }}
         run: |
           set -euo pipefail
-          ARGS=(--title "Glyph Pool miner $TAG" --notes "Channel: $CHANNEL. Scorer: $SCORER_VERSION (ABI $SCORER_ABI). Each platform ships the Bun binary and the matching platform-local scorer library; see manifest.json for both checksums." --verify-tag)
+          ARGS=(--title "Glyph Pool miner $TAG" --notes "Channel: $CHANNEL. Scorer: $SCORER_VERSION (ABI $SCORER_ABI). Each platform ships the Rust binary with a statically linked OpenTUI and the matching platform-local scorer library; see manifest.json for both checksums." --verify-tag)
           if [ "$CHANNEL" = "stable" ]; then
             ARGS+=(--latest)
           else
@@ -372,10 +351,8 @@ jobs:
           gh release create "$TAG" "${ARGS[@]}" \
             release/glyph-miner-linux-x64 \
             release/libglyph_scorer-linux-x64.so \
-            release/glyph-miner-linux-x64.spdx.json \
             release/glyph-miner-windows-x64.exe \
             release/libglyph_scorer-windows-x64.dll \
-            release/glyph-miner-windows-x64.spdx.json \
             release/SHA256SUMS \
             release/manifest.json
 
@@ -392,13 +369,8 @@ jobs:
             release/SHA256SUMS
             release/glyph-miner-linux-x64
             release/libglyph_scorer-linux-x64.so
-            release/glyph-miner-linux-x64.spdx.json
-            release/glyph-miner-linux-arm64
-            release/libglyph_scorer-linux-arm64.so
-            release/glyph-miner-linux-arm64.spdx.json
-            release/glyph-miner-darwin-arm64
-            release/libglyph_scorer-darwin-arm64.dylib
-            release/glyph-miner-darwin-arm64.spdx.json
+            release/glyph-miner-windows-x64.exe
+            release/libglyph_scorer-windows-x64.dll
           )
           if gh release view "$CHANNEL" >/dev/null 2>&1; then
             gh release upload "$CHANNEL" "${FILES[@]}" --clobber
