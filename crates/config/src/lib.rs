@@ -539,7 +539,7 @@ fn load_inner(
     if config.lane.is_some() && config.device == "cpu" {
         return Err(ConfigError::new(
             "config.invalid_lane",
-            "lane > 0 requires a GPU device; CPU rigs hold one lease".to_string(),
+            "a lane requires a GPU device; CPU rigs hold one lease".to_string(),
         ));
     }
 
