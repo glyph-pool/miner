@@ -15,7 +15,17 @@ use gpp_core::{
 use rmpv::Value;
 
 fn fixtures_dir() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../protocol/fixtures")
+    if let Some(path) = std::env::var_os("PROTOCOL_FIXTURES") {
+        return PathBuf::from(path);
+    }
+    let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
+    for relative in ["../../../protocol/fixtures", "../../protocol/fixtures"] {
+        let candidate = manifest.join(relative);
+        if candidate.is_dir() {
+            return candidate;
+        }
+    }
+    manifest.join("../../../protocol/fixtures")
 }
 
 fn fixture_files() -> Vec<PathBuf> {
