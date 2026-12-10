@@ -180,6 +180,7 @@ impl UiState {
                 root_score: snapshot.ann.root.as_ref().map(|root| root.score.clone()),
                 root_shift: snapshot.ann.root.as_ref().and_then(|root| root.shift),
                 root_id: snapshot.ann.root.as_ref().map(|root| root.id.clone()),
+                preview: snapshot.ann.preview.clone(),
                 tree: snapshot.ann.tree.as_ref().map(|tree| AnnTreeInfo {
                     nodes: tree
                         .nodes

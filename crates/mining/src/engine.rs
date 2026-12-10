@@ -525,6 +525,7 @@ impl Session {
                 shift: parent_shift,
             }),
             ann_bytes: job.parent.ann.len(),
+            preview: Some(std::sync::Arc::new(job.parent.ann.clone())),
         };
         self.touch(at);
         vec![Action::StopWorker]

@@ -301,6 +301,9 @@ pub struct AnnView {
     pub tree: Option<Arc<AnnTreeView>>,
     pub root: Option<AnnRootView>,
     pub ann_bytes: usize,
+    /// Exact parent ANN bytes, shared by Arc so snapshots stay cheap. The UI
+    /// projects these into a heatmap; it never resizes the production buffer.
+    pub preview: Option<Arc<Vec<u8>>>,
 }
 
 impl AnnView {
@@ -310,6 +313,7 @@ impl AnnView {
             tree: None,
             root: None,
             ann_bytes: 0,
+            preview: None,
         }
     }
 }

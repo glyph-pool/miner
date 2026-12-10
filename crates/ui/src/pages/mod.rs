@@ -407,6 +407,7 @@ pub struct AnnInfo {
     pub root_shift: Option<u8>,
     pub root_id: Option<String>,
     pub tree: Option<AnnTreeInfo>,
+    pub preview: Option<std::sync::Arc<Vec<u8>>>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]

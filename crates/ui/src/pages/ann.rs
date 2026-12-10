@@ -217,6 +217,20 @@ impl Page for AnnPage {
             current.as_deref(),
         );
         if nodes.is_empty() {
+            if let Some(bytes) = ann.preview.as_deref() {
+                body.add(&key_line(
+                    app,
+                    theme,
+                    icons::ANN,
+                    "signal",
+                    "parent ANN density",
+                    Tone::Accent,
+                    Some("  exact 34,816 bytes, sampled for display"),
+                ));
+                for row in preview_rows(bytes, usize::from(cx.width), 6, theme.ascii) {
+                    body.add(&line(app, theme, vec![row.fg(theme.fg)]));
+                }
+            }
             body.add(&line(
                 app,
                 theme,
@@ -779,6 +793,37 @@ fn now_ms() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|duration| duration.as_millis() as u64)
         .unwrap_or(0)
+}
+
+/// Compress the parent ANN into a fixed-width density map. Bytes are sampled
+/// in order and never resized or interpreted as a different layout.
+fn preview_rows(bytes: &[u8], width: usize, rows: usize, ascii: bool) -> Vec<String> {
+    let columns = width.saturating_sub(2).clamp(8, 64);
+    let cells = columns.saturating_mul(rows).max(1);
+    let ramp: &[char] = if ascii {
+        &[' ', '.', ':', '-', '=', '+', '*', '#', '%', '@']
+    } else {
+        &[' ', '░', '▒', '▓', '█']
+    };
+    let bucket = bytes.len().max(1).div_ceil(cells);
+    let mut output = Vec::with_capacity(rows);
+    for row in 0..rows {
+        let mut line = String::with_capacity(columns);
+        for column in 0..columns {
+            let start = (row * columns + column).saturating_mul(bucket);
+            if start >= bytes.len() {
+                line.push(' ');
+                continue;
+            }
+            let end = (start + bucket).min(bytes.len());
+            let sum: u64 = bytes[start..end].iter().map(|byte| u64::from(*byte)).sum();
+            let average = sum / (end - start) as u64;
+            let index = (average as usize * (ramp.len() - 1)) / 255;
+            line.push(ramp[index]);
+        }
+        output.push(line);
+    }
+    output
 }
 
 #[cfg(test)]
