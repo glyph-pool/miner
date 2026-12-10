@@ -19,9 +19,9 @@ runs on a dedicated Rust thread inside the miner process.
   targets before scoring.
 - Loads the scorer library from an explicit path, beside the executable, or the
   cache. A missing library is a typed state, never a crash.
-- Renders Dashboard, Mining, ANN, Workers, Payouts, and Settings pages with
-  icons, sparklines, progress gauges, an ANN projection, verdict tables, and
-  keyboard/mouse navigation.
+- One operations page: header, summary, hashrate (live, 30-minute line,
+  CPU/GPU breakdown), shares, pool, per-device CPU/GPU cards, performance
+  averages, and a bottom log. `Ctrl+K` opens every setting with its source.
 - Checks stable, beta, and nightly releases; verifies both binary and scorer
   checksums; installs atomically and keeps a rollback pair.
 
@@ -74,9 +74,9 @@ glyph-miner
 GLYPH_RIG_ID='<rig-id>' glyph-miner
 ```
 
-Settings shows the masked Rig ID, storage path, release channel, scorer
-backend/ABI, and update state. Press `?` for the keymap. `q` quits; pending
-shares require confirmation.
+`Ctrl+K` shows the masked Rig ID, storage path, release channel, scorer
+backend/ABI, device, threads, lane, accounting mode, and update state. Press
+`?` for the keymap. `q` quits; pending shares require confirmation.
 
 ## Build and test
 
