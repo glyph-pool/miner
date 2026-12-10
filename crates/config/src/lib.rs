@@ -25,6 +25,20 @@ pub const DEFAULT_DEVICE: &str = "cpu";
 pub const DEFAULT_CHANNEL: &str = "stable";
 
 pub const DEVICE_MODES: [&str; 3] = ["cpu", "gpu", "auto"];
+pub const MAX_THREADS: usize = 256;
+
+/// Default scoring threads: every available CPU except one, leaving a core for
+/// the UI, network and artifact work. Operators can override with `--threads`.
+pub fn default_threads() -> usize {
+    std::thread::available_parallelism()
+        .map(|value| value.get().saturating_sub(1))
+        .unwrap_or(1)
+        .max(1)
+}
+
+pub fn is_thread_count(value: usize) -> bool {
+    (1..=MAX_THREADS).contains(&value)
+}
 pub const CHANNELS: [&str; 3] = ["stable", "beta", "nightly"];
 pub const ACCOUNTING_MODES: [&str; 2] = ["solo", "pplns"];
 pub const AUTO_UPDATE_MODES: [&str; 2] = ["notify", "off"];
@@ -98,18 +112,20 @@ pub enum ConfigKey {
     RigId,
     ScorerPath,
     Device,
+    Threads,
     AccountingMode,
     Channel,
     UpdateCheck,
 }
 
 impl ConfigKey {
-    pub const ALL: [ConfigKey; 8] = [
+    pub const ALL: [ConfigKey; 9] = [
         ConfigKey::ApiUrl,
         ConfigKey::WsUrl,
         ConfigKey::RigId,
         ConfigKey::ScorerPath,
         ConfigKey::Device,
+        ConfigKey::Threads,
         ConfigKey::AccountingMode,
         ConfigKey::Channel,
         ConfigKey::UpdateCheck,
@@ -122,6 +138,7 @@ impl ConfigKey {
             ConfigKey::RigId => "rig_id",
             ConfigKey::ScorerPath => "scorer_path",
             ConfigKey::Device => "device",
+            ConfigKey::Threads => "threads",
             ConfigKey::AccountingMode => "accounting_mode",
             ConfigKey::Channel => "channel",
             ConfigKey::UpdateCheck => "update_check",
@@ -167,6 +184,8 @@ pub struct Config {
     pub config_path: PathBuf,
     pub scorer_path: Option<PathBuf>,
     pub device: String,
+    /// Number of scoring threads. Bounded by validation to 1..=256.
+    pub threads: usize,
     pub accounting_mode: Option<String>,
     pub channel: String,
     pub update_check: bool,
@@ -186,6 +205,7 @@ pub struct ConfigValues {
     pub ws_url: Option<String>,
     pub scorer_path: Option<PathBuf>,
     pub device: Option<String>,
+    pub threads: Option<usize>,
     pub accounting_mode: Option<String>,
     pub channel: Option<String>,
     pub update_check: Option<bool>,
@@ -240,6 +260,7 @@ pub fn config_help() -> String {
         "  --ws-url <url>           GPP/1 WebSocket origin",
         "  --scorer <path>          Scorer shared-library path (default: bundled)",
         "  --device <mode>          cpu | gpu | auto (default: cpu; gpu fails closed)",
+        "  --threads <n>            scoring threads (1-256; default: available CPUs - 1)",
         "  --rig <id>               Rig ID credential (or GLYPH_RIG_ID)",
         "  --accounting-mode <mode> solo | pplns (default: keep the pool's mode)",
         "  --channel <name>         stable | beta | nightly (default: stable)",
@@ -318,6 +339,22 @@ pub fn parse_cli_args(argv: &[String]) -> Result<ParsedCli, ConfigError> {
             }
             "--rig" => {
                 parsed.values.rig_id = Some(take_value(name, inline, argv, &mut index)?);
+            }
+            "--threads" => {
+                let value = take_value(name, inline, argv, &mut index)?;
+                let threads = value.parse::<usize>().map_err(|_| {
+                    ConfigError::new(
+                        "config.invalid_threads",
+                        format!("invalid thread count: {value} (use 1-{MAX_THREADS})"),
+                    )
+                })?;
+                if !is_thread_count(threads) {
+                    return Err(ConfigError::new(
+                        "config.invalid_threads",
+                        format!("invalid thread count: {value} (use 1-{MAX_THREADS})"),
+                    ));
+                }
+                parsed.values.threads = Some(threads);
             }
             "--accounting-mode" => {
                 let value = take_value(name, inline, argv, &mut index)?;
@@ -444,6 +481,7 @@ fn load_inner(
         config_path: config_path.clone(),
         scorer_path: None,
         device: DEFAULT_DEVICE.to_string(),
+        threads: default_threads(),
         accounting_mode: None,
         channel: DEFAULT_CHANNEL.to_string(),
         update_check: true,
@@ -510,6 +548,22 @@ fn apply_env(
     if let Some(value) = env.get("GLYPH_SCORER_PATH") {
         config.scorer_path = path_from_str(value);
         sources.entries.insert(ConfigKey::ScorerPath, Source::Env);
+    }
+    if let Some(value) = env.get("GLYPH_SCORER_THREADS") {
+        let parsed = value.trim().parse::<usize>().map_err(|_| {
+            ConfigError::new(
+                "config.invalid_threads",
+                format!("invalid GLYPH_SCORER_THREADS: {value} (use 1-{MAX_THREADS})"),
+            )
+        })?;
+        if !is_thread_count(parsed) {
+            return Err(ConfigError::new(
+                "config.invalid_threads",
+                format!("invalid GLYPH_SCORER_THREADS: {value} (use 1-{MAX_THREADS})"),
+            ));
+        }
+        config.threads = parsed;
+        sources.entries.insert(ConfigKey::Threads, Source::Env);
     }
     if let Some(value) = env.get("GLYPH_RIG_ID") {
         config.rig_id = Some(value.clone());
@@ -581,6 +635,10 @@ fn apply_cli(values: &ConfigValues, config: &mut Config, sources: &mut Sources) 
         config.rig_id = Some(value.clone());
         sources.entries.insert(ConfigKey::RigId, Source::Cli);
     }
+    if let Some(value) = values.threads {
+        config.threads = value;
+        sources.entries.insert(ConfigKey::Threads, Source::Cli);
+    }
     if let Some(value) = &values.accounting_mode {
         config.accounting_mode = Some(value.clone());
         sources
@@ -604,6 +662,7 @@ struct FileConfig {
     ws_url: Option<String>,
     scorer_path: Option<String>,
     device: Option<String>,
+    threads: Option<usize>,
     accounting_mode: Option<String>,
     channel: Option<String>,
     auto_update: Option<String>,
@@ -671,6 +730,15 @@ fn apply_file(
         }
         config.device = value;
         sources.entries.insert(ConfigKey::Device, Source::File);
+    }
+    if let Some(threads) = file.threads {
+        if !is_thread_count(threads) {
+            return Err(invalid(format!(
+                "threads: must be between 1 and {MAX_THREADS}"
+            )));
+        }
+        config.threads = threads;
+        sources.entries.insert(ConfigKey::Threads, Source::File);
     }
     if let Some(value) = file.accounting_mode {
         if !is_accounting_mode(&value) {
@@ -794,6 +862,7 @@ struct StoredConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
     scorer_path: Option<String>,
     device: String,
+    threads: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
     accounting_mode: Option<String>,
     channel: String,
@@ -809,6 +878,12 @@ pub fn save(path: &Path, config: &Config) -> Result<(), ConfigError> {
         return Err(ConfigError::new(
             "config.invalid_device",
             format!("unknown device: {} (use cpu, gpu, or auto)", config.device),
+        ));
+    }
+    if !is_thread_count(config.threads) {
+        return Err(ConfigError::new(
+            "config.invalid_threads",
+            format!("threads: must be between 1 and {MAX_THREADS}"),
         ));
     }
     if !is_channel(&config.channel) {
@@ -842,6 +917,7 @@ pub fn save(path: &Path, config: &Config) -> Result<(), ConfigError> {
             .as_ref()
             .map(|value| value.to_string_lossy().into_owned()),
         device: config.device.clone(),
+        threads: config.threads,
         accounting_mode: config.accounting_mode.clone(),
         channel: config.channel.clone(),
         auto_update: if config.update_check { "notify" } else { "off" }.to_string(),
@@ -1421,6 +1497,7 @@ mod tests {
             config_path: path.clone(),
             scorer_path: Some(PathBuf::from("/opt/scorer.so")),
             device: "auto".to_string(),
+            threads: 4,
             accounting_mode: Some("pplns".to_string()),
             channel: "beta".to_string(),
             update_check: false,
@@ -1459,6 +1536,7 @@ mod tests {
             config_path: path.clone(),
             scorer_path: None,
             device: "cpu".to_string(),
+            threads: 1,
             accounting_mode: None,
             channel: "stable".to_string(),
             update_check: true,

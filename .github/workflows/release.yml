@@ -86,17 +86,36 @@ jobs:
         uses: actions/checkout@v4
 
       - name: Install Rust
+        if: matrix.target == 'windows-x64'
         uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.rust-target }}
 
       - name: Cache Rust build
+        if: matrix.target == 'windows-x64'
         uses: Swatinem/rust-cache@v2
 
       - name: Fetch pinned OpenTUI native archive
+        if: matrix.target == 'windows-x64'
         run: scripts/fetch-opentui.sh --platform "${{ matrix.target }}"
 
-      - name: Build native binary
+      # Build Linux on bookworm so the binary never inherits a newer glibc
+      # symbol than the oldest supported rig. The host runner is free to move
+      # forward; the release ABI must not.
+      - name: Build Linux binary on glibc baseline
+        if: matrix.target == 'linux-x64'
+        run: |
+          set -euo pipefail
+          docker run --rm -v "$PWD:/src" -w /src rust:1.90-bookworm bash -lc '
+            apt-get update -qq
+            apt-get install -y -qq build-essential curl unzip ca-certificates
+            scripts/fetch-opentui.sh --platform linux-x64
+            /usr/local/cargo/bin/cargo build --release --locked --package glyph-miner --target x86_64-unknown-linux-gnu
+          '
+          chown -R "$(id -u):$(id -g)" target
+
+      - name: Build Windows binary
+        if: matrix.target == 'windows-x64'
         run: cargo build --release --locked --package glyph-miner --target "${{ matrix.rust-target }}"
 
       - name: Verify output
@@ -118,6 +137,12 @@ jobs:
           elif ldd "$BINARY" 2>/dev/null | grep -qi "libopentui"; then
             echo "::error::linux-x64 must link OpenTUI statically"
             exit 1
+          else
+            MAX_GLIBC="$(objdump -T "$BINARY" | grep -o 'GLIBC_[0-9.]*' | sed 's/GLIBC_//' | sort -V | tail -1)"
+            if [ "$(printf '%s\n2.35\n' "$MAX_GLIBC" | sort -V | tail -1)" != "2.35" ]; then
+              echo "::error::linux-x64 requires GLIBC_${MAX_GLIBC}; build against the 2.35 baseline"
+              exit 1
+            fi
           fi
           ACTUAL="$("$BINARY" --version)"
           EXPECTED="glyph-miner ${TAG#v}"

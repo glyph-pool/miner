@@ -35,6 +35,8 @@ pub struct ScorerTask {
     pub threshold: u64,
     pub nonce_min: u64,
     pub nonce_max: u64,
+    /// Worker threads sharing one initialized scorer context.
+    pub threads: usize,
     pub progress_interval: Duration,
 }
 
@@ -272,10 +274,68 @@ fn run_scorer(task: ScorerTask, stop: Arc<AtomicBool>, sender: mpsc::Sender<Scor
         return;
     }
 
+    let threads = task.threads.clamp(1, 64);
+    let started = Instant::now();
+    let scorer = Arc::new(scorer);
+    let results: Vec<ThreadResult> = std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(threads);
+        let total = (u128::from(task.nonce_max) - u128::from(task.nonce_min) + 1).max(1);
+        let chunk = total.div_ceil(threads as u128);
+        for index in 0..threads {
+            let offset = chunk * index as u128;
+            if offset >= total {
+                break;
+            }
+            let start = u128::from(task.nonce_min) + offset;
+            let end = (start + chunk - 1).min(u128::from(task.nonce_max));
+            let (Ok(start), Ok(end)) = (u64::try_from(start), u64::try_from(end)) else {
+                continue;
+            };
+            let scorer = Arc::clone(&scorer);
+            let task = &task;
+            let stop = Arc::clone(&stop);
+            let sender = sender.clone();
+            handles
+                .push(scope.spawn(move || score_range(&scorer, task, start, end, &stop, &sender)));
+        }
+        handles
+            .into_iter()
+            .filter_map(|handle| handle.join().ok())
+            .collect()
+    });
+
+    let attempts = results.iter().map(|result| result.attempts).sum();
+    let next_nonce = results.iter().filter_map(|result| result.next_nonce).min();
+    let _ = send_important(
+        &sender,
+        ScorerEvent::Stopped {
+            attempts,
+            elapsed_ms: started.elapsed().as_millis() as u64,
+            next_nonce: next_nonce.filter(|next| *next <= task.nonce_max),
+        },
+    );
+}
+
+#[derive(Default)]
+struct ThreadResult {
+    attempts: u64,
+    candidates: u64,
+    next_nonce: Option<u64>,
+}
+
+fn score_range(
+    scorer: &Scorer,
+    task: &ScorerTask,
+    start: u64,
+    end: u64,
+    stop: &AtomicBool,
+    sender: &mpsc::Sender<ScorerEvent>,
+) -> ThreadResult {
+    let mut result = ThreadResult::default();
     let mut input = ScoreInput {
-        targets: task.targets,
+        targets: task.targets.clone(),
         shift_limit: task.shift_limit,
-        parent_ann: task.parent_ann,
+        parent_ann: task.parent_ann.clone(),
         parent_shift: task.parent_shift,
         parent_is_root: task.parent_is_root,
         public_key: task.public_key,
@@ -283,17 +343,14 @@ fn run_scorer(task: ScorerTask, stop: Arc<AtomicBool>, sender: mpsc::Sender<Scor
         anchor_digest: task.anchor_digest,
         threshold: task.threshold,
     };
-
     let started = Instant::now();
     let mut last_progress = Instant::now();
-    let mut attempts = 0u64;
-    let mut candidates = 0u64;
     let mut best: Option<BestView> = None;
-    let mut numeric = task.nonce_min;
-    let mut next_numeric = next_numeric_nonce(numeric, task.nonce_min, task.nonce_max);
+    let mut numeric = start;
+    let mut next_numeric = next_numeric_nonce(numeric, start, end);
     let mut random = OsRandom;
 
-    while numeric <= task.nonce_max {
+    while numeric <= end {
         if stop.load(Ordering::Relaxed) {
             break;
         }
@@ -303,7 +360,7 @@ fn run_scorer(task: ScorerTask, stop: Arc<AtomicBool>, sender: mpsc::Sender<Scor
             Ok(rating) => rating,
             Err(error) => {
                 let _ = send_important(
-                    &sender,
+                    sender,
                     ScorerEvent::Fatal {
                         code: if error.code.is_empty() {
                             "scorer.score".into()
@@ -316,7 +373,7 @@ fn run_scorer(task: ScorerTask, stop: Arc<AtomicBool>, sender: mpsc::Sender<Scor
                 break;
             }
         };
-        attempts += 1;
+        result.attempts += 1;
         match evaluate_candidate(
             rating.score,
             rating.shift,
@@ -329,7 +386,7 @@ fn run_scorer(task: ScorerTask, stop: Arc<AtomicBool>, sender: mpsc::Sender<Scor
         ) {
             Err(CandidateRejection::ParentShiftMismatch) => {
                 let _ = send_important(
-                    &sender,
+                    sender,
                     ScorerEvent::Fatal {
                         code: "scorer.parent_shift_mismatch".into(),
                         message: format!(
@@ -358,7 +415,7 @@ fn run_scorer(task: ScorerTask, stop: Arc<AtomicBool>, sender: mpsc::Sender<Scor
                         parent_shift: Some(rating.parent_shift),
                     });
                 }
-                candidates += 1;
+                result.candidates += 1;
                 let candidate = ScoredCandidate {
                     nonce: attempt.numeric_decimal.clone(),
                     solution: attempt.bytes,
@@ -368,8 +425,8 @@ fn run_scorer(task: ScorerTask, stop: Arc<AtomicBool>, sender: mpsc::Sender<Scor
                     parent_error: rating.parent_error,
                     parent_shift: rating.parent_shift,
                 };
-                if !send_important(&sender, ScorerEvent::Candidate(candidate)) {
-                    return;
+                if !send_important(sender, ScorerEvent::Candidate(candidate)) {
+                    return result;
                 }
             }
         }
@@ -378,32 +435,24 @@ fn run_scorer(task: ScorerTask, stop: Arc<AtomicBool>, sender: mpsc::Sender<Scor
             break;
         }
         numeric = next_numeric.unwrap_or(numeric);
-        next_numeric = next_numeric_nonce(numeric, task.nonce_min, task.nonce_max);
+        next_numeric = next_numeric_nonce(numeric, start, end);
+        result.next_nonce = next_numeric;
 
         if last_progress.elapsed() >= task.progress_interval {
             last_progress = Instant::now();
             send_progress(
-                &sender,
+                sender,
                 ScorerEvent::Progress {
-                    attempts,
+                    attempts: result.attempts,
                     elapsed_ms: started.elapsed().as_millis() as u64,
                     best: best.clone(),
-                    candidates,
+                    candidates: result.candidates,
                     next_nonce: next_numeric,
                 },
             );
         }
     }
-
-    let _ = send_important(
-        &sender,
-        ScorerEvent::Stopped {
-            attempts,
-            elapsed_ms: started.elapsed().as_millis() as u64,
-            next_nonce: next_numeric.filter(|next| *next <= task.nonce_max),
-        },
-    );
-    // `scorer` drops here, which must shut the library context down.
+    result
 }
 
 #[cfg(test)]

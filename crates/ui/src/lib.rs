@@ -9,6 +9,7 @@ use std::path::PathBuf;
 pub mod app;
 pub mod icons;
 pub mod pages;
+pub mod setup;
 pub mod shell;
 pub mod theme;
 pub mod widgets;
@@ -31,6 +32,7 @@ pub struct UiConfig {
     pub rig_storage: Option<PathBuf>,
     pub accounting_mode: Option<String>,
     pub update_check: bool,
+    pub threads: usize,
     /// A newer release discovered at startup, e.g. `v0.2.3 available`.
     pub update_available: Option<String>,
     /// `(key, source)` for each resolved config key, where source is `cli`,
@@ -50,6 +52,7 @@ impl Default for UiConfig {
             rig_storage: None,
             accounting_mode: None,
             update_check: false,
+            threads: 1,
             update_available: None,
             sources: Vec::new(),
         }

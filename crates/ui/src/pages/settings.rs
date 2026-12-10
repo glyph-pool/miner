@@ -42,6 +42,9 @@ impl Page for SettingsPage {
                 "  · channel ".to_string().fg(theme.dim),
                 config.channel.clone().fg(theme.fg),
                 format!(" [{}]", source(cx, "channel")).fg(theme.muted),
+                "  · threads ".to_string().fg(theme.dim),
+                config.threads.to_string().fg(theme.fg),
+                " [threads]".to_string().fg(theme.muted),
                 "  · update check ".to_string().fg(theme.dim),
                 if config.update_check {
                     "on".fg(theme.success)

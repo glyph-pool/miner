@@ -35,8 +35,6 @@ pub const KEY_HINTS: &[(&str, &str)] = &[
     ("q", "quit"),
 ];
 
-const SIDEBAR_WIDTH: u16 = 16;
-
 /// The subset that fits one footer line at the minimum width.
 const FOOTER_HINTS: &[(&str, &str)] = &[
     ("1-6", "pages"),
@@ -107,6 +105,7 @@ struct Shell {
     header_right: Text,
     nav: Vec<Text>,
     body: View,
+    log_lines: Vec<Text>,
     status: Text,
     hints: Text,
     help: View,
@@ -135,32 +134,27 @@ impl Shell {
             .child(&header_left)
             .child(&header_right);
 
-        // Sidebar navigation.
-        let sidebar = View::new(app)
-            .column()
-            .width(SIDEBAR_WIDTH)
-            .height(Length::Percent(100.0))
-            .bg(theme.surface)
-            .border_sides(Sides::RIGHT)
-            .border_color(theme.border)
-            .padding_y(1);
+        // Centered navigation. The page body and log panel share the same
+        // max width so the eye follows one column instead of a sidebar.
+        let nav_row = View::new(app)
+            .row()
+            .width(Length::Percent(100.0))
+            .height(1)
+            .shrink(0.0)
+            .justify(Justify::Center)
+            .gap(1)
+            .bg(theme.surface);
         let mut nav = Vec::with_capacity(PageId::ALL.len());
-        for _page in PageId::ALL {
-            let item = text_line(app);
-            sidebar.add(&item);
-            nav.push(item);
-        }
-        sidebar.add(&View::new(app).grow(1.0));
-        sidebar.add(
-            &Text::new(app, format!(" v{}\n {}", config.version, config.channel))
-                .fg(theme.dim)
+        for page in PageId::ALL {
+            let item = Text::new(app, format!(" {} {}", page.icon(), page.label()))
                 .wrap(WrapMode::None)
                 .truncate(true)
-                .padding_x(1)
-                .height(2),
-        );
+                .height(1);
+            nav_row.add(&item);
+            nav.push(item);
+        }
 
-        // Content column.
+        // Content column, centered and width-bounded.
         let body = View::new(app)
             .column()
             .grow(1.0)
@@ -168,16 +162,49 @@ impl Shell {
             .overflow(Overflow::Hidden);
         let content = View::new(app)
             .column()
+            .width(Length::Percent(90.0))
+            .max_width(110)
             .grow(1.0)
-            .padding_x(1)
             .overflow(Overflow::Hidden)
             .child(&body);
         let middle = View::new(app)
             .row()
             .grow(1.0)
+            .justify(Justify::Center)
             .overflow(Overflow::Hidden)
-            .child(&sidebar)
             .child(&content);
+
+        // Recent events, newest first. This is the only place the shell writes
+        // free-form diagnostics; pages stay focused on their own data.
+        let log_panel = View::new(app)
+            .column()
+            .width(Length::Percent(90.0))
+            .max_width(110)
+            .height(7)
+            .shrink(0.0)
+            .bg(theme.surface)
+            .border_sides(Sides::TOP)
+            .border_color(theme.border)
+            .padding_x(1);
+        log_panel.add(
+            &Text::new(app, " LOG ")
+                .fg(theme.dim)
+                .height(1)
+                .wrap(WrapMode::None)
+                .truncate(true),
+        );
+        let mut log_lines = Vec::with_capacity(5);
+        for _ in 0..5 {
+            let line = text_line(app);
+            log_panel.add(&line);
+            log_lines.push(line);
+        }
+        let log_row = View::new(app)
+            .row()
+            .height(7)
+            .shrink(0.0)
+            .justify(Justify::Center)
+            .child(&log_panel);
 
         // Footer: full-width status and key-hint bars.
         let status = text_line(app).grow(1.0);
@@ -201,7 +228,9 @@ impl Shell {
             .column()
             .grow(1.0)
             .child(&header)
+            .child(&nav_row)
             .child(&middle)
+            .child(&log_row)
             .child(&status_row)
             .child(&hints_row);
 
@@ -261,6 +290,7 @@ impl Shell {
             header_right,
             nav,
             body,
+            log_lines,
             status,
             hints,
             help,
@@ -463,6 +493,7 @@ impl Shell {
         self.update_nav();
         self.update_header();
         self.update_footer(app);
+        self.update_logs();
         if self.dirty {
             self.render_body(app);
             self.dirty = false;
@@ -471,9 +502,28 @@ impl Shell {
 
     fn content_size(&self, app: &App) -> (u16, u16) {
         let (width, height) = app.size();
-        let content_width = width.saturating_sub(SIDEBAR_WIDTH).saturating_sub(2).max(1);
-        let content_height = height.saturating_sub(4).max(1);
+        let content_width = width.saturating_sub(2).min(110).max(1);
+        let content_height = height.saturating_sub(10).max(1);
         (content_width, content_height)
+    }
+
+    fn update_logs(&mut self) {
+        for (index, line) in self.log_lines.iter().enumerate() {
+            let Some(entry) = self.state.logs.get(index) else {
+                line.set_text("");
+                continue;
+            };
+            let (glyph, tone) = match entry.kind {
+                crate::pages::LogKind::Info => ("·", self.theme.muted),
+                crate::pages::LogKind::Warn => ("!", self.theme.warning),
+                crate::pages::LogKind::Error => ("x", self.theme.error),
+            };
+            line.set_text(vec![
+                format!(" {glyph} ").fg(tone),
+                format!("{:>8}  ", log_clock(entry.at)).fg(self.theme.dim),
+                entry.message.clone().fg(self.theme.fg),
+            ]);
+        }
     }
 
     fn update_nav(&mut self) {
@@ -487,7 +537,7 @@ impl Shell {
             };
             let mut icon = Span::styled(format!(" {} ", page.icon()), Style::new().fg(fg));
             let mut label = Span::styled(
-                format!("{:<12}", page.label()),
+                page.label().to_owned(),
                 Style::new().fg(if active { self.theme.bold } else { fg }),
             );
             if let Some(background) = bg {
@@ -662,6 +712,12 @@ impl Shell {
         body.clear();
         pages[page.index()].render(&ctx, body);
     }
+}
+
+fn log_clock(ms: u64) -> String {
+    let seconds = ms / 1000;
+    let day = seconds % 86_400;
+    format!("{:02}:{:02}:{:02}", day / 3600, (day % 3600) / 60, day % 60)
 }
 
 /// One-row text with no wrapping, clipped to its layout width.

@@ -5,7 +5,6 @@ mod update_cli;
 
 use std::collections::HashMap;
 use std::env;
-use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
@@ -90,8 +89,8 @@ fn run(args: &[String]) -> Result<i32, CliError> {
         return Ok(0);
     }
 
-    let loaded = config::load(args, &env, home.clone()).map_err(CliError::from_config)?;
-    let rig = resolve_rig(&loaded.config, args, &env, &home)?;
+    let mut loaded = config::load(args, &env, home.clone()).map_err(CliError::from_config)?;
+    let rig = resolve_rig(&mut loaded.config, args, &env, &home)?;
     let handle = start_mining(&loaded.config, &env, &home, &rig.id);
     let _ = handle.commands.send(MiningCommand::Start);
 
@@ -115,7 +114,7 @@ struct Rig {
 }
 
 fn resolve_rig(
-    config: &Config,
+    config: &mut Config,
     args: &[String],
     env: &HashMap<String, String>,
     home: &Path,
@@ -141,9 +140,30 @@ fn resolve_rig(
     match config::read_credentials(&storage).map_err(CliError::from_config)? {
         Some(credentials) => Ok(rig_from(credentials.rig_id, "file", storage)),
         None => {
-            let rig_id = prompt_rig_id()?;
-            persist_rig(&storage, &rig_id);
-            Ok(rig_from(rig_id, "memory", storage))
+            let defaults = ui::setup::SetupDefaults {
+                rig_id: String::new(),
+                device: config.device.clone(),
+                threads: config.threads,
+                accounting_mode: config.accounting_mode.clone(),
+                channel: config.channel.clone(),
+            };
+            let Some(setup) = ui::setup::run(defaults)
+                .map_err(|error| CliError::plain(format!("setup: {error:#}")))?
+            else {
+                return Err(CliError::coded("setup.cancelled", "setup cancelled"));
+            };
+            config.device = setup.device;
+            config.threads = setup.threads;
+            config.accounting_mode = setup.accounting_mode;
+            config.channel = setup.channel;
+            if let Err(error) = config::save(&config.config_path, config) {
+                eprintln!(
+                    "glyph-miner: {} {}; setup will be applied for this run only",
+                    error.code, error.message
+                );
+            }
+            persist_rig(&storage, &setup.rig_id);
+            Ok(rig_from(setup.rig_id, "setup", storage))
         }
     }
 }
@@ -171,19 +191,6 @@ fn persist_rig(storage: &Path, rig_id: &str) {
     }
 }
 
-fn prompt_rig_id() -> Result<String, CliError> {
-    if !std::io::stdin().is_terminal() {
-        return Err(CliError::coded(
-            "rig.missing",
-            "a rig ID is required; set GLYPH_RIG_ID or run in a terminal to enter it",
-        ));
-    }
-    let raw = rpassword::prompt_password("Rig ID: ").map_err(|error| {
-        CliError::coded("rig.missing", format!("cannot read the rig ID: {error}"))
-    })?;
-    config::normalize_rig_id(&raw).map_err(CliError::from_config)
-}
-
 fn start_mining(
     config: &Config,
     env: &HashMap<String, String>,
@@ -206,6 +213,7 @@ fn start_mining(
         ws_url: config.ws_url.clone(),
         scorer_paths,
         device: device(&config.device),
+        threads: config.threads,
         accounting_mode: config.accounting_mode.clone(),
         client_version: VERSION.to_owned(),
         cache_dir: Some(artifact_cache_dir(env, home)),
@@ -242,6 +250,7 @@ fn ui_config(config: &Config, sources: &config::Sources, rig: &Rig) -> UiConfig 
     ui.rig_storage = Some(rig.storage.clone());
     ui.accounting_mode = config.accounting_mode.clone();
     ui.update_check = config.update_check;
+    ui.threads = config.threads;
     ui.sources = sources
         .iter()
         .map(|(key, source)| (key.as_str().to_owned(), source.as_str().to_owned()))

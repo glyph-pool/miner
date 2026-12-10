@@ -326,6 +326,21 @@ pub struct HashrateView {
     pub hashes_per_second: String,
 }
 
+/// One bounded, user-facing event. Never contains a credential.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LogLevel {
+    Info,
+    Warn,
+    Error,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LogEntry {
+    pub at: u64,
+    pub level: LogLevel,
+    pub message: String,
+}
+
 /// Immutable snapshot published to the UI.
 #[derive(Clone, Debug, PartialEq)]
 pub struct MiningSnapshot {
@@ -352,10 +367,12 @@ pub struct MiningSnapshot {
     pub credit: Option<CreditView>,
     pub ann: AnnView,
     pub errors: Vec<ErrorView>,
+    pub logs: Vec<LogEntry>,
     pub updated_at: u64,
 }
 
 pub const MAX_ERRORS: usize = 20;
+pub const MAX_LOGS: usize = 100;
 
 impl MiningSnapshot {
     pub fn initial(
@@ -387,14 +404,38 @@ impl MiningSnapshot {
             credit: None,
             ann: AnnView::empty(),
             errors: Vec::new(),
+            logs: Vec::new(),
             updated_at: 0,
         }
     }
 
-    /// Push an error onto the bounded error ring, newest first.
+    /// Push an error onto the bounded error ring, newest first, and mirror it
+    /// into the operator log.
     pub fn push_error(&mut self, error: ErrorView) {
+        self.logs.insert(
+            0,
+            LogEntry {
+                at: error.at,
+                level: LogLevel::Error,
+                message: format!("{} {}", error.code, error.message),
+            },
+        );
+        self.logs.truncate(MAX_LOGS);
         self.errors.insert(0, error);
         self.errors.truncate(MAX_ERRORS);
+    }
+
+    /// Add one operator-facing event, newest first.
+    pub fn push_log(&mut self, at: u64, level: LogLevel, message: impl Into<String>) {
+        self.logs.insert(
+            0,
+            LogEntry {
+                at,
+                level,
+                message: message.into(),
+            },
+        );
+        self.logs.truncate(MAX_LOGS);
     }
 }
 

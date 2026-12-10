@@ -15,8 +15,8 @@ use mining::{
 use crate::UiConfig;
 use crate::pages::{
     AnnInfo, AnnNodeInfo, AnnState, AnnTreeInfo, ArtifactInfo, ArtifactState, BestInfo,
-    ConnectionKind, CreditInfo, EpochInfo, ErrorInfo, HashrateInfo, JobInfo, RunState, ScorerInfo,
-    ScorerState, SharesInfo, UiState, VerdictRow, WorkerInfo,
+    ConnectionKind, CreditInfo, EpochInfo, ErrorInfo, HashrateInfo, JobInfo, LogInfo, LogKind,
+    RunState, ScorerInfo, ScorerState, SharesInfo, UiState, VerdictRow, WorkerInfo,
 };
 
 /// The UI's handle to the mining supervisor.
@@ -213,6 +213,19 @@ impl UiState {
                 })
                 .collect(),
             updated_at: snapshot.updated_at,
+            logs: snapshot
+                .logs
+                .iter()
+                .map(|entry| LogInfo {
+                    at: entry.at,
+                    kind: match entry.level {
+                        mining::LogLevel::Info => LogKind::Info,
+                        mining::LogLevel::Warn => LogKind::Warn,
+                        mining::LogLevel::Error => LogKind::Error,
+                    },
+                    message: entry.message.clone(),
+                })
+                .collect(),
         }
     }
 }

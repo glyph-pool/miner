@@ -399,6 +399,21 @@ pub struct AnnTreeInfo {
     pub partial: bool,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum LogKind {
+    #[default]
+    Info,
+    Warn,
+    Error,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LogInfo {
+    pub at: u64,
+    pub kind: LogKind,
+    pub message: String,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct AnnInfo {
     pub state: AnnState,
@@ -453,6 +468,7 @@ pub struct UiState {
     pub errors: Vec<ErrorInfo>,
     /// Local time of the newest snapshot, Unix milliseconds.
     pub updated_at: u64,
+    pub logs: Vec<LogInfo>,
 }
 
 impl UiState {

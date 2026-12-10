@@ -32,6 +32,8 @@ pub struct MiningConfig {
     /// directory, then the XDG cache.
     pub scorer_paths: Vec<PathBuf>,
     pub device: Device,
+    /// Scoring worker threads; clamped by the scorer coordinator.
+    pub threads: usize,
     /// Requested accounting mode; `None` leaves the pool's setting untouched.
     pub accounting_mode: Option<String>,
     pub client_version: String,
@@ -90,6 +92,7 @@ mod tests {
             ws_url: "wss://pool.test".into(),
             scorer_paths: Vec::new(),
             device: Device::Cpu,
+            threads: 1,
             accounting_mode: None,
             client_version: "test".into(),
             cache_dir: None,

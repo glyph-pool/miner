@@ -5,6 +5,18 @@
 
 /// Brand mark.
 pub const LOGO: &str = "◈";
+
+/// Compact two-mark logo for the first-run screen and empty states.
+pub const LOGO_ART: [&str; 8] = [
+    "   @@@@@@@    @@@@@@@   ",
+    "  @@@@@@@@@  @@@@@@@@@  ",
+    " @@@@@@@@@@@ @@@@@@@@@@ ",
+    "@@@@@@@@@@@@@@@@@@@@@@@@",
+    " @@@@@@@@@   @@@@@@@@@@ ",
+    "  @@@@@@@     @@@@@@@@  ",
+    "     @@         @@@@@   ",
+    "                  @     ",
+];
 /// Dashboard route.
 pub const DASHBOARD: &str = "▦";
 /// Mining route.

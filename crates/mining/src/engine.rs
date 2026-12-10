@@ -20,8 +20,8 @@ use crate::scorer::{ScoredCandidate, ScorerEvent, ScorerTask, spawn_scorer};
 use crate::share_state::{PendingShareRecord, ShareStateStore};
 use crate::view::{
     AnnRootView, AnnState, AnnView, ArtifactState, ArtifactView, CreditView, EpochView, ErrorView,
-    JobView, MAX_VERDICTS, MiningRunState, MiningSnapshot, NonceRangeView, ScorerState, ScorerView,
-    SharesView, ThresholdsView, VerdictView, WorkerView, mask_rig_id,
+    JobView, LogLevel, MAX_VERDICTS, MiningRunState, MiningSnapshot, NonceRangeView, ScorerState,
+    ScorerView, SharesView, ThresholdsView, VerdictView, WorkerView, mask_rig_id,
 };
 
 const HASHRATE_INTERVAL: Duration = Duration::from_secs(5);
@@ -138,6 +138,7 @@ pub(crate) struct Session {
     snapshot: MiningSnapshot,
     library_paths: Vec<PathBuf>,
     device: Device,
+    threads: usize,
     started: bool,
     stopped: bool,
     paused: bool,
@@ -169,6 +170,7 @@ impl Session {
             snapshot,
             library_paths: config.scorer_paths.clone(),
             device,
+            threads: config.threads,
             started: false,
             stopped: false,
             paused: false,
@@ -242,6 +244,7 @@ impl Session {
         }
         self.started = true;
         self.stopped = false;
+        self.snapshot.push_log(at, LogLevel::Info, "mining started");
         self.touch(at);
         if !self.client_available {
             self.snapshot.connection = ConnectionState::Closed;
@@ -258,6 +261,7 @@ impl Session {
     pub(crate) fn stop(&mut self, at: u64) -> Vec<Action> {
         self.stopped = true;
         self.started = false;
+        self.snapshot.push_log(at, LogLevel::Info, "mining stopped");
         self.hashrate_baseline = None;
         self.worker_active = false;
         if matches!(
@@ -438,6 +442,15 @@ impl Session {
     }
 
     fn on_state(&mut self, state: ConnectionState, at: u64) -> Vec<Action> {
+        if self.snapshot.connection != state {
+            let level = if state == ConnectionState::Closed {
+                LogLevel::Warn
+            } else {
+                LogLevel::Info
+            };
+            self.snapshot
+                .push_log(at, level, format!("connection {}", state_label(state)));
+        }
         self.client_ready = state == ConnectionState::Ready;
         self.snapshot.connection = state;
         if state == ConnectionState::Closed {
@@ -500,6 +513,14 @@ impl Session {
             },
         };
         self.job = Some(ActiveJob::from_job(job, parent_shift));
+        self.snapshot.push_log(
+            at,
+            LogLevel::Info,
+            format!(
+                "job {} · epoch {} · anchor {}",
+                job.job_id, job.epoch, job.anchor.tick
+            ),
+        );
         self.snapshot.job = Some(job_view);
         self.snapshot.artifact = ArtifactView {
             state: ArtifactState::Fetching,
@@ -579,6 +600,14 @@ impl Session {
             return self.drop_unusable_job(error, from_cache, at);
         }
 
+        self.snapshot.push_log(
+            at,
+            LogLevel::Info,
+            format!(
+                "task verified · {} targets · shift limit {shift_limit}",
+                artifact.targets.len()
+            ),
+        );
         self.snapshot.artifact = ArtifactView {
             state: ArtifactState::Verified,
             from_cache,
@@ -783,6 +812,7 @@ impl Session {
         let scorer_task = ScorerTask {
             library_paths: self.library_paths.clone(),
             device: self.device,
+            threads: self.threads,
             job_id: job.job_id.clone(),
             mining_seed,
             targets: task.targets.clone(),
@@ -824,6 +854,11 @@ impl Session {
                 device,
                 capabilities,
             } => {
+                self.snapshot.push_log(
+                    at,
+                    LogLevel::Info,
+                    format!("scorer ready · {backend} · ABI {abi_version} · {version}"),
+                );
                 self.snapshot.scorer = ScorerView {
                     state: ScorerState::Ready,
                     version: Some(version),
@@ -966,6 +1001,14 @@ impl Session {
         self.pending_records.push_back(share_id.clone());
         self.snapshot.shares.queued = self.pending_records.len() as u64;
 
+        self.snapshot.push_log(
+            at,
+            LogLevel::Info,
+            format!(
+                "share {} queued · score {} · shift {}/168",
+                share_id, share.score, share.shift
+            ),
+        );
         self.snapshot.shares.submitted += 1;
         self.snapshot.shares.inflight += 1;
         self.touch(at);
@@ -1003,6 +1046,25 @@ impl Session {
             return Vec::new();
         }
         let final_ = verdict.final_;
+        self.snapshot.push_log(
+            at,
+            if verdict.status == "accepted" {
+                LogLevel::Info
+            } else {
+                LogLevel::Warn
+            },
+            format!(
+                "verdict {} · {} · {}{}",
+                verdict.share_id,
+                verdict.status,
+                verdict.stage,
+                verdict
+                    .reason_code
+                    .as_ref()
+                    .map(|reason| format!(" · {reason}"))
+                    .unwrap_or_default()
+            ),
+        );
         let was_queue_full = self.snapshot.shares.queue_full;
         let view = VerdictView {
             at,
@@ -1148,7 +1210,17 @@ impl Session {
                     sampled_at: at,
                     window_ms,
                     hashes_per_second: per_second,
-                    devices: Vec::new(),
+                    devices: (0..self.threads.max(1))
+                        .map(|index| gpp_core::HashrateDevice {
+                            id: format!("cpu:{index}"),
+                            hashes_per_second: format!(
+                                "{:.1}",
+                                delta as f64
+                                    / (elapsed as f64 / 1000.0)
+                                    / self.threads.max(1) as f64
+                            ),
+                        })
+                        .collect(),
                 }))
             }
         }
@@ -1236,6 +1308,17 @@ async fn wait_deadline(deadline_ms: Option<u64>) {
         Some(0) => {}
         Some(ms) => tokio::time::sleep(Duration::from_millis(ms)).await,
         None => std::future::pending().await,
+    }
+}
+
+fn state_label(state: ConnectionState) -> &'static str {
+    match state {
+        ConnectionState::Connecting => "connecting",
+        ConnectionState::Handshaking => "handshaking",
+        ConnectionState::Ready => "ready",
+        ConnectionState::Unassigned => "unassigned",
+        ConnectionState::Degraded => "degraded",
+        ConnectionState::Closed => "closed",
     }
 }
 
@@ -1540,6 +1623,7 @@ mod tests {
             ws_url: "wss://pool.test".into(),
             scorer_paths: Vec::new(),
             device: Device::Cpu,
+            threads: 1,
             accounting_mode: None,
             client_version: "test".into(),
             cache_dir: None,
