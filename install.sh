@@ -1,6 +1,6 @@
 #!/bin/sh
 # Glyph Pool miner installer.
-# Downloads a checksum-verified Bun binary and the matching native scorer
+# Downloads a checksum-verified Rust binary and the matching native scorer
 # library from GitHub Releases without requiring root. Installs both beside
 # each other, keeps the previous pair for rollback, and never invokes sudo.
 set -eu

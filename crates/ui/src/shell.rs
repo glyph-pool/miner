@@ -787,7 +787,7 @@ mod tests {
 
     fn config() -> UiConfig {
         UiConfig {
-            version: "0.2.0".to_owned(),
+            version: "0.2.1".to_owned(),
             channel: "stable".to_owned(),
             rig_masked: Some("abcd…wxyz".to_owned()),
             rig_source: "file".to_owned(),

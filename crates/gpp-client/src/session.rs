@@ -859,7 +859,7 @@ mod tests {
             ws_url: "ws://127.0.0.1:1".to_string(),
             rig_id: "rig-test".to_string(),
             accounting_mode: None,
-            client_version: "0.2.0".to_string(),
+            client_version: "0.2.1".to_string(),
             platform: "linux".to_string(),
             arch: "x86_64".to_string(),
         }

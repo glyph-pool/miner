@@ -90,12 +90,12 @@ mod tests {
         let config = UiConfig::new(
             "https://api.test",
             PathBuf::from("/tmp/c.toml"),
-            "0.2.0",
+            "0.2.1",
             "beta",
         );
         assert_eq!(config.api_url, "https://api.test");
         assert_eq!(config.config_path, PathBuf::from("/tmp/c.toml"));
-        assert_eq!(config.version, "0.2.0");
+        assert_eq!(config.version, "0.2.1");
         assert_eq!(config.channel, "beta");
         assert_eq!(config.rig_source, "none");
         assert!(config.sources.is_empty());

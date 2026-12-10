@@ -921,7 +921,7 @@ mod tests {
             backend: Some("cpu".to_owned()),
             device: "cpu".to_owned(),
             abi: Some(1),
-            version: Some("0.2.0".to_owned()),
+            version: Some("0.2.1".to_owned()),
             ..ScorerInfo::default()
         };
         state.worker.best = Some(BestInfo {
