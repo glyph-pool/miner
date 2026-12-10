@@ -174,7 +174,7 @@ jobs:
             exit 1
           fi
           cp "$SCORER_DIR/$LIB_ASSET" "$BUNDLE/$LIB_LOCAL"
-          chmod 0755 "$BUNDLE/glyph-miner" "$BUNDLE/$LIB_LOCAL"
+          chmod 0755 "$BUNDLE"/glyph-miner* "$BUNDLE/$LIB_LOCAL"
           test -s "$BUNDLE/glyph-miner" 2>/dev/null || test -s "$BUNDLE/glyph-miner.exe"
           test -s "$BUNDLE/$LIB_LOCAL"
 
