@@ -858,6 +858,22 @@ pub struct Hashrate {
     pub hashes_per_second: String,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub devices: Vec<HashrateDevice>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub backend: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub threads: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub job_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub shares: Option<HashrateShares>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HashrateShares {
+    pub submitted: u64,
+    pub accepted: u64,
+    pub rejected: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -883,6 +899,14 @@ impl<'de> Deserialize<'de> for Hashrate {
             hashes_per_second: String,
             #[serde(default)]
             devices: Vec<HashrateDevice>,
+            #[serde(default)]
+            backend: Option<String>,
+            #[serde(default)]
+            threads: Option<u16>,
+            #[serde(default)]
+            job_id: Option<String>,
+            #[serde(default)]
+            shares: Option<HashrateShares>,
         }
         let raw = Raw::deserialize(deserializer)?;
         if raw.devices.len() > 16 {
@@ -896,11 +920,30 @@ impl<'de> Deserialize<'de> for Hashrate {
                 return Err(de::Error::custom("device ids must be unique"));
             }
         }
+        if let Some(backend) = &raw.backend {
+            if !matches!(backend.as_str(), "cpu" | "gpu" | "auto") {
+                return Err(de::Error::custom("backend must be cpu, gpu or auto"));
+            }
+        }
+        if let Some(threads) = raw.threads {
+            if !(1..=256).contains(&threads) {
+                return Err(de::Error::custom("threads must be 1..=256"));
+            }
+        }
+        if let Some(job_id) = &raw.job_id {
+            if job_id.is_empty() || job_id.len() > 128 {
+                return Err(de::Error::custom("jobId must be 1..=128 bytes"));
+            }
+        }
         Ok(Hashrate {
             sampled_at: raw.sampled_at,
             window_ms: raw.window_ms,
             hashes_per_second: raw.hashes_per_second,
             devices: raw.devices,
+            backend: raw.backend,
+            threads: raw.threads,
+            job_id: raw.job_id,
+            shares: raw.shares,
         })
     }
 }

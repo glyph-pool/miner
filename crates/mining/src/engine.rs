@@ -1209,18 +1209,19 @@ impl Session {
                 Some(Command::Hashrate(gpp_core::Hashrate {
                     sampled_at: at,
                     window_ms,
-                    hashes_per_second: per_second,
-                    devices: (0..self.threads.max(1))
-                        .map(|index| gpp_core::HashrateDevice {
-                            id: format!("cpu:{index}"),
-                            hashes_per_second: format!(
-                                "{:.1}",
-                                delta as f64
-                                    / (elapsed as f64 / 1000.0)
-                                    / self.threads.max(1) as f64
-                            ),
-                        })
-                        .collect(),
+                    hashes_per_second: per_second.clone(),
+                    devices: vec![gpp_core::HashrateDevice {
+                        id: "cpu".to_owned(),
+                        hashes_per_second: per_second,
+                    }],
+                    backend: Some(self.device.as_str().to_owned()),
+                    threads: Some(self.threads.min(256) as u16),
+                    job_id: self.snapshot.job.as_ref().map(|job| job.job_id.clone()),
+                    shares: Some(gpp_core::HashrateShares {
+                        submitted: self.snapshot.shares.submitted,
+                        accepted: self.snapshot.shares.accepted,
+                        rejected: self.snapshot.shares.rejected,
+                    }),
                 }))
             }
         }
