@@ -5,8 +5,8 @@
 //! scorer handle and never blocks on a score call.
 
 use std::path::PathBuf;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use glyph_scorer::{Device, ScoreInput, Scorer};
@@ -29,13 +29,17 @@ pub struct ScorerTask {
     pub shift_limit: u8,
     pub parent_ann: Vec<u8>,
     pub parent_shift: u8,
-    pub parent_error: u32,
     pub parent_is_root: bool,
     pub public_key: [u8; 32],
     pub anchor_digest: [u8; 32],
     pub threshold: u64,
     pub nonce_min: u64,
     pub nonce_max: u64,
+    /// Provider mutation-budget bounds (`job.nonce.min..=max`, `kMax <= 255`).
+    /// Every generated nonce keeps `K` inside them; the pool rejects a nonce
+    /// whose mutation budget exceeds the provider rule.
+    pub k_min: u8,
+    pub k_max: u8,
     /// Worker threads sharing one initialized scorer context.
     pub threads: usize,
     pub progress_interval: Duration,
@@ -43,6 +47,9 @@ pub struct ScorerTask {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ScoredCandidate {
+    /// Job the candidate was scored against. A candidate that outlives its job
+    /// is never resubmitted under the replacement job.
+    pub job_id: String,
     pub nonce: String,
     pub solution: [u8; NONCE_LEN],
     pub score: u32,
@@ -73,6 +80,8 @@ pub enum ScorerEvent {
         elapsed_ms: u64,
         best: Option<BestView>,
         candidates: u64,
+        rejected: u64,
+        last_rejection: Option<CandidateRejection>,
         next_nonce: Option<u64>,
     },
     Candidate(ScoredCandidate),
@@ -100,6 +109,62 @@ pub enum CandidateRejection {
     ParentRatingUnavailable,
     ParentShiftMismatch,
     ParentNotBeaten,
+}
+
+impl CandidateRejection {
+    /// Stable diagnostic label; surfaced in the worker snapshot and log.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            CandidateRejection::ShiftAboveLimit => "shift_above_limit",
+            CandidateRejection::ScoreBelowFloor => "score_below_floor",
+            CandidateRejection::ParentRatingUnavailable => "parent_rating_unavailable",
+            CandidateRejection::ParentShiftMismatch => "parent_shift_mismatch",
+            CandidateRejection::ParentNotBeaten => "parent_not_beaten",
+        }
+    }
+}
+
+/// Cross-thread counters for one worker. Progress samples report totals, so a
+/// multi-threaded CPU worker never publishes a single thread's slice as the
+/// job-wide candidate count.
+#[derive(Default)]
+struct CandidateCounters {
+    attempts: AtomicU64,
+    candidates: AtomicU64,
+    rejected: AtomicU64,
+    last_rejection: Mutex<Option<CandidateRejection>>,
+}
+
+impl CandidateCounters {
+    fn attempt(&self) {
+        self.attempts.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn candidate(&self) {
+        self.candidates.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn reject(&self, rejection: CandidateRejection) {
+        self.rejected.fetch_add(1, Ordering::Relaxed);
+        let mut last = self
+            .last_rejection
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *last = Some(rejection);
+    }
+
+    fn totals(&self) -> (u64, u64, u64, Option<CandidateRejection>) {
+        let last = *self
+            .last_rejection
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        (
+            self.attempts.load(Ordering::Relaxed),
+            self.candidates.load(Ordering::Relaxed),
+            self.rejected.load(Ordering::Relaxed),
+            last,
+        )
+    }
 }
 
 /// Local depth gate. A candidate must stay inside the shift limit, clear the
@@ -282,32 +347,36 @@ fn run_scorer(task: ScorerTask, stop: Arc<AtomicBool>, sender: mpsc::Sender<Scor
     };
     let started = Instant::now();
     let scorer = Arc::new(scorer);
-    let results: Vec<ThreadResult> = std::thread::scope(|scope| {
-        let mut handles = Vec::with_capacity(threads);
-        let total = (u128::from(task.nonce_max) - u128::from(task.nonce_min) + 1).max(1);
-        let chunk = total.div_ceil(threads as u128);
-        for index in 0..threads {
-            let offset = chunk * index as u128;
-            if offset >= total {
-                break;
+    let counters = Arc::new(CandidateCounters::default());
+    let results: Vec<ThreadResult> =
+        std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(threads);
+            let total = (u128::from(task.nonce_max) - u128::from(task.nonce_min) + 1).max(1);
+            let chunk = total.div_ceil(threads as u128);
+            for index in 0..threads {
+                let offset = chunk * index as u128;
+                if offset >= total {
+                    break;
+                }
+                let start = u128::from(task.nonce_min) + offset;
+                let end = (start + chunk - 1).min(u128::from(task.nonce_max));
+                let (Ok(start), Ok(end)) = (u64::try_from(start), u64::try_from(end)) else {
+                    continue;
+                };
+                let scorer = Arc::clone(&scorer);
+                let counters = Arc::clone(&counters);
+                let task = &task;
+                let stop = Arc::clone(&stop);
+                let sender = sender.clone();
+                handles.push(scope.spawn(move || {
+                    score_range(&scorer, task, &counters, start, end, &stop, &sender)
+                }));
             }
-            let start = u128::from(task.nonce_min) + offset;
-            let end = (start + chunk - 1).min(u128::from(task.nonce_max));
-            let (Ok(start), Ok(end)) = (u64::try_from(start), u64::try_from(end)) else {
-                continue;
-            };
-            let scorer = Arc::clone(&scorer);
-            let task = &task;
-            let stop = Arc::clone(&stop);
-            let sender = sender.clone();
             handles
-                .push(scope.spawn(move || score_range(&scorer, task, start, end, &stop, &sender)));
-        }
-        handles
-            .into_iter()
-            .filter_map(|handle| handle.join().ok())
-            .collect()
-    });
+                .into_iter()
+                .filter_map(|handle| handle.join().ok())
+                .collect()
+        });
 
     let attempts = results.iter().map(|result| result.attempts).sum();
     let next_nonce = results.iter().filter_map(|result| result.next_nonce).min();
@@ -325,6 +394,7 @@ fn run_scorer(task: ScorerTask, stop: Arc<AtomicBool>, sender: mpsc::Sender<Scor
 fn score_gpu_range(
     scorer: &Scorer,
     task: &ScorerTask,
+    counters: &CandidateCounters,
     input: &mut ScoreInput,
     start: u64,
     end: u64,
@@ -343,17 +413,59 @@ fn score_gpu_range(
         return result;
     }
 
-    // The parent rating travels in the job; a GPU rig needs no CPU score.
-    // The pool re-scores every submitted child independently.
-    let parent_error = task.parent_error;
-    let parent_shift = task.parent_shift;
+    // The CUDA kernel returns child ratings only, so the parent's rating on
+    // this task data comes from one CPU re-rating per job. It is
+    // nonce-independent (the unmutated parent replay), so it is not a
+    // per-candidate CPU re-score. The recorded `job.parent.score` is the
+    // parent's rating on its own frames and must never stand in for it: the
+    // pool rates the parent on the child's frames and rejects every candidate
+    // gated against the wrong number. A root job has no parent to beat, so the
+    // re-rating is only needed for depth jobs.
+    let (parent_error, parent_shift) = if task.parent_is_root {
+        (PARENT_RATING_UNAVAILABLE, task.parent_shift)
+    } else {
+        let probe = generate_nonce(*numeric, task.k_min, task.k_max, random);
+        input.nonce = probe.bytes;
+        let parent = match scorer.score(input) {
+            Ok(score) => score,
+            Err(error) => {
+                let _ = send_important(
+                    sender,
+                    ScorerEvent::Fatal {
+                        code: if error.code.is_empty() {
+                            "scorer.score".into()
+                        } else {
+                            error.code
+                        },
+                        message: error.message,
+                    },
+                );
+                return result;
+            }
+        };
+        if parent.parent_shift != task.parent_shift {
+            let _ = send_important(
+                sender,
+                ScorerEvent::Fatal {
+                    code: "scorer.parent_shift_mismatch".into(),
+                    message: format!(
+                        "the scorer re-rated the parent at shift {}, expected {}",
+                        parent.parent_shift, task.parent_shift
+                    ),
+                },
+            );
+            return result;
+        }
+        (parent.parent_error, parent.parent_shift)
+    };
 
-    let mut pending_nonce: Option<crate::nonce::NonceAttempt> = None;
     loop {
         if stop.load(Ordering::Relaxed) {
             break;
         }
         if *numeric > end {
+            // The provider range is a small search window, not a hard stop.
+            // Wrap it with fresh entropy until the job deadline or stop.
             *numeric = start;
             *next_numeric = Some(start);
         }
@@ -362,10 +474,7 @@ fn score_gpu_range(
         let mut cursor = *numeric;
         let mut cursor_next = *next_numeric;
         loop {
-            let attempt = match pending_nonce.take() {
-                Some(attempt) => attempt,
-                None => generate_nonce(cursor, random),
-            };
+            let attempt = generate_nonce(cursor, task.k_min, task.k_max, random);
             nonces.push(attempt.bytes);
             attempts.push(attempt);
             if nonces.len() >= BATCH {
@@ -403,6 +512,7 @@ fn score_gpu_range(
         };
         for (attempt, rating) in attempts.into_iter().zip(scores) {
             result.attempts += 1;
+            counters.attempt();
             match evaluate_candidate(
                 rating.score,
                 rating.shift,
@@ -426,7 +536,7 @@ fn score_gpu_range(
                     );
                     return result;
                 }
-                Err(_) => {}
+                Err(rejection) => counters.reject(rejection),
                 Ok(()) => {
                     let beats = best.as_ref().is_none_or(|current| {
                         candidate_beats_best(
@@ -444,8 +554,9 @@ fn score_gpu_range(
                             parent_shift: Some(rating.parent_shift),
                         });
                     }
-                    result.candidates += 1;
+                    counters.candidate();
                     let candidate = ScoredCandidate {
+                        job_id: task.job_id.clone(),
                         nonce: attempt.numeric_decimal,
                         solution: attempt.bytes,
                         score: rating.score,
@@ -469,13 +580,16 @@ fn score_gpu_range(
         result.next_nonce = *next_numeric;
         if last_progress.elapsed() >= task.progress_interval {
             *last_progress = Instant::now();
+            let (attempts, candidates, rejected, last_rejection) = counters.totals();
             send_progress(
                 sender,
                 ScorerEvent::Progress {
-                    attempts: result.attempts,
+                    attempts,
                     elapsed_ms: started.elapsed().as_millis() as u64,
                     best: best.clone(),
-                    candidates: result.candidates,
+                    candidates,
+                    rejected,
+                    last_rejection,
                     next_nonce: *next_numeric,
                 },
             );
@@ -487,13 +601,13 @@ fn score_gpu_range(
 #[derive(Default)]
 struct ThreadResult {
     attempts: u64,
-    candidates: u64,
     next_nonce: Option<u64>,
 }
 
 fn score_range(
     scorer: &Scorer,
     task: &ScorerTask,
+    counters: &CandidateCounters,
     start: u64,
     end: u64,
     stop: &AtomicBool,
@@ -522,6 +636,7 @@ fn score_range(
         return score_gpu_range(
             scorer,
             task,
+            counters,
             &mut input,
             start,
             end,
@@ -540,7 +655,7 @@ fn score_range(
         if stop.load(Ordering::Relaxed) {
             break;
         }
-        let attempt = generate_nonce(numeric, &mut random);
+        let attempt = generate_nonce(numeric, task.k_min, task.k_max, &mut random);
         input.nonce = attempt.bytes;
         let rating = match scorer.score(&input) {
             Ok(rating) => rating,
@@ -560,6 +675,7 @@ fn score_range(
             }
         };
         result.attempts += 1;
+        counters.attempt();
         match evaluate_candidate(
             rating.score,
             rating.shift,
@@ -583,7 +699,7 @@ fn score_range(
                 );
                 break;
             }
-            Err(_) => {}
+            Err(rejection) => counters.reject(rejection),
             Ok(()) => {
                 let beats = best.as_ref().is_none_or(|current| {
                     candidate_beats_best(
@@ -601,8 +717,9 @@ fn score_range(
                         parent_shift: Some(rating.parent_shift),
                     });
                 }
-                result.candidates += 1;
+                counters.candidate();
                 let candidate = ScoredCandidate {
+                    job_id: task.job_id.clone(),
                     nonce: attempt.numeric_decimal.clone(),
                     solution: attempt.bytes,
                     score: rating.score,
@@ -630,13 +747,16 @@ fn score_range(
 
         if last_progress.elapsed() >= task.progress_interval {
             last_progress = Instant::now();
+            let (attempts, candidates, rejected, last_rejection) = counters.totals();
             send_progress(
                 sender,
                 ScorerEvent::Progress {
-                    attempts: result.attempts,
+                    attempts,
                     elapsed_ms: started.elapsed().as_millis() as u64,
                     best: best.clone(),
-                    candidates: result.candidates,
+                    candidates,
+                    rejected,
+                    last_rejection,
                     next_nonce: next_numeric,
                 },
             );

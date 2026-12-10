@@ -203,6 +203,9 @@ pub struct WorkerView {
     pub elapsed_ms: u64,
     pub attempts_per_second: Option<f64>,
     pub candidates: u64,
+    /// Candidates the local depth gate refused, and the newest reason.
+    pub rejected: u64,
+    pub last_rejection: Option<String>,
     pub best: Option<BestView>,
     pub error: Option<ErrorView>,
     pub stop_reason: Option<String>,
@@ -216,6 +219,8 @@ impl WorkerView {
             elapsed_ms: 0,
             attempts_per_second: None,
             candidates: 0,
+            rejected: 0,
+            last_rejection: None,
             best: None,
             error: None,
             stop_reason: None,

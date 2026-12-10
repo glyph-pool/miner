@@ -1,4 +1,4 @@
-//! The OpenTUI shell: one main page, a fixed header, a bottom log, a footer,
+//! The OpenTUI shell: one scrolling dashboard, a fixed header, a status bar,
 //! and the `Ctrl+K` settings overlay.
 //!
 //! Only this module touches chrome widgets. The mining supervisor is polled on
@@ -13,7 +13,7 @@ use opentui::prelude::*;
 use crate::UiConfig;
 use crate::app::MiningFeed;
 use crate::icons;
-use crate::pages::{LogKind, MainPage, PageCtx, SettingsOverlay, UiState};
+use crate::pages::{MainPage, PageCtx, SettingsOverlay, UiState};
 use crate::theme::{Theme, Tone};
 
 /// Below this the shell shows a size gate instead of a cramped layout.
@@ -42,8 +42,9 @@ const FOOTER_HINTS: &[(&str, &str)] = &[
 ];
 
 const POLL_INTERVAL: Duration = Duration::from_millis(250);
-const LOG_LINES: usize = 5;
 const SETTINGS_WIDTH: u16 = 76;
+/// Two header lines plus the status bar sit around the scrolling grid.
+const CHROME_HEIGHT: u16 = 3;
 
 /// Builds the app, installs handlers, and runs until quit.
 pub(crate) fn run(config: UiConfig, feed: MiningFeed) -> anyhow::Result<()> {
@@ -105,7 +106,6 @@ struct Shell {
     header_right: Text,
     header_identity: Text,
     scroll: ScrollBox,
-    log_lines: Vec<Text>,
     status: Text,
     hints: Text,
     settings_root: View,
@@ -157,46 +157,16 @@ impl Shell {
             .scrollbars(true)
             .vertical_scrollbar_always(false);
 
-        // Recent events, newest first, monochrome.
-        let log_panel = View::new(app)
-            .column()
-            .width(Length::Percent(100.0))
-            .height(7)
-            .shrink(0.0)
-            .bg(theme.surface)
-            .border_sides(Sides::TOP)
-            .border_color(theme.border)
-            .padding_x(1);
-        log_panel.add(
-            &Text::new(app, " LOG ")
-                .fg(theme.dim)
-                .height(1)
-                .wrap(WrapMode::None)
-                .truncate(true),
-        );
-        let mut log_lines = Vec::with_capacity(LOG_LINES);
-        for _ in 0..LOG_LINES {
-            let line = text_line(app);
-            log_panel.add(&line);
-            log_lines.push(line);
-        }
-
-        // Footer: full-width status and key-hint bars.
+        // Status bar: live session state on the left, key hints on the right.
         let status = text_line(app).grow(1.0);
-        let hints = text_line(app).grow(1.0);
+        let hints = text_line(app).shrink(0.0);
         let status_row = View::new(app)
             .row()
             .height(1)
             .shrink(0.0)
             .bg(theme.surface)
             .padding_x(1)
-            .child(&status);
-        let hints_row = View::new(app)
-            .row()
-            .height(1)
-            .shrink(0.0)
-            .bg(theme.surface)
-            .padding_x(1)
+            .child(&status)
             .child(&hints);
 
         let main = View::new(app)
@@ -204,9 +174,7 @@ impl Shell {
             .grow(1.0)
             .child(&header)
             .child(&scroll)
-            .child(&log_panel)
-            .child(&status_row)
-            .child(&hints_row);
+            .child(&status_row);
 
         // Overlays and the size gate.
         let settings_text = Text::new(app, "").wrap(WrapMode::None).truncate(true);
@@ -234,7 +202,7 @@ impl Shell {
             .child(&settings_card);
 
         let help = modal(app, &theme, " KEY MAP ", 66, help_content(&theme));
-        let quit_text = Text::new(app, "").wrap(WrapMode::None).height(1);
+        let quit_text = Text::new(app, "").wrap(WrapMode::None).height(4);
         let quit = modal_with(app, &theme, " QUIT ", 66, &quit_text);
         let size_text = Text::new(app, "").wrap(WrapMode::None).height(1);
         let size_gate = View::new(app)
@@ -273,7 +241,6 @@ impl Shell {
             header_right,
             header_identity,
             scroll,
-            log_lines,
             status,
             hints,
             settings_root,
@@ -468,7 +435,6 @@ impl Shell {
         }
         self.update_header();
         self.update_footer(app);
-        self.update_logs();
         if self.settings.open {
             let inner = SETTINGS_WIDTH.saturating_sub(4);
             let spans = self
@@ -483,122 +449,142 @@ impl Shell {
         }
     }
 
-    fn update_logs(&mut self) {
-        for (index, line) in self.log_lines.iter().enumerate() {
-            let Some(entry) = self.state.logs.get(index) else {
-                line.set_text("");
-                continue;
-            };
-            let glyph = match entry.kind {
-                LogKind::Info => icons::INFO,
-                LogKind::Warn => icons::WARN,
-                LogKind::Error => icons::CROSS,
-            };
-            line.set_text(vec![
-                format!(" {glyph} ").fg(self.theme.muted),
-                format!("{:>8}  ", log_clock(entry.at)).fg(self.theme.dim),
-                entry.message.clone().fg(self.theme.fg),
-            ]);
-        }
-    }
-
     fn update_header(&mut self) {
-        let summary = crate::pages::main::header_summary(&self.state, &self.config);
+        let version = self.config.version.clone();
+        let mode = crate::pages::main::header_mode(&self.state, &self.config);
         let mut left = vec![
             format!(" {} ", icons::LOGO).fg(self.theme.accent).bold(),
-            "GLYPH POOL  ".fg(self.theme.bold).bold(),
+            format!("GLYPH POOL MINER v{version}")
+                .fg(self.theme.bold)
+                .bold(),
+            "  ·  ".fg(self.theme.dim),
+            mode.fg(self.theme.muted),
         ];
-        left.push(summary.fg(self.theme.muted));
         if !self.state.rig_configured {
-            left.push("   rig required".to_owned().fg(self.theme.warning));
+            left.push("  ·  rig required".to_owned().fg(self.theme.warning));
         }
         self.header_left.set_text(left);
+        self.header_right
+            .set_text(vec![format!("{} UTC", self.clock).fg(self.theme.dim)]);
 
-        let mut right = vec![format!("{}Z", self.clock).fg(self.theme.dim)];
-        if self.state.connection.is_ready()
-            && let Some(rtt) = self.state.rtt_ms
-        {
-            right.insert(0, format!("{rtt:.0}ms ").fg(self.theme.muted));
+        let mut identity =
+            vec![crate::pages::main::header_network(&self.state).fg(self.theme.muted)];
+        if let Some(epoch) = &self.state.epoch {
+            identity.push("  ·  ".fg(self.theme.dim));
+            identity.push(format!("epoch {} {}", epoch.epoch, epoch.phase).fg(self.theme.muted));
         }
-        self.header_right.set_text(right);
-
-        let identity =
-            crate::pages::main::header_identity(&self.state, crate::pages::main::now_ms());
-        self.header_identity.set_text(identity.fg(self.theme.muted));
+        self.header_identity.set_text(identity);
     }
 
     fn update_footer(&mut self, app: &App) {
         let state = &self.state;
         let theme = self.theme;
         let compact = app.size().0 < 110;
-        let mut spans: Vec<Span<'static>> = Vec::with_capacity(20);
-        let mut push = |label: &'static str, value: String, tone: Tone| {
-            spans.push(format!(" {label} ").fg(theme.dim));
-            spans.push(value.fg(tone.color(&theme)));
-        };
-        let rig = state
-            .rig_masked
-            .clone()
-            .unwrap_or_else(|| "not configured".to_owned());
-        push(
-            "rig",
-            rig,
-            if state.rig_configured {
-                Tone::Normal
-            } else {
-                Tone::Warning
-            },
-        );
-        push(
-            "conn",
-            state.connection.label().to_owned(),
-            state.connection.tone(),
-        );
-        push(
-            "shares",
-            format!("{}/{}q", state.shares.inflight, state.shares.queued),
-            if state.shares.queue_full {
-                Tone::Warning
-            } else {
-                Tone::Normal
-            },
-        );
-        if !compact {
-            push(
-                "epoch",
-                state
-                    .epoch
-                    .as_ref()
-                    .map(|epoch| epoch.phase.clone())
-                    .unwrap_or_else(|| "—".to_owned()),
-                Tone::Muted,
-            );
-        }
-        push(
-            "scorer",
-            format!("{} {}", state.scorer.device, state.scorer.state.label()),
-            state.scorer.state.tone(),
-        );
-        if state.errors.is_empty() {
-            push("errors", "ok".to_owned(), Tone::Success);
-        } else {
-            push("errors", state.errors.len().to_string(), Tone::Warning);
-        }
-        self.status.set_text(spans);
 
-        let mut hints: Vec<Span<'static>> = Vec::with_capacity(FOOTER_HINTS.len() * 3);
-        for (index, (key, action)) in FOOTER_HINTS.iter().enumerate() {
+        let hints_list: &[(&str, &str)] = if compact {
+            &[
+                ("ctrl+k", "settings"),
+                ("↑↓", "scroll"),
+                ("?", "help"),
+                ("q", "quit"),
+            ]
+        } else {
+            FOOTER_HINTS
+        };
+        let mut hints: Vec<Span<'static>> = Vec::with_capacity(hints_list.len() * 3 + 1);
+        let mut hints_width = 0usize;
+        if !hints_list.is_empty() {
+            hints.push(" · ".to_owned().fg(theme.dim));
+            hints_width += 3;
+        }
+        for (index, (key, action)) in hints_list.iter().enumerate() {
+            let separator = if index > 0 { 3 } else { 0 };
+            hints_width += separator + key.chars().count() + 1 + action.chars().count();
             if index > 0 {
                 hints.push(" · ".to_owned().fg(theme.dim));
             }
             hints.push((*key).to_owned().fg(theme.muted));
             hints.push(format!(" {action}").fg(theme.dim));
         }
-        if !compact && let Some(error) = state.errors.first() {
-            hints.push("   ".to_owned().fg(theme.dim));
-            hints.push(format!("{} {}", icons::WARN, error.message).fg(theme.warning));
-        }
         self.hints.set_text(hints);
+
+        // The status text gets whatever the hints leave, minus padding and a
+        // spare cell so the styled runs never trigger per-span truncation.
+        let available = usize::from(app.size().0)
+            .saturating_sub(2)
+            .saturating_sub(hints_width)
+            .saturating_sub(1);
+        let mut spans: Vec<Span<'static>> = Vec::with_capacity(20);
+        let mut used = 0usize;
+        spans.push(format!(" {} ", icons::LOGO).fg(theme.accent).bold());
+        let mut push = |text: String, tone: Tone, used: &mut usize| {
+            let length = text.chars().count();
+            if *used + length > available {
+                return false;
+            }
+            *used += length;
+            spans.push(text.fg(tone.color(&theme)));
+            true
+        };
+        let _ = push(
+            state.connection.label().to_owned(),
+            state.connection.tone(),
+            &mut used,
+        );
+        let rate = state
+            .hashrate
+            .as_ref()
+            .and_then(|hashrate| hashrate.hashes_per_second.parse::<f64>().ok())
+            .filter(|value| value.is_finite() && *value >= 0.0)
+            .map(crate::pages::main::format_rate)
+            .unwrap_or_else(|| "—".to_owned());
+        if push(" · ".to_owned(), Tone::Dim, &mut used) {
+            push(rate, Tone::Normal, &mut used);
+        }
+        let total = state.shares.accepted + state.shares.rejected;
+        let percent = if total > 0 {
+            format!(
+                " ({:.2}%)",
+                state.shares.rejected as f64 / total as f64 * 100.0
+            )
+        } else {
+            " (—)".to_owned()
+        };
+        if push(" · A ".to_owned(), Tone::Muted, &mut used) {
+            push(
+                format!(
+                    "{} R:{}",
+                    crate::pages::main::format_count(state.shares.accepted),
+                    crate::pages::main::format_count(state.shares.rejected)
+                ),
+                if state.shares.rejected > 0 {
+                    Tone::Warning
+                } else {
+                    Tone::Success
+                },
+                &mut used,
+            );
+            push(percent, Tone::Muted, &mut used);
+        }
+        if !compact {
+            let uptime = state
+                .connected_since
+                .map(|since| {
+                    crate::pages::main::duration_text(
+                        crate::pages::main::now_ms().saturating_sub(since),
+                    )
+                })
+                .unwrap_or_else(|| "—".to_owned());
+            if push(" · up ".to_owned(), Tone::Muted, &mut used) {
+                push(uptime, Tone::Muted, &mut used);
+            }
+            if let Some(epoch) = &state.epoch
+                && push(" · epoch ".to_owned(), Tone::Muted, &mut used)
+            {
+                push(epoch.phase.clone(), Tone::Muted, &mut used);
+            }
+        }
+        self.status.set_text(spans);
     }
 
     fn render_body(&mut self, app: &App) {
@@ -615,8 +601,8 @@ impl Shell {
         let ctx = PageCtx {
             app,
             theme,
-            width: width.saturating_sub(2),
-            height: height.saturating_sub(10),
+            width,
+            height: height.saturating_sub(CHROME_HEIGHT),
             state,
             config,
             commands: feed.commands(),
@@ -625,17 +611,6 @@ impl Shell {
         content.clear();
         page.render(&ctx, content);
     }
-}
-
-fn log_clock(ms: u64) -> String {
-    let seconds = ms / 1_000;
-    let day = seconds % 86_400;
-    format!(
-        "{:02}:{:02}:{:02}",
-        day / 3_600,
-        (day % 3_600) / 60,
-        day % 60
-    )
 }
 
 /// One-row text with no wrapping, clipped to its layout width.
@@ -758,40 +733,166 @@ mod tests {
         (app, shell)
     }
 
-    #[test]
-    fn the_main_page_renders_header_cards_and_log_at_80x24() {
-        let (app, _shell) = shell_at(80, 24);
-        let text = app.render().text();
-        assert!(text.contains("GLYPH POOL"), "{text}");
-        assert!(text.contains("mode solo"), "{text}");
-        assert!(text.contains("SUMMARY"), "{text}");
-        assert!(text.contains("HASHRATE"), "{text}");
-        assert!(text.contains("LOG"), "{text}");
-        assert!(text.contains("ctrl+k settings"), "{text}");
-        assert!(text.contains("rig abcd…wxyz"), "{text}");
-        assert!(!text.contains("terminal too small"), "{text}");
-        // The bottom of the page is reachable without clipping.
-        app.press("end");
-        let text = app.render().text();
-        assert!(text.contains("PERFORMANCE"), "{text}");
-        assert!(text.contains("CPU / GPU"), "{text}");
+    fn seeded_state() -> UiState {
+        use crate::pages::{
+            ConnectionKind, DeviceInfo, HashrateInfo, LogInfo, SharesInfo, WorkerInfo,
+        };
+        let device =
+            |id: &str, model: &str, rate: &str, util: f64, temp: f64, power: f64| DeviceInfo {
+                id: id.to_owned(),
+                hashes_per_second: rate.to_owned(),
+                kind: Some(if id == "cpu" { "cpu" } else { "gpu" }.to_owned()),
+                model: Some(model.to_owned()),
+                utilization_percent: Some(util),
+                temperature_c: Some(temp),
+                power_w: Some(power),
+                fan_percent: Some(66.0),
+                core_clock_mhz: Some(2745),
+                memory_used_mb: Some(10501),
+                memory_total_mb: Some(24576),
+                threads: (id == "cpu").then_some(32),
+                ..DeviceInfo::default()
+            };
+        let mut state = UiState {
+            connection: ConnectionKind::Ready,
+            rig_configured: true,
+            rig_masked: Some("abcd…wxyz".to_owned()),
+            endpoint: Some("wss://pool.glyphq.org/ws".to_owned()),
+            rtt_ms: Some(28.0),
+            device: "cpu+gpu".to_owned(),
+            hashrate: Some(HashrateInfo {
+                hashes_per_second: "4892000000".to_owned(),
+                window_ms: 1_000,
+                devices: vec![
+                    device("cpu", "Ryzen 9", "1736000000", 96.8, 71.2, 142.4),
+                    device(
+                        "gpu0",
+                        "NVIDIA GeForce RTX 3090",
+                        "1879000000",
+                        99.0,
+                        63.0,
+                        311.0,
+                    ),
+                    device(
+                        "gpu1",
+                        "NVIDIA GeForce RTX 3090",
+                        "1277000000",
+                        99.0,
+                        61.0,
+                        199.8,
+                    ),
+                ],
+            }),
+            shares: SharesInfo {
+                submitted: 14_363,
+                accepted: 14_326,
+                rejected: 37,
+                stale: 21,
+                ..SharesInfo::default()
+            },
+            worker: WorkerInfo {
+                state: crate::pages::RunState::Running,
+                attempts: 1_234,
+                ..WorkerInfo::default()
+            },
+            logs: vec![
+                LogInfo {
+                    at: 3_600_000,
+                    kind: crate::pages::LogKind::Info,
+                    message: "share accepted (8573721) +343.1 MH/s".to_owned(),
+                },
+                LogInfo {
+                    at: 3_600_000,
+                    kind: crate::pages::LogKind::Warn,
+                    message: "pool requested reconnect".to_owned(),
+                },
+            ],
+            ..UiState::default()
+        };
+        state.worker.elapsed_ms = 0;
+        state
+    }
+
+    fn seed(app: &TestApp, shell: &Rc<RefCell<Shell>>) {
+        let mut shell = shell.borrow_mut();
+        shell.state = seeded_state();
+        shell.page = MainPage::default();
+        shell.dirty = true;
+        shell.refresh(app);
     }
 
     #[test]
-    fn a_tall_terminal_shows_every_card_without_scrolling() {
-        let (app, _shell) = shell_at(140, 60);
+    fn the_main_page_renders_the_grid_and_status_at_80x24() {
+        let (app, shell) = shell_at(80, 24);
+        seed(&app, &shell);
         let text = app.render().text();
         for label in [
+            "GLYPH POOL MINER",
+            "v0.2.1",
+            "mode cpu",
             "SUMMARY",
             "HASHRATE",
             "SHARES",
             "POOL",
-            "PERFORMANCE",
-            "CPU / GPU",
-            "LOG",
+            "NETWORK · POOL",
         ] {
             assert!(text.contains(label), "missing {label}: {text}");
         }
+        assert!(text.contains("ctrl+k settings"), "{text}");
+        assert!(text.contains("q quit"), "{text}");
+        assert!(!text.contains("terminal too small"), "{text}");
+        // The grid is taller than the viewport, so the last band is reached by
+        // scrolling; neither the panels nor the status bar are clipped.
+        app.press("end");
+        let text = app.render().text();
+        for label in ["PERFORMANCE", "LOG", "CTRL", "CPU", "GPU"] {
+            assert!(text.contains(label), "missing {label}: {text}");
+        }
+        let capture = app.render();
+        assert!(capture.row(22).contains('╰'), "{}", capture.row(22));
+        assert!(capture.row(23).contains("q quit"), "{}", capture.row(23));
+    }
+
+    #[test]
+    fn a_tall_terminal_shows_every_panel() {
+        let (app, shell) = shell_at(140, 40);
+        seed(&app, &shell);
+        let text = app.render().text();
+        for label in [
+            "NETWORK · POOL",
+            "SUMMARY",
+            "HASHRATE",
+            "SHARES",
+            "POOL",
+            "CPU",
+            "GPU · 2 devices",
+            "UTIL / POWER",
+            "PERFORMANCE",
+            "LOG",
+            "CONTROLS · CONFIG",
+        ] {
+            assert!(text.contains(label), "missing {label}: {text}");
+        }
+        assert!(text.contains("14,326"), "{text}");
+        assert!(text.contains("RTX3090"), "{text}");
+        assert!(text.contains("share accepted"), "{text}");
+        assert!(text.contains("A 14,326 R:37"), "{text}");
+        let capture = app.render();
+        assert!(capture.row(38).contains('╰'), "{}", capture.row(38));
+        assert!(capture.row(39).contains("q quit"), "{}", capture.row(39));
+    }
+
+    #[test]
+    fn scrolling_reaches_the_same_panels_and_returns_to_the_top() {
+        let (app, _shell) = shell_at(80, 24);
+        let top = app.render().row(2).to_string();
+        assert!(top.contains('╭'), "{top}");
+        app.press("end");
+        let bottom = app.render();
+        assert!(bottom.text().contains("PERFORMANCE"), "{}", bottom.text());
+        app.press("home");
+        let top_again = app.render().row(2).to_string();
+        assert_eq!(top, top_again);
     }
 
     #[test]

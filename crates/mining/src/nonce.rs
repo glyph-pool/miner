@@ -63,10 +63,23 @@ impl OsRandom {
 ///
 /// Only the first three bytes are constrained: algorithm 1, wiring mode 2 with
 /// `L` changes per step, and mutation count `K`. Bytes 3..32 are free entropy.
-pub fn generate_nonce(numeric: u64, random: &mut impl RandomSource) -> NonceAttempt {
+/// `K` is drawn from the provider's `kMin..=kMax` rule (`job.nonce.min/max`);
+/// a nonce whose `K` exceeds `kMax` is not canonical and the pool rejects it.
+pub fn generate_nonce(
+    numeric: u64,
+    k_min: u8,
+    k_max: u8,
+    random: &mut impl RandomSource,
+) -> NonceAttempt {
     let mut bytes = [0u8; NONCE_LEN];
     random.fill(&mut bytes);
-    let k = random.below(NONCE_K_MAX as u32 + 1).min(NONCE_K_MAX as u32) as u8;
+    let (k_min, k_max) = if k_min <= k_max {
+        (k_min, k_max)
+    } else {
+        (NONCE_K_MIN, NONCE_K_MAX)
+    };
+    let span = u32::from(k_max - k_min) + 1;
+    let k = k_min.saturating_add(random.below(span).min(span - 1) as u8);
     let l = random
         .below(NONCE_L_MAX as u32)
         .saturating_add(NONCE_L_MIN as u32)
@@ -151,7 +164,7 @@ mod tests {
             next_k: 7,
             next_l: 5,
         };
-        let attempt = generate_nonce(42, &mut random);
+        let attempt = generate_nonce(42, NONCE_K_MIN, NONCE_K_MAX, &mut random);
         assert_eq!(attempt.numeric, 42);
         assert_eq!(attempt.numeric_decimal, "42");
         assert_eq!(attempt.bytes[0], NONCE_ALGORITHM_BPP9000);
@@ -169,9 +182,40 @@ mod tests {
             next_k: 999,
             next_l: 250,
         };
-        let attempt = generate_nonce(0, &mut random);
+        let attempt = generate_nonce(0, NONCE_K_MIN, NONCE_K_MAX, &mut random);
         assert_eq!(attempt.k, NONCE_K_MAX);
         assert_eq!(attempt.l, NONCE_L_MAX);
+    }
+
+    #[test]
+    fn mutation_budget_stays_inside_the_provider_rule() {
+        // The pool only accepts `nonce[2] <= kMax`, so a GPU candidate whose K
+        // escaped the job rule is a guaranteed SHARE_INVALID.
+        let mut random = FixedRandom {
+            next_byte: 0,
+            next_k: 999,
+            next_l: 0,
+        };
+        let high = generate_nonce(0, 4, 12, &mut random);
+        assert_eq!(high.k, 12);
+        assert!(high.bytes[2] <= 12);
+
+        let mut random = FixedRandom {
+            next_byte: 0,
+            next_k: 0,
+            next_l: 0,
+        };
+        let low = generate_nonce(0, 4, 12, &mut random);
+        assert_eq!(low.k, 4);
+
+        let mut random = FixedRandom {
+            next_byte: 0,
+            next_k: 200,
+            next_l: 0,
+        };
+        let fixed = generate_nonce(0, 9, 9, &mut random);
+        assert_eq!(fixed.k, 9);
+        assert_eq!(fixed.bytes[2], 9);
     }
 
     #[test]

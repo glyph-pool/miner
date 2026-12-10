@@ -17,7 +17,7 @@ use crate::MiningConfig;
 use crate::artifact::{TASK_WINDOW_WIDTH, TaskDescriptor, load_verified_task_artifact};
 use crate::hardware::HardwareSampler;
 use crate::nonce::parse_nonce_bound;
-use crate::scorer::{ScoredCandidate, ScorerEvent, ScorerTask, spawn_scorer};
+use crate::scorer::{CandidateRejection, ScoredCandidate, ScorerEvent, ScorerTask, spawn_scorer};
 use crate::share_state::{PendingShareRecord, ShareStateStore};
 use crate::view::{
     AnnRootView, AnnState, AnnView, ArtifactState, ArtifactView, CreditView, EpochView, ErrorView,
@@ -105,10 +105,14 @@ struct ActiveJob {
     anchor_digest: [u8; 32],
     parent_ann: Vec<u8>,
     parent_shift: Option<u8>,
-    parent_error: u32,
     parent_is_root: bool,
     pool_threshold: String,
     nonce_max: Option<u64>,
+    /// Provider mutation-budget rule (`job.nonce.min/max` = `kMin/kMax`). The
+    /// numeric search window uses the same bounds, and every generated nonce
+    /// keeps its `K` byte inside them.
+    k_min: u8,
+    k_max: u8,
     task: Option<gpp_core::TaskArtifact>,
     shift_limit: Option<u8>,
 }
@@ -116,6 +120,16 @@ struct ActiveJob {
 impl ActiveJob {
     fn from_job(job: &gpp_core::Job, parent_shift: Option<u8>) -> Self {
         let root = job.parent.tick == 0 && job.parent.index == 0xffff_ffff;
+        let k_min = job.nonce.min.parse::<u64>().unwrap_or(0);
+        let k_max = job.nonce.max.parse::<u64>().unwrap_or(u64::from(u8::MAX));
+        let (k_min, k_max) = if k_min <= k_max {
+            (
+                u8::try_from(k_min).unwrap_or(0),
+                u8::try_from(k_max).unwrap_or(u8::MAX),
+            )
+        } else {
+            (0, u8::MAX)
+        };
         Self {
             job_id: job.job_id.clone(),
             epoch: job.epoch,
@@ -124,10 +138,11 @@ impl ActiveJob {
             anchor_digest: job.anchor.digest,
             parent_ann: job.parent.ann.clone(),
             parent_shift,
-            parent_error: job.parent.score.parse().unwrap_or(u32::MAX),
             parent_is_root: root,
             pool_threshold: job.thresholds.pool.clone(),
             nonce_max: job.nonce.max.parse().ok(),
+            k_min,
+            k_max,
             task: None,
             shift_limit: None,
         }
@@ -828,13 +843,14 @@ impl Session {
             shift_limit,
             parent_ann: job.parent_ann.clone(),
             parent_shift,
-            parent_error: job.parent_error,
             parent_is_root: job.parent_is_root,
             public_key,
             anchor_digest: job.anchor_digest,
             threshold,
             nonce_min: next_nonce,
             nonce_max,
+            k_min: job.k_min,
+            k_max: job.k_max,
             progress_interval: PROGRESS_INTERVAL,
         };
         self.worker_active = true;
@@ -913,10 +929,27 @@ impl Session {
                 elapsed_ms,
                 best,
                 candidates,
+                rejected,
+                last_rejection,
                 next_nonce,
             } => {
                 if let Some(next) = next_nonce {
                     self.next_nonce = Some(next);
+                }
+                let reason = last_rejection
+                    .map(CandidateRejection::as_str)
+                    .filter(|_| rejected > 0)
+                    .map(str::to_owned);
+                if let Some(reason) = &reason
+                    && self.snapshot.worker.last_rejection.as_deref() != Some(reason.as_str())
+                {
+                    self.snapshot.push_log(
+                        at,
+                        LogLevel::Info,
+                        format!(
+                            "candidates {candidates} · rejected {rejected} · last reason {reason}"
+                        ),
+                    );
                 }
                 self.snapshot.worker = WorkerView {
                     state: MiningRunState::Running,
@@ -924,6 +957,8 @@ impl Session {
                     elapsed_ms,
                     attempts_per_second: rate(attempts, elapsed_ms),
                     candidates,
+                    rejected,
+                    last_rejection: reason,
                     best,
                     error: None,
                     stop_reason: None,
@@ -972,9 +1007,17 @@ impl Session {
         if self.stopped || !self.started || self.paused || !self.client_ready {
             return Vec::new();
         }
-        let Some(job_id) = self.job.as_ref().map(|job| job.job_id.clone()) else {
+        let Some(job) = self.job.as_ref() else {
             return Vec::new();
         };
+        let job_id = job.job_id.clone();
+        if candidate.job_id != job_id {
+            // The candidate was walked against another job's artifact and
+            // anchor. Submitting it under the active job id would make the
+            // pool re-score the solution against the wrong task and reject it.
+            self.drop_candidate("stale_job", at);
+            return Vec::new();
+        }
         let share = gpp_core::Share {
             job_id: job_id.clone(),
             solution: candidate.solution,
@@ -1027,6 +1070,18 @@ impl Session {
             message_id,
             share,
         })]
+    }
+
+    /// A candidate the engine refuses to turn into a share. Counted and
+    /// surfaced so a silent GPU batch cannot look like an idle worker.
+    fn drop_candidate(&mut self, reason: &str, at: u64) {
+        self.snapshot.shares.dropped += 1;
+        if self.snapshot.shares.last_drop_reason.as_deref() != Some(reason) {
+            self.snapshot.shares.last_drop_reason = Some(reason.to_string());
+            self.snapshot
+                .push_log(at, LogLevel::Warn, format!("candidate dropped · {reason}"));
+        }
+        self.touch(at);
     }
 
     pub(crate) fn note_queue_full(&mut self, at: u64) {
@@ -1869,6 +1924,7 @@ mod tests {
 
         let actions = session.on_worker_event(
             ScorerEvent::Candidate(ScoredCandidate {
+                job_id: job.job_id.clone(),
                 nonce: "42".into(),
                 solution: [7u8; 32],
                 score: 3,
@@ -1885,6 +1941,76 @@ mod tests {
         ));
         assert_eq!(session.snapshot().shares.submitted, 1);
         assert_eq!(session.snapshot().shares.inflight, 1);
+    }
+
+    #[test]
+    fn candidate_from_a_replaced_job_is_not_submitted() {
+        let mut session = ready_session();
+        let first = job(10_000, Some(2), 5, 7);
+        start_job(&mut session, &first, 1_200);
+        let second = job(10_000, Some(2), 6, 7);
+        start_job(&mut session, &second, 1_300);
+
+        let actions = session.on_worker_event(
+            ScorerEvent::Candidate(ScoredCandidate {
+                job_id: first.job_id.clone(),
+                nonce: "42".into(),
+                solution: [7u8; 32],
+                score: 3,
+                shift: 3,
+                ranking: "9".into(),
+                parent_error: 8,
+                parent_shift: 2,
+            }),
+            1_400,
+        );
+        assert!(
+            actions.is_empty(),
+            "a stale candidate must never be relabelled with the active job"
+        );
+        assert_eq!(session.snapshot().shares.submitted, 0);
+        assert_eq!(session.snapshot().shares.inflight, 0);
+        assert_eq!(session.snapshot().shares.dropped, 1);
+        assert_eq!(
+            session.snapshot().shares.last_drop_reason.as_deref(),
+            Some("stale_job")
+        );
+    }
+
+    #[test]
+    fn progress_publishes_candidates_and_the_last_rejection_once() {
+        let mut session = ready_session();
+        let job = job(10_000, Some(2), 5, 7);
+        start_job(&mut session, &job, 1_200);
+
+        let progress = |candidates: u64, rejected: u64| ScorerEvent::Progress {
+            attempts: 4_096,
+            elapsed_ms: 500,
+            best: None,
+            candidates,
+            rejected,
+            last_rejection: Some(CandidateRejection::ParentNotBeaten),
+            next_nonce: Some(7),
+        };
+        session.on_worker_event(progress(3, 4_093), 1_300);
+        assert_eq!(session.snapshot().worker.candidates, 3);
+        assert_eq!(session.snapshot().worker.rejected, 4_093);
+        assert_eq!(
+            session.snapshot().worker.last_rejection.as_deref(),
+            Some("parent_not_beaten")
+        );
+        let logged = |session: &Session| {
+            session
+                .snapshot()
+                .logs
+                .iter()
+                .filter(|entry| entry.message.contains("last reason parent_not_beaten"))
+                .count()
+        };
+        assert_eq!(logged(&session), 1);
+
+        session.on_worker_event(progress(4, 4_094), 1_400);
+        assert_eq!(logged(&session), 1, "a repeated reason is not re-logged");
     }
 
     #[test]
@@ -2070,6 +2196,7 @@ mod tests {
         );
         session.on_worker_event(
             ScorerEvent::Candidate(ScoredCandidate {
+                job_id: job.job_id.clone(),
                 nonce: "42".into(),
                 solution: [7u8; 32],
                 score: 3,
@@ -2111,6 +2238,7 @@ mod tests {
         start_job(&mut session, &job, 1_200);
         session.on_worker_event(
             ScorerEvent::Candidate(ScoredCandidate {
+                job_id: job.job_id.clone(),
                 nonce: "42".into(),
                 solution: [7u8; 32],
                 score: 3,

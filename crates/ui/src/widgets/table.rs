@@ -45,8 +45,7 @@ impl Table {
 
     fn total_width(&self) -> u16 {
         let cells: u32 = self.widths.iter().map(|width| u32::from(*width)).sum();
-        let gaps = self.widths.len().saturating_sub(1) as u32 * 2;
-        u16::try_from(cells + gaps).unwrap_or(u16::MAX)
+        u16::try_from(cells).unwrap_or(u16::MAX)
     }
 }
 
