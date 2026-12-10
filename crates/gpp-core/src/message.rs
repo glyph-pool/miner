@@ -866,6 +866,12 @@ pub struct Hashrate {
     pub job_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub shares: Option<HashrateShares>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub state: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error_code: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error_message: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -907,6 +913,12 @@ impl<'de> Deserialize<'de> for Hashrate {
             job_id: Option<String>,
             #[serde(default)]
             shares: Option<HashrateShares>,
+            #[serde(default)]
+            state: Option<String>,
+            #[serde(default)]
+            error_code: Option<String>,
+            #[serde(default)]
+            error_message: Option<String>,
         }
         let raw = Raw::deserialize(deserializer)?;
         if raw.devices.len() > 16 {
@@ -935,6 +947,21 @@ impl<'de> Deserialize<'de> for Hashrate {
                 return Err(de::Error::custom("jobId must be 1..=128 bytes"));
             }
         }
+        if let Some(state) = &raw.state {
+            if !matches!(state.as_str(), "running" | "idle" | "error") {
+                return Err(de::Error::custom("state must be running, idle or error"));
+            }
+        }
+        if let Some(code) = &raw.error_code {
+            if code.is_empty() || code.len() > 64 {
+                return Err(de::Error::custom("errorCode must be 1..=64 bytes"));
+            }
+        }
+        if let Some(message) = &raw.error_message {
+            if message.is_empty() || message.len() > 256 {
+                return Err(de::Error::custom("errorMessage must be 1..=256 bytes"));
+            }
+        }
         Ok(Hashrate {
             sampled_at: raw.sampled_at,
             window_ms: raw.window_ms,
@@ -944,6 +971,9 @@ impl<'de> Deserialize<'de> for Hashrate {
             threads: raw.threads,
             job_id: raw.job_id,
             shares: raw.shares,
+            state: raw.state,
+            error_code: raw.error_code,
+            error_message: raw.error_message,
         })
     }
 }

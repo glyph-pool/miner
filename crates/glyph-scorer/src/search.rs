@@ -95,6 +95,11 @@ pub fn scorer_library_candidates(
                 && let Some(dir) = exec_path.parent()
             {
                 push(dir.join(name));
+                // Standard prefix installs put the library in ../lib while
+                // the installer also stages a copy beside the binary.
+                if let Some(prefix) = dir.parent() {
+                    push(prefix.join("lib").join(name));
+                }
             }
             let home = search.home.clone().unwrap_or_else(default_home);
             if let Some(cached) = scorer_cache_library_path(env, &home, &platform) {

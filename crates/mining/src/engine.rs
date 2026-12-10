@@ -1180,7 +1180,32 @@ impl Session {
             return None;
         }
         if self.snapshot.worker.state != MiningRunState::Running {
-            return None;
+            let (state, error_code, error_message) = match &self.snapshot.worker.error {
+                Some(error) => (
+                    "error",
+                    Some(error.code.clone()),
+                    Some(error.message.clone()),
+                ),
+                None => ("idle", None, None),
+            };
+            self.touch(at);
+            return Some(Command::Hashrate(gpp_core::Hashrate {
+                sampled_at: at,
+                window_ms: 1_000,
+                hashes_per_second: "0.0".to_owned(),
+                devices: Vec::new(),
+                backend: Some(self.device.as_str().to_owned()),
+                threads: Some(self.threads.min(256) as u16),
+                job_id: self.snapshot.job.as_ref().map(|job| job.job_id.clone()),
+                shares: Some(gpp_core::HashrateShares {
+                    submitted: self.snapshot.shares.submitted,
+                    accepted: self.snapshot.shares.accepted,
+                    rejected: self.snapshot.shares.rejected,
+                }),
+                state: Some(state.to_owned()),
+                error_code,
+                error_message,
+            }));
         }
         let attempts = self.snapshot.worker.attempts;
         match self.hashrate_baseline {
@@ -1222,6 +1247,9 @@ impl Session {
                         accepted: self.snapshot.shares.accepted,
                         rejected: self.snapshot.shares.rejected,
                     }),
+                    state: Some("running".to_owned()),
+                    error_code: None,
+                    error_message: None,
                 }))
             }
         }

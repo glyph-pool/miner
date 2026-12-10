@@ -262,6 +262,7 @@ fn library_candidates_add_the_executable_directory_and_cache() {
         scorer_library_candidates(&empty, PathBuf::from("").as_path(), &search),
         vec![
             PathBuf::from("/opt/glyph/bin/libglyph_scorer.so"),
+            PathBuf::from("/opt/glyph/lib/libglyph_scorer.so"),
             PathBuf::from("/home/tester/.cache/glyph-pool/scorer/libglyph_scorer.so"),
         ]
     );
@@ -277,6 +278,7 @@ fn library_candidates_add_the_executable_directory_and_cache() {
         scorer_library_candidates(&env, PathBuf::from("").as_path(), &search),
         vec![
             PathBuf::from("/opt/glyph/bin/libglyph_scorer.dll"),
+            PathBuf::from("/opt/glyph/lib/libglyph_scorer.dll"),
             PathBuf::from("/cache/glyph-pool/scorer/libglyph_scorer.dll"),
         ]
     );
