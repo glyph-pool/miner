@@ -415,6 +415,23 @@ fn score_gpu_range(
                 break;
             }
         };
+        // Differential gate: the first nonce was scored by the CPU above. A
+        // CUDA disagreement invalidates the batch instead of admitting it.
+        if let Some(first) = scores.first() {
+            if first.score != parent.score || first.shift != parent.shift {
+                let _ = send_important(
+                    sender,
+                    ScorerEvent::Fatal {
+                        code: "scorer.gpu_mismatch".into(),
+                        message: format!(
+                            "CUDA scored the differential nonce {}/{}; CPU scored {}/{}",
+                            first.score, first.shift, parent.score, parent.shift
+                        ),
+                    },
+                );
+                return result;
+            }
+        }
         for (attempt, rating) in attempts.into_iter().zip(scores) {
             result.attempts += 1;
             match evaluate_candidate(
