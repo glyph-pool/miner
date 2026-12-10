@@ -45,7 +45,7 @@ Linux:
 ```sh
 curl -fsSL https://raw.githubusercontent.com/glyph-pool/miner/main/install.sh | sh
 sh install.sh --channel beta
-sh install.sh --version 0.2.6
+sh install.sh --version 0.2.7
 sh install.sh --prefix /opt/glyph/bin
 sh install.sh --dry-run
 sh install.sh --rollback
@@ -55,7 +55,7 @@ Windows PowerShell:
 
 ```powershell
 irm https://raw.githubusercontent.com/glyph-pool/miner/main/install.ps1 | iex
-.\install.ps1 -Channel beta -Version 0.2.6
+.\install.ps1 -Channel beta -Version 0.2.7
 ```
 
 Linux installs `${PREFIX:-$HOME/.local/bin}/glyph-miner` and

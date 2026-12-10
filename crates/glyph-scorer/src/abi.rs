@@ -72,6 +72,32 @@ type ScoreWithParentFn = unsafe extern "C" fn(
     *mut c_char,
     usize,
 ) -> i32;
+type AnnShapeFn = unsafe extern "C" fn(
+    *const u8,
+    usize,
+    *mut u32,
+    *mut u32,
+    *mut u32,
+    *mut u32,
+    *mut u32,
+    *mut c_char,
+    usize,
+) -> i32;
+type ProbeFn = unsafe extern "C" fn(
+    *const u8,
+    usize,
+    u32,
+    *const u8,
+    usize,
+    u32,
+    *const u32,
+    *const u32,
+    usize,
+    *mut u32,
+    *mut u32,
+    *mut c_char,
+    usize,
+) -> i32;
 type ScoreBatchActiveFn = unsafe extern "C" fn(
     *const u8,
     usize,
@@ -155,6 +181,16 @@ pub struct ScorerMetadata {
     pub path: PathBuf,
 }
 
+/// Structural summary used by the decoupling planner.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AnnShape {
+    pub core: u32,
+    pub cone: u32,
+    pub readers: u32,
+    pub coupled: bool,
+    pub free: u32,
+}
+
 /// A loaded scorer library with an initialized context.
 pub struct Scorer {
     metadata: ScorerMetadata,
@@ -165,6 +201,8 @@ pub struct Scorer {
     score_with_parent: Option<ScoreWithParentFn>,
     score_only: Option<ScoreFn>,
     score_batch: Option<ScoreBatchActiveFn>,
+    ann_shape: Option<AnnShapeFn>,
+    probe: Option<ProbeFn>,
     shutdown_done: AtomicBool,
 }
 
@@ -238,6 +276,18 @@ impl Scorer {
         let score_batch = unsafe {
             library
                 .get::<ScoreBatchActiveFn>(b"glyph_scorer_score_batch_active\0")
+                .ok()
+                .map(|symbol| *symbol)
+        };
+        let ann_shape = unsafe {
+            library
+                .get::<AnnShapeFn>(b"glyph_scorer_ann_shape\0")
+                .ok()
+                .map(|symbol| *symbol)
+        };
+        let probe = unsafe {
+            library
+                .get::<ProbeFn>(b"glyph_scorer_probe\0")
                 .ok()
                 .map(|symbol| *symbol)
         };
@@ -346,12 +396,107 @@ impl Scorer {
             score_with_parent,
             score_only,
             score_batch,
+            ann_shape,
+            probe,
             shutdown_done: AtomicBool::new(false),
         })
     }
 
     pub fn metadata(&self) -> &ScorerMetadata {
         &self.metadata
+    }
+
+    /// Structural summary of a canonical ANN under the active context.
+    pub fn ann_shape(&self, ann: &[u8]) -> Result<AnnShape, Error> {
+        let Some(ann_shape) = self.ann_shape else {
+            return Err(Error::scorer(
+                "scorer.abi_mismatch",
+                "this scorer library does not export glyph_scorer_ann_shape",
+            ));
+        };
+        let mut core = 0u32;
+        let mut cone = 0u32;
+        let mut readers = 0u32;
+        let mut coupled = 0u32;
+        let mut free = 0u32;
+        let mut error_buffer = [0 as c_char; ERROR_CAPACITY];
+        let status = unsafe {
+            ann_shape(
+                ann.as_ptr(),
+                ann.len(),
+                &mut core,
+                &mut cone,
+                &mut readers,
+                &mut coupled,
+                &mut free,
+                error_buffer.as_mut_ptr(),
+                error_buffer.len(),
+            )
+        };
+        if status != 0 {
+            return Err(Error::scorer(
+                "scorer.ann_shape",
+                status_message(&error_buffer, "glyph_scorer_ann_shape", status),
+            ));
+        }
+        Ok(AnnShape {
+            core,
+            cone,
+            readers,
+            coupled: coupled != 0,
+            free,
+        })
+    }
+
+    /// Exact single-rewire ratings. The caller supplies (slot, target) pairs;
+    /// every candidate is replayed by the CPU reference engine.
+    pub fn probe(
+        &self,
+        input: &ScoreInput,
+        rewires: &[(u32, u32)],
+    ) -> Result<Vec<(u32, u32)>, Error> {
+        let Some(probe) = self.probe else {
+            return Err(Error::scorer(
+                "scorer.abi_mismatch",
+                "this scorer library does not export glyph_scorer_probe",
+            ));
+        };
+        if rewires.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut slots = Vec::with_capacity(rewires.len());
+        let mut targets = Vec::with_capacity(rewires.len());
+        for &(slot, target) in rewires {
+            slots.push(slot);
+            targets.push(target);
+        }
+        let mut errors = vec![0u32; rewires.len()];
+        let mut shifts = vec![0u32; rewires.len()];
+        let mut error_buffer = [0 as c_char; ERROR_CAPACITY];
+        let status = unsafe {
+            probe(
+                input.targets.as_ptr(),
+                input.targets.len(),
+                u32::from(input.shift_limit),
+                input.parent_ann.as_ptr(),
+                input.parent_ann.len(),
+                u32::from(input.parent_shift),
+                slots.as_ptr(),
+                targets.as_ptr(),
+                rewires.len(),
+                errors.as_mut_ptr(),
+                shifts.as_mut_ptr(),
+                error_buffer.as_mut_ptr(),
+                error_buffer.len(),
+            )
+        };
+        if status != 0 {
+            return Err(Error::scorer(
+                "scorer.probe",
+                status_message(&error_buffer, "glyph_scorer_probe", status),
+            ));
+        }
+        Ok(errors.into_iter().zip(shifts).collect())
     }
 
     /// True when this library exposes the batched CUDA entry point.

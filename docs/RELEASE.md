@@ -1,19 +1,19 @@
 # Releases and updates
 
-The miner is a Rust workspace at version `0.2.6`. `Cargo.toml` is the single source of truth:
+The miner is a Rust workspace at version `0.2.7`. `Cargo.toml` is the single source of truth:
 `glyph-miner --version` prints the `glyph-miner` crate version, and the release workflow
 refuses a tag whose base version disagrees with it. The scorer pin lives in
 `[workspace.metadata.scorer]`:
 
 ```toml
 [workspace.metadata.scorer]
-version = "0.1.2"
+version = "0.1.3"
 abi = 2
 repository = "glyph-pool/scorer"
 ```
 
-The `v0.2.6` tag and GitHub release are published as the latest stable release, with
-`scorerVersion` `0.1.2` and `scorerAbi` `2`. The workflow below describes that build and
+The `v0.2.7` tag and GitHub release are published as the latest stable release, with
+`scorerVersion` `0.1.3` and `scorerAbi` `2`. The workflow below describes that build and
 subsequent tags.
 
 ## Platforms
@@ -35,9 +35,9 @@ starts with the `MZ` PE magic.
 
 | Channel | Tag shape | Install source | Default |
 | --- | --- | --- | --- |
-| `stable` | `v0.2.6` | `/releases/latest/download/` | yes |
-| `beta` | `v0.2.6-beta.1` | rolling `beta` release | no |
-| `nightly` | `v0.2.6-nightly.20261210` | rolling `nightly` release | no |
+| `stable` | `v0.2.7` | `/releases/latest/download/` | yes |
+| `beta` | `v0.2.7-beta.1` | rolling `beta` release | no |
+| `nightly` | `v0.2.7-nightly.20261210` | rolling `nightly` release | no |
 
 The workflow derives the channel from the tag: a version containing `-nightly` is
 `nightly`, any other prerelease is `beta`, everything else is `stable`. The channel is
@@ -63,7 +63,7 @@ manifest.json
 platform-local scorer library; the installed library is renamed to
 `libglyph_scorer.so` or `libglyph_scorer.dll` beside the executable. The scorer library is
 built and released from the separate `glyph-pool/scorer` repository at tag
-`scorer-v0.1.2`; its manifest pins the platform asset name and SHA-256, and the miner
+`scorer-v0.1.3`; its manifest pins the platform asset name and SHA-256, and the miner
 workflow re-hashes the downloaded file before bundling it.
 
 ## Manifest
@@ -74,34 +74,34 @@ changing the contract. A workflow-generated manifest is:
 
 ```json
 {
-  "version": "0.2.6",
+  "version": "0.2.7",
   "channel": "stable",
   "publishedAt": "2026-12-10T13:57:07Z",
-  "scorerVersion": "0.1.2",
+  "scorerVersion": "0.1.3",
   "scorerAbi": 2,
   "assets": {
     "linux-x64": {
-      "url": "https://github.com/glyph-pool/miner/releases/download/v0.2.6/glyph-miner-linux-x64",
+      "url": "https://github.com/glyph-pool/miner/releases/download/v0.2.7/glyph-miner-linux-x64",
       "sha256": "<64 hex>",
       "size": 12345678,
       "scorer": {
-        "url": "https://github.com/glyph-pool/miner/releases/download/v0.2.6/libglyph_scorer-linux-x64.so",
+        "url": "https://github.com/glyph-pool/miner/releases/download/v0.2.7/libglyph_scorer-linux-x64.so",
         "sha256": "<64 hex>",
         "size": 456789,
-        "version": "0.1.2",
+        "version": "0.1.3",
         "abi": 2,
         "file": "libglyph_scorer.so"
       }
     },
     "windows-x64": {
-      "url": "https://github.com/glyph-pool/miner/releases/download/v0.2.6/glyph-miner-windows-x64.exe",
+      "url": "https://github.com/glyph-pool/miner/releases/download/v0.2.7/glyph-miner-windows-x64.exe",
       "sha256": "<64 hex>",
       "size": 12345678,
       "scorer": {
-        "url": "https://github.com/glyph-pool/miner/releases/download/v0.2.6/libglyph_scorer-windows-x64.dll",
+        "url": "https://github.com/glyph-pool/miner/releases/download/v0.2.7/libglyph_scorer-windows-x64.dll",
         "sha256": "<64 hex>",
         "size": 456789,
-        "version": "0.1.2",
+        "version": "0.1.3",
         "abi": 2,
         "file": "libglyph_scorer.dll"
       }
@@ -180,7 +180,7 @@ ${PREFIX:-$HOME/.local/bin}/libglyph_scorer.so
 ```sh
 sh install.sh
 sh install.sh --channel beta
-sh install.sh --version 0.2.6
+sh install.sh --version 0.2.7
 sh install.sh --prefix /opt/glyph/bin
 sh install.sh --dry-run
 sh install.sh --rollback
@@ -206,7 +206,7 @@ sh install.sh --no-sudo          # accepted; sudo is never used
 
 ```powershell
 irm https://raw.githubusercontent.com/glyph-pool/miner/main/install.ps1 | iex
-.\install.ps1 -Channel beta -Version 0.2.6
+.\install.ps1 -Channel beta -Version 0.2.7
 .\install.ps1 -Prefix C:\Tools\Glyph
 .\install.ps1 -NoPath
 ```
@@ -286,13 +286,13 @@ query the manifest. The updater never installs without `glyph-miner update`.
 ```sh
 glyph-miner update --rollback
 sh install.sh --rollback           # Linux, without the installed binary
-.\install.ps1 -Version 0.2.6       # Windows pinned reinstall
+.\install.ps1 -Version 0.2.7       # Windows pinned reinstall
 ```
 
 Pinned reinstall is the durable rollback:
 
 ```sh
-sh install.sh --version 0.2.6
+sh install.sh --version 0.2.7
 ```
 
 To stay pinned, do not run `glyph-miner update`; `auto_update = "off"` keeps the setting
