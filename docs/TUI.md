@@ -5,6 +5,13 @@ the alternate screen, a single full-window layout, and no mouse interaction. All
 live pool/scorer data or explicit empty/stale placeholders; the UI never synthesizes
 numbers, nodes, sparklines, or verdicts.
 
+Status: the dashboard, mining and ANN pages and the status bar render the live `MiningView`
+snapshot (session, epoch, job, scorer, artifacts, verdicts, worker counters, credit and clock
+offset). Settings, the rig prompt, and the payouts page are implemented. Payouts reads the pool's
+rig-scoped ledger over authenticated HTTP (`GET /v1/rig/ledger/{balance,credits,payouts}`) with the
+same rig credential as the GPP/1 session and renders explicit loading, empty, stale, and
+unavailable states; dashboard values that are not in the session snapshot remain `—`.
+
 ## Minimum terminal and grid
 
 The supported minimum is **80 columns × 24 rows**. The window is divided into four fixed
@@ -255,47 +262,48 @@ summary, and hashrate sparkline.
 
 ### Payouts
 
-A read-only view of the provider's payout ledger and balances. The miner does not construct
-or sign payouts. All amounts are decimal strings from the provider; the page never sums
-them into a local balance.
+A read-only view of the pool ledger: derived balance, confirmed credits, and the owner's payout
+history. Data comes from three HTTPS reads on the configured API origin, authenticated with the
+rig credential (`Authorization: Bearer <rig ID>`), with a 10-second timeout and no mutations. The
+pool exposes no destination address on this surface, and the miner never constructs or signs
+payouts. All amounts are decimal strings from the pool; the page never sums them locally.
 
 ```text
  GLYPH POOL / MINER                    epoch <n>  <phase>          * live <ms>ms
  [1] dashboard  [2] mining  [3] ann  [4] payouts  [5] settings        ? keys
- PAYOUTS                                                       provider ledger
+ PAYOUTS                                                          pool ledger
  ------------------------------------------------------------------------------
- balance    <decimal> <unit>     pending <decimal>     paid <decimal>
- address    <truncated>          last payout <time>    status <state>
+ balance     <decimal> <unit>    reserved <decimal>    paid <decimal>
+ credits
+   latest <n> confirmed · newest first
+   <epoch>   <weight> weight    <score> score   <evidence>
+   <epoch>   <weight> weight    <score> score   <evidence>
  ------------------------------------------------------------------------------
- epoch     amount          state              reference
- <n>       <decimal>       <pending|paid>     <tx/ref>
- <n>       <decimal>       <pending|paid>     <tx/ref>
- <n>       <decimal>       <pending|paid>     <tx/ref>
- <n>       <decimal>       <pending|paid>     <tx/ref>
- <n>       <decimal>       <pending|paid>     <tx/ref>
- <n>       <decimal>       <pending|paid>     <tx/ref>
- <n>       <decimal>       <pending|paid>     <tx/ref>
- <n>       <decimal>       <pending|paid>     <tx/ref>
- <n>       <decimal>       <pending|paid>     <tx/ref>
- <n>       <decimal>       <pending|paid>     <tx/ref>
+ payouts
+   requested  amount           status     reference
+   <hh:mm:ss> <decimal>        <state>    <tx/ref|—>
+   <hh:mm:ss> <decimal>        <state>    <tx/ref|—>
  ------------------------------------------------------------------------------
- <n> entries  ·  page <page>/<pages>  ·  updated <hh:mm:ss>
- amounts are decimal strings from the provider; no local conversion
- ledger rows are read-only; the miner never constructs payouts
- status  ledger <synced|stale>  updated <hh:mm:ss>  offline <no|yes>
- j/k scroll  g/G top/bottom  y copy reference  r refresh  ? keys  q quit
+ ledger synced · updated <hh:mm:ss>
+ amounts are decimal strings · r refresh · read-only; never constructs payouts
 ```
 
-- Empty ledger: a single explicit line `no payouts recorded for this account`; no zero
-  rows.
-- `y` copies the full reference/address; the truncated display never becomes the copied
-  value. A copy failure is reported in the status bar.
-- Pagination is provider-driven. If the provider does not support paging, the page shows
-  `latest <n> entries` and disables page navigation.
-- Offline mode shows the last fetched ledger with a stale banner and a `!` marker on every
-  amount; it never marks a pending payout as paid.
+- The balance is the ledger's `available`, `reserved`, and `paid` projection; `reserved` covers
+  requests in `requested`/`approved`, and `paid` only appears after an external transfer reference.
+- Credits show the newest 50 confirmed rows, three on screen; the section header reports how many
+  the pool returned. Each row carries its weight, provider score, and evidence kind.
+- Payout history shows the newest four requests with their state and external reference; the
+  section label reports the total returned. A payout is never shown as paid without a reference,
+  and no local status is inferred.
+- Explicit empty states: `no confirmed credits recorded` and `no payout requests recorded`.
+- `401`/`403` renders `rig credential rejected`; a missing route renders `pool has no rig-scoped
+  ledger endpoint`; network, timeout, and malformed-response failures name their cause.
+- A failed refresh keeps the last successful snapshot and labels the ledger `stale · updated
+  <hh:mm:ss>`; it never blanks real values or invents replacements.
+- `r` refreshes the snapshot. The page has no copy or pagination controls: the pool returns the
+  full payout history and the newest 50 credits, and no page cursor exists.
 
-Page keys: `j/k` move, `g/G` top/bottom, `Enter` detail, `y` copy, `r` refresh.
+Page keys: `r` refresh.
 
 ### Settings
 
@@ -315,6 +323,8 @@ are never editable here.
  api         <url>            [default]
  ws          <url>/gpp/v1     [default]
  scorer      <path>           [default]
+ device      <cpu|gpu|auto>   [default]
+             GPU scoring is not implemented; gpu/auto mining fails closed
  display     <theme> [default] · color <on|off> [default]
  layout      ascii <on|off> [default] · reduced motion <on|off> [default]
  rig         ••••…6789 · 0600 file
@@ -332,8 +342,10 @@ are never editable here.
   written successfully. `x` asks for confirmation and deletes only the local `0600` copy.
 - The full Rig ID is never displayed. Storage is `~/.config/glyph-pool/credentials`; see
   [`AUTH.md`](AUTH.md).
-- API/WS URL and scorer changes require a restart; the page marks the source of each
-  value but does not edit it in this slice.
+- API/WS URL, scorer path, and device changes require a restart; the page marks the source
+  of each value but does not edit it in this slice. A non-`cpu` device shows the
+  fail-closed note above; the Dashboard/Mining scorer line repeats the configured device
+  and `scorer.backend_unavailable` when the library has no GPU kernel.
 
 Page keys: `u` check updates, `e` replace rig, `x` forget rig, `Esc` cancel a pending rig
 edit.
@@ -366,7 +378,7 @@ Offline banner:
   required versions and an "upgrade miner" message.
 - Artifact hash mismatch shows `artifact.hash_mismatch` with the expected/actual short
   hash, drops the job, and requests a fresh job; it never scores an unverified artifact.
-- Sidecar failure shows `scorer down` in the status bar, pauses production, and keeps the
+- Scorer failure shows `scorer down` in the status bar, pauses production, and keeps the
   page navigable. The scorer log is available from Settings.
 
 Terminal gate:
@@ -430,22 +442,23 @@ redacted message; stack traces and tokens are never shown.
 
 ## Component contract
 
-The scaffold reserves components under `src/components/`:
+Implemented components under `src/components/` are `header`, `nav`, `status-bar`, `ann-canvas`,
+`keymap`, `modal`, `rule` and `update-banner`. `progress` and `sparkline` are reserved
+directories with no module. The intended responsibilities:
 
-| Component | Responsibility |
-| --- | --- |
-| `header` | Brand, epoch/phase, connection glyph/RTT; no page data |
-| `nav` | Page tabs, active indicator, global keymap hint |
-| `status-bar` | Phase, in-flight/cap, credit, queue, scorer health, clock offset |
-| `progress` | Determinate/indeterminate bar with label and optional percent |
-| `sparkline` | Fixed-length sample ring, min/max labels, empty/stale state |
-| `ann-canvas` | Braille/half-block tree viewport, pan/zoom/selection, sampling labels |
-| `keymap` | Overlay with global + current-page bindings, grouped by scope |
-| `modal` | Focus-trapped confirmation/detail/error surface with wrapped text |
-| pages | Compose the above from the read-only store; no direct HTTP/WS calls |
+| Component | Responsibility | State |
+| --- | --- | --- |
+| `header` | Brand, epoch/phase, connection glyph/RTT; no page data | implemented |
+| `nav` | Page tabs, active indicator, global keymap hint | implemented |
+| `status-bar` | Phase, in-flight/cap, credit, queue, scorer health, clock offset | implemented from the live session |
+| `progress` | Determinate/indeterminate bar with label and optional percent | reserved |
+| `sparkline` | Fixed-length sample ring, min/max labels, empty/stale state | reserved |
+| `ann-canvas` | Tree viewport, layout, sampling labels | implemented |
+| `keymap` | Overlay with global + current-page bindings, grouped by scope | implemented |
+| `modal` | Focus-trapped confirmation/detail/error surface with wrapped text | implemented |
 
-Pages receive store selectors and dispatch intents; network and scorer lifecycles live in
-`src/lib`. This keeps the render path pure and keeps secrets out of component state.
+Pages compose the above from the live mining snapshot or the payouts controller; network and
+scorer lifecycles live in `src/lib`.
 
 ## Rules against fake data
 

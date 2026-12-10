@@ -21,7 +21,7 @@
     "dev": "bun --watch src/cli.tsx",
     "start": "bun src/cli.tsx",
     "typecheck": "tsc --noEmit",
-    "test": "vitest run --passWithNoTests",
+    "test": "bun test",
     "lint": "biome check .",
     "format": "biome check --write .",
     "build:linux-x64": "bun build src/cli.tsx --compile --define 'process.env.OPENTUI_LIBC=\"glibc\"' --minify --target=bun-linux-x64 --outfile dist/glyph-miner-linux-x64",

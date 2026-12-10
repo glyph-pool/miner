@@ -6,6 +6,13 @@ import {
   parseCliArgs,
   resolveConfig,
 } from "../src/lib/config";
+import {
+  DEVICE_MODES,
+  deviceRequestMask,
+  isDeviceMode,
+  SCORER_BACKEND_CPU,
+  SCORER_BACKEND_GPU,
+} from "../src/lib/scorer/device";
 
 const HOME = "/home/tester";
 
@@ -25,7 +32,9 @@ describe("config resolution", () => {
     expect(config.apiUrl).toBe("https://api.pool.glyphq.org");
     expect(config.wsUrl).toBe("wss://api.pool.glyphq.org");
     expect(config.scorerPath).toBe("");
+    expect(config.device).toBe("cpu");
     expect(config.rigId).toBe("");
+    expect(config.accountingMode).toBeNull();
     expect(config.theme).toBe("graphite");
     expect(config.channel).toBe("stable");
     expect(config.autoUpdate).toBe("notify");
@@ -34,6 +43,7 @@ describe("config resolution", () => {
     expect(config.sources.apiUrl).toBe("default");
     expect(config.sources.channel).toBe("default");
     expect(config.sources.autoUpdate).toBe("default");
+    expect(config.sources.accountingMode).toBe("default");
   });
 
   it("applies cli over env over file over defaults and records the source", () => {
@@ -44,6 +54,7 @@ describe("config resolution", () => {
       'scorer_path = "/file/scorer"',
       'channel = "beta"',
       'auto_update = "off"',
+      'accounting_mode = "solo"',
     ].join("\n");
 
     const config = resolve({
@@ -56,11 +67,14 @@ describe("config resolution", () => {
         "nightly",
         "--auto-update",
         "notify",
+        "--accounting-mode",
+        "pplns",
       ],
       env: {
         GLYPH_POOL_API_URL: "http://127.0.0.1:4200",
         GLYPH_SCORER_PATH: "/env/scorer",
         GLYPH_RIG_ID: "rig-env",
+        GLYPH_ACCOUNTING_MODE: "solo",
         GLYPH_MINER_CHANNEL: "stable",
         GLYPH_MINER_AUTO_UPDATE: "off",
       },
@@ -74,6 +88,7 @@ describe("config resolution", () => {
     expect(config.channel).toBe("nightly");
     expect(config.autoUpdate).toBe("notify");
     expect(config.rigId).toBe("rig-env");
+    expect(config.accountingMode).toBe("pplns");
     expect(config.sources.apiUrl).toBe("cli");
     expect(config.sources.wsUrl).toBe("file");
     expect(config.sources.scorerPath).toBe("env");
@@ -81,6 +96,7 @@ describe("config resolution", () => {
     expect(config.sources.channel).toBe("cli");
     expect(config.sources.autoUpdate).toBe("cli");
     expect(config.sources.rigId).toBe("env");
+    expect(config.sources.accountingMode).toBe("cli");
     expect(config.configFileLoaded).toBe(true);
   });
 
@@ -111,6 +127,22 @@ describe("config resolution", () => {
     );
     expect(() => resolve({ readFile: () => 'channel = "canary"' })).toThrowError(ConfigError);
     expect(() => resolve({ readFile: () => 'auto_update = "auto"' })).toThrowError(ConfigError);
+  });
+
+  it("accepts only solo or pplns accounting modes from every source", () => {
+    expect(resolve({ argv: ["--accounting-mode", "solo"] }).accountingMode).toBe("solo");
+    expect(resolve({ env: { GLYPH_ACCOUNTING_MODE: "pplns" } }).accountingMode).toBe("pplns");
+    expect(resolve({ readFile: () => 'accounting_mode = "solo"' }).accountingMode).toBe("solo");
+
+    expect(() => parseCliArgs(["--accounting-mode", "mixed"])).toThrowError(
+      /unknown accounting mode/,
+    );
+    expect(() => resolve({ env: { GLYPH_ACCOUNTING_MODE: "mixed" } })).toThrowError(
+      /GLYPH_ACCOUNTING_MODE/,
+    );
+    expect(() => resolve({ readFile: () => 'accounting_mode = "mixed"' })).toThrowError(
+      ConfigError,
+    );
   });
 
   it("honours XDG_CONFIG_HOME only when absolute", () => {
@@ -187,5 +219,45 @@ describe("config resolution", () => {
     const config = resolve({ argv: ["--ascii", "--reduced-motion"] });
     expect(config.ascii).toBe(true);
     expect(config.reducedMotion).toBe(true);
+  });
+});
+
+describe("scorer device configuration", () => {
+  it("resolves device from cli over env over file over default", () => {
+    const file = resolve({ readFile: () => 'device = "gpu"' });
+    expect(file.device).toBe("gpu");
+    expect(file.sources.device).toBe("file");
+
+    const env = resolve({
+      env: { GLYPH_SCORER_DEVICE: "auto" },
+      readFile: () => 'device = "gpu"',
+    });
+    expect(env.device).toBe("auto");
+    expect(env.sources.device).toBe("env");
+
+    const cli = resolve({
+      argv: ["--device", "cpu"],
+      env: { GLYPH_SCORER_DEVICE: "auto" },
+      readFile: () => 'device = "gpu"',
+    });
+    expect(cli.device).toBe("cpu");
+    expect(cli.sources.device).toBe("cli");
+  });
+
+  it("rejects unknown device values from every source", () => {
+    expect(() => parseCliArgs(["--device", "tpu"])).toThrowError(/unknown device/);
+    expect(() => resolve({ env: { GLYPH_SCORER_DEVICE: "tpu" } })).toThrowError(
+      /GLYPH_SCORER_DEVICE/,
+    );
+    expect(() => resolve({ readFile: () => 'device = "tpu"' })).toThrowError(ConfigError);
+  });
+
+  it("maps modes to the explicit ABI device mask", () => {
+    expect(DEVICE_MODES).toEqual(["cpu", "gpu", "auto"]);
+    expect(isDeviceMode("cpu")).toBe(true);
+    expect(isDeviceMode("tpu")).toBe(false);
+    expect(deviceRequestMask("cpu")).toBe(SCORER_BACKEND_CPU);
+    expect(deviceRequestMask("gpu")).toBe(SCORER_BACKEND_GPU);
+    expect(deviceRequestMask("auto")).toBe(SCORER_BACKEND_CPU | SCORER_BACKEND_GPU);
   });
 });

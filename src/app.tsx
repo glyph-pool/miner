@@ -3,12 +3,18 @@ import { useKeyboard, usePaste, useTerminalDimensions } from "@opentui/react";
 import { type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Header } from "./components/header";
 import { KeyHints } from "./components/keymap";
-import { ForgetRigDialog, HelpOverlay, SizeGate } from "./components/modal";
+import { ForgetRigDialog, HelpOverlay, QuitPendingDialog, SizeGate } from "./components/modal";
 import { Nav } from "./components/nav";
 import { StatusBar } from "./components/status-bar";
 import { UpdateBanner } from "./components/update-banner";
 import type { ResolvedConfig } from "./lib/config";
-import { createMiningRuntime, initialMiningView, type MiningView } from "./lib/mining";
+import {
+  createMiningRuntime,
+  initialMiningView,
+  type MiningRuntime,
+  type MiningView,
+} from "./lib/mining";
+import { PayoutsClient, PayoutsController, type PayoutsView } from "./lib/payouts";
 import {
   RIG_ID_MAX_LENGTH,
   type RigErrorInfo,
@@ -30,6 +36,22 @@ import { createTheme } from "./theme";
 const MIN_WIDTH = 80;
 const MIN_HEIGHT = 24;
 const MAX_FRAME_WIDTH = 120;
+const LEADER_TIMEOUT_MS = 750;
+
+const LEADER_PAGES: Record<string, PageId> = {
+  d: "dashboard",
+  m: "mining",
+  a: "ann",
+  p: "payouts",
+  s: "settings",
+};
+
+const EMPTY_PAYOUTS_VIEW: PayoutsView = {
+  data: null,
+  error: null,
+  loading: false,
+  updatedAt: null,
+};
 
 export interface AppProps {
   config: ResolvedConfig;
@@ -57,8 +79,14 @@ export function App({ config, manager, initialView, installPath, onQuit }: AppPr
   const [notice, setNotice] = useState<string | null>(null);
   const [updateState, setUpdateState] = useState<UpdateUiState>({ kind: "idle" });
   const [miningView, setMiningView] = useState<MiningView | null>(null);
+  const [confirmQuit, setConfirmQuit] = useState(false);
+  const [payoutsView, setPayoutsView] = useState<PayoutsView | null>(null);
+  const [leader, setLeader] = useState<"g" | null>(null);
   const savingRigRef = useRef(false);
   const updateCheckRef = useRef(false);
+  const miningRuntimeRef = useRef<MiningRuntime | null>(null);
+  const payoutsControllerRef = useRef<PayoutsController | null>(null);
+  const leaderTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const ready = view.status === "ready";
   const readOnly = !ready;
@@ -108,6 +136,12 @@ export function App({ config, manager, initialView, installPath, onQuit }: AppPr
   }, [config.autoUpdate, checkUpdates]);
 
   useEffect(() => {
+    return () => {
+      if (leaderTimerRef.current !== null) clearTimeout(leaderTimerRef.current);
+    };
+  }, []);
+
+  useEffect(() => {
     const rigId = view.rigId;
     if (!ready || rigId === null) {
       setMiningView(null);
@@ -117,17 +151,40 @@ export function App({ config, manager, initialView, installPath, onQuit }: AppPr
       wsUrl: config.wsUrl,
       rigId,
       scorerPath: config.scorerPath,
+      device: config.device,
+      ...(config.accountingMode === null ? {} : { accountingMode: config.accountingMode }),
       clientVersion: MINER_VERSION,
       env: process.env,
     });
+    miningRuntimeRef.current = runtime;
     setMiningView(runtime.snapshot);
     const unsubscribe = runtime.subscribe((next) => setMiningView(next));
     runtime.start();
     return () => {
       unsubscribe();
+      if (miningRuntimeRef.current === runtime) miningRuntimeRef.current = null;
       runtime.stop();
     };
-  }, [ready, view.rigId, config.wsUrl, config.scorerPath]);
+  }, [ready, view.rigId, config.wsUrl, config.scorerPath, config.device, config.accountingMode]);
+
+  useEffect(() => {
+    if (!ready || view.rigId === null) {
+      setPayoutsView(null);
+      return;
+    }
+    const controller = new PayoutsController({
+      client: new PayoutsClient({ apiUrl: config.apiUrl, rigToken: view.rigId }),
+    });
+    payoutsControllerRef.current = controller;
+    setPayoutsView(controller.snapshot);
+    const unsubscribe = controller.subscribe((next) => setPayoutsView(next));
+    void controller.refresh();
+    return () => {
+      unsubscribe();
+      if (payoutsControllerRef.current === controller) payoutsControllerRef.current = null;
+      controller.stop();
+    };
+  }, [ready, view.rigId, config.apiUrl]);
 
   const miningSnapshot = useMemo(
     () =>
@@ -136,8 +193,9 @@ export function App({ config, manager, initialView, installPath, onQuit }: AppPr
         rigConfigured: ready,
         rigLabel: view.maskedRigId,
         endpoint: config.wsUrl,
+        device: config.device,
       }),
-    [miningView, ready, view.maskedRigId, config.wsUrl],
+    [miningView, ready, view.maskedRigId, config.wsUrl, config.device],
   );
 
   function appendRigInput(text: string): void {
@@ -184,6 +242,11 @@ export function App({ config, manager, initialView, installPath, onQuit }: AppPr
     setRigError(null);
   }
 
+  function quitNow(): void {
+    miningRuntimeRef.current?.stop();
+    onQuit();
+  }
+
   async function performForgetRig(): Promise<void> {
     setConfirmForgetRig(false);
     try {
@@ -200,12 +263,21 @@ export function App({ config, manager, initialView, installPath, onQuit }: AppPr
 
   useKeyboard((key: KeyEvent) => {
     if (key.ctrl && key.name === "c") {
-      onQuit();
+      quitNow();
       return;
     }
 
     if (showHelp) {
       if (key.name === "escape" || key.name === "?") setShowHelp(false);
+      return;
+    }
+
+    if (confirmQuit) {
+      if (key.name === "return") {
+        quitNow();
+      } else if (key.name === "escape") {
+        setConfirmQuit(false);
+      }
       return;
     }
 
@@ -244,14 +316,31 @@ export function App({ config, manager, initialView, installPath, onQuit }: AppPr
       return;
     }
 
-    if (key.name === "q" && !key.ctrl && !key.meta) {
-      onQuit();
-      return;
-    }
     if (key.name === "?") {
       setShowHelp(true);
       return;
     }
+
+    if (leader !== null) {
+      if (leaderTimerRef.current !== null) clearTimeout(leaderTimerRef.current);
+      leaderTimerRef.current = null;
+      setLeader(null);
+      if (key.name === "escape") return;
+      const target = LEADER_PAGES[key.name];
+      if (target !== undefined) setPage(target);
+      return;
+    }
+
+    if (key.name === "g" && !key.shift && !key.ctrl && !key.meta) {
+      setLeader("g");
+      if (leaderTimerRef.current !== null) clearTimeout(leaderTimerRef.current);
+      leaderTimerRef.current = setTimeout(() => {
+        leaderTimerRef.current = null;
+        setLeader(null);
+      }, LEADER_TIMEOUT_MS);
+      return;
+    }
+
     if (page === "settings" && key.name === "u" && !key.ctrl && !key.meta) {
       void checkUpdates();
       return;
@@ -267,9 +356,49 @@ export function App({ config, manager, initialView, installPath, onQuit }: AppPr
       setConfirmForgetRig(true);
       return;
     }
+
+    if (key.name === "q" && !key.ctrl && !key.meta) {
+      const pending = miningSnapshot.shares.inflight + miningSnapshot.shares.queued;
+      if (pending > 0) {
+        setConfirmQuit(true);
+        return;
+      }
+      quitNow();
+      return;
+    }
+
+    if (key.name === "r" && !key.shift && !key.ctrl && !key.meta) {
+      if (page === "payouts") {
+        payoutsControllerRef.current?.refresh();
+        return;
+      }
+      miningRuntimeRef.current?.refresh();
+      return;
+    }
+    if ((key.name === "R" || (key.name === "r" && key.shift)) && !key.ctrl && !key.meta) {
+      const runtime = miningRuntimeRef.current;
+      runtime?.reconnect();
+      runtime?.retryScorer();
+      return;
+    }
+
+    if (page === "mining" && (key.name === "space" || key.sequence === " ")) {
+      const runtime = miningRuntimeRef.current;
+      if (runtime !== null) runtime.setPaused(!miningSnapshot.paused);
+      return;
+    }
+
     const direct = pageForNumber(key.name);
     if (direct !== null) {
       setPage(direct);
+      return;
+    }
+    if (key.name === "[" || key.name === "bracketleft") {
+      setPage((current) => cyclePage(current, -1));
+      return;
+    }
+    if (key.name === "]" || key.name === "bracketright") {
+      setPage((current) => cyclePage(current, 1));
       return;
     }
     if (key.name === "left" || key.name === "up") {
@@ -308,6 +437,15 @@ export function App({ config, manager, initialView, installPath, onQuit }: AppPr
     body = (
       <HelpOverlay theme={theme} width={contentWidth} page={page} hasRig={ready && !editingRig} />
     );
+  } else if (confirmQuit) {
+    body = (
+      <QuitPendingDialog
+        theme={theme}
+        width={contentWidth}
+        inflight={miningSnapshot.shares.inflight}
+        queued={miningSnapshot.shares.queued}
+      />
+    );
   } else if (confirmForgetRig) {
     body = <ForgetRigDialog theme={theme} width={contentWidth} />;
   } else if (editingRig || readOnly) {
@@ -328,7 +466,13 @@ export function App({ config, manager, initialView, installPath, onQuit }: AppPr
     switch (page) {
       case "dashboard":
         body = (
-          <DashboardPage theme={theme} width={contentWidth} apiUrl={config.apiUrl} rig={view} />
+          <DashboardPage
+            theme={theme}
+            width={contentWidth}
+            apiUrl={config.apiUrl}
+            rig={view}
+            snapshot={miningSnapshot}
+          />
         );
         break;
       case "mining":
@@ -338,7 +482,13 @@ export function App({ config, manager, initialView, installPath, onQuit }: AppPr
         body = <AnnPage theme={theme} width={contentWidth} snapshot={miningSnapshot} />;
         break;
       case "payouts":
-        body = <PayoutsPage theme={theme} width={contentWidth} />;
+        body = (
+          <PayoutsPage
+            theme={theme}
+            width={contentWidth}
+            view={payoutsView ?? EMPTY_PAYOUTS_VIEW}
+          />
+        );
         break;
       case "settings":
         body = (
@@ -357,13 +507,18 @@ export function App({ config, manager, initialView, installPath, onQuit }: AppPr
     }
   }
 
-  const connection = ready ? "rig ready · pool not connected" : "rig required";
   const showUpdateBanner = updateState.kind === "available" && page !== "settings" && ready;
 
   return (
     <box style={{ width: "100%", height: "100%", flexDirection: "row", justifyContent: "center" }}>
       <box style={{ width: frameWidth, height: "100%", flexDirection: "column" }}>
-        <Header theme={theme} connection={connection} width={contentWidth} />
+        <Header
+          theme={theme}
+          width={contentWidth}
+          epoch={miningSnapshot.epoch}
+          connection={miningSnapshot.connection}
+          rttMs={miningSnapshot.rttMs}
+        />
         <Nav theme={theme} page={page} hasRig={ready} />
         {showUpdateBanner && updateState.kind === "available" ? (
           <UpdateBanner
@@ -384,7 +539,7 @@ export function App({ config, manager, initialView, installPath, onQuit }: AppPr
         >
           {body}
         </box>
-        <StatusBar theme={theme} rig={view} />
+        <StatusBar theme={theme} rig={view} snapshot={miningSnapshot} />
         <KeyHints theme={theme} page={page} hasRig={ready && !editingRig} />
       </box>
     </box>

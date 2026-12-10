@@ -1,7 +1,10 @@
 # Releases and updates
 
-The miner version is `0.1.0` for the first distributable build. `package.json` is the
-single source of truth: `glyph-miner --version` and `glyph-miner update --version` print it.
+Status: installer, updater and the tag-driven release workflow are implemented; no release tag or
+GitHub release exists yet. The version below is the first intended distributable build.
+
+The miner version is `0.1.0`. `package.json` is the single source of truth:
+`glyph-miner --version` and `glyph-miner update --version` print it.
 `package.json.scorer` pins the matching scorer release (`version`, `abi`, `repository`).
 
 ## Channels
@@ -33,10 +36,11 @@ library:
 build; the installer rejects it explicitly. The `linux-arm64` and `darwin-arm64` libraries
 are scalar-only (no NEON kernel); the x86 libraries use AVX-512/AVX2/scalar dispatch.
 
-The release also contains `SHA256SUMS` (all binary and library assets) and
-`manifest.json`. The scorer source release is a separate repository tag
-`scorer-v<version>`; the miner workflow downloads and checksum-verifies the pinned asset
-before bundling it.
+The release also contains `SHA256SUMS` (checksums for every published asset),
+an SPDX SBOM per platform (`glyph-miner-<target>.spdx.json`), build-provenance
+attestations, and `manifest.json`. The scorer source release is a separate
+repository tag `scorer-v<version>`; the miner workflow downloads and
+checksum-verifies the pinned asset before bundling it.
 
 ## Manifest
 
@@ -109,7 +113,9 @@ The binary is mode `0755`; the library is `0755`, and an update preserves each f
 existing mode. Both are staged in the prefix and renamed into place; the previous pair is
 kept as `<file>.rollback`. It never invokes `sudo`; if the prefix is not writable it stops
 with a message. Re-running is idempotent and does not touch `config.toml` or the stored Rig
-ID.
+ID. A pinned install additionally runs the installed binary's `--version` and refuses a
+mismatch, restoring the previous pair (or removing the first-install pair) before exiting
+non-zero. A trailing slash on `GLYPH_MINER_RELEASES_BASE_URL` is normalized.
 
 ```sh
 sh install.sh
@@ -196,8 +202,9 @@ the manual check in Settings (`u`) still works.
 not reachable from `main`, or whose base version does not match `package.json`.
 
 1. Build native binaries on `ubuntu-latest` (linux x64), `ubuntu-24.04-arm` (linux arm64),
-   and `macos-14` (darwin arm64).
-2. Verify each binary runs `--version`.
+   and `macos-15` (darwin arm64; the scorer library targets macOS 13+, so the
+   newer runner build remains loadable on older supported systems).
+2. Verify each binary reports the tag version via `--version`.
 3. Download the pinned `scorer-v<version>` release, verify the scorer manifest version/ABI,
    and verify the selected library SHA-256 against that manifest. The workflow uses
    `secrets.SCORER_RELEASE_TOKEN` when set (required if the scorer repository is private)
@@ -208,6 +215,26 @@ not reachable from `main`, or whose base version does not match `package.json`.
 6. For beta and nightly, update the rolling `beta`/`nightly` release with the current
    binaries, libraries, `SHA256SUMS`, and manifest so channel installs resolve to the
    newest verified build.
+
+Actions artifacts do not preserve the executable bit, so the release job treats the
+downloaded bundle as data: it checks each file is non-empty, copies it, then `chmod 0755`.
+Before publishing it re-checks `SHA256SUMS`, rejects a manifest whose three platform
+assets, channel, ABI, checksums, sizes, or HTTPS URLs are inconsistent, and uses the pinned
+scorer ABI in the release notes.
+
+## Verification
+
+```sh
+sh -n install.sh
+sh install.sh --dry-run
+bun run typecheck
+bunx vitest run test/update.test.ts test/install.test.ts
+```
+
+The installer tests run against temporary prefixes with fake `curl`/`wget`/`uname`
+commands. Dry-run cases assert no network call and no write; installation cases cover
+checksum refusal, mode preservation, pinned-version mismatch removal, and rollback,
+including an incomplete rollback pair.
 
 ## Rollback
 

@@ -36,6 +36,8 @@ export {
   uuidv7,
 } from "./ids";
 export {
+  ACCOUNTING_MODES,
+  type AccountingMode,
   AnnTreePayload,
   Bytes32,
   ClosePayload,

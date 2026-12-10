@@ -33,18 +33,22 @@ function deadlineLine(view: MiningView, now: number): string {
 }
 
 function scorerLine(view: MiningView): string {
+  const device = view.scorer.device;
   if (view.scorer.state === "ready") {
     const backend = view.scorer.backend === null ? "" : ` · ${view.scorer.backend}`;
     const abi = view.scorer.abiVersion === null ? "" : ` · ABI ${view.scorer.abiVersion}`;
-    return `scorer ${view.scorer.version ?? "ready"}${backend}${abi} · ${
+    return `scorer ${device}${backend}${abi} · ${view.scorer.version ?? "ready"} · ${
       view.scorer.libraryPath ?? "library"
     }`;
   }
   if (view.scorer.state === "unavailable") {
-    return `scorer unavailable · ${view.scorer.error?.code ?? "scorer.unavailable"}`;
+    const message = view.scorer.error?.message;
+    return `scorer ${device} unavailable · ${view.scorer.error?.code ?? "scorer.unavailable"}${
+      message === undefined ? "" : ` · ${message}`
+    }`;
   }
-  if (view.scorer.state === "loading") return "scorer loading shared library";
-  return "scorer not started";
+  if (view.scorer.state === "loading") return `scorer ${device} loading shared library`;
+  return `scorer ${device} not started`;
 }
 
 function verdictLine(view: MiningView): string {
@@ -98,7 +102,13 @@ export function MiningPage({
     <box style={{ flexDirection: "column" }}>
       <PageTitle
         title="MINING"
-        right={snapshot.rigConfigured ? CONNECTION_LABEL[snapshot.connection] : "no rig ID"}
+        right={
+          !snapshot.rigConfigured
+            ? "no rig ID"
+            : snapshot.paused
+              ? "paused by user"
+              : CONNECTION_LABEL[snapshot.connection]
+        }
         width={width}
         theme={theme}
       />
@@ -154,6 +164,9 @@ export function MiningPage({
         <span fg={theme.muted}>{`  attempts ${snapshot.worker.attempts}`}</span>
         <span fg={theme.muted}>{`  ${rate}`}</span>
         <span fg={theme.muted}>{`  candidates ${snapshot.worker.candidates}`}</span>
+        <span fg={theme.muted}>{`  hashrate ${
+          snapshot.hashrate === null ? "—" : `${snapshot.hashrate.hashesPerSecond} H/s`
+        }`}</span>
       </text>
       <text fg={theme.dim} wrapMode="none" truncate>
         {" local best  "}
@@ -170,6 +183,7 @@ export function MiningPage({
         <span fg={theme.muted}>{`  ${snapshot.shares.inflight} inflight`}</span>
         <span fg={theme.muted}>{`  ${snapshot.shares.queued} queued`}</span>
         <span fg={theme.muted}>{`  ${snapshot.shares.providerPending} provider-pending`}</span>
+        <span fg={theme.muted}>{`  ${snapshot.shares.dropped} dropped`}</span>
       </text>
       <text fg={theme.dim} wrapMode="none" truncate>
         {" verdicts    "}
@@ -192,6 +206,26 @@ export function MiningPage({
         )}
       </text>
       <text fg={theme.dim} wrapMode="none" truncate>
+        {" feed        "}
+        <span fg={theme.fg}>
+          {snapshot.paused
+            ? "paused by user"
+            : snapshot.scorer.state === "unavailable" || snapshot.worker.state === "error"
+              ? "paused (scorer)"
+              : snapshot.shares.queueFull
+                ? "paused (queue)"
+                : "live"}
+        </span>
+        <span fg={theme.muted}>
+          {`  queue ${snapshot.shares.queued}  backpressure ${
+            snapshot.shares.queueFull ? "queue full" : "none"
+          }`}
+        </span>
+        {snapshot.shares.lastDropReason === null ? null : (
+          <span fg={theme.muted}>{`  last drop ${snapshot.shares.lastDropReason}`}</span>
+        )}
+      </text>
+      <text fg={theme.dim} wrapMode="none" truncate>
         {" clock       "}
         <span fg={theme.fg}>{deadlineLine(snapshot, now)}</span>
         <span fg={theme.muted}>{`  rtt ${
@@ -211,7 +245,13 @@ export function MiningPage({
         </text>
       ) : (
         <text fg={theme.boldFg} wrapMode="none" truncate>
-          {` ! ${error.code}  ${error.message}`}
+          {` ! ${error.code}  ${error.message}${
+            error.detail?.expected === undefined || error.detail.actual === undefined
+              ? ""
+              : `  expected ${String(error.detail.expected).slice(0, 12)}… actual ${String(
+                  error.detail.actual,
+                ).slice(0, 12)}…`
+          }`}
         </text>
       )}
       {snapshot.reconnecting ? (

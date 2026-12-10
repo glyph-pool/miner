@@ -1,3 +1,5 @@
+import type { DeviceMode } from "./device";
+
 export interface ScorerWorkerStart {
   type: "start";
   input: {
@@ -7,6 +9,8 @@ export interface ScorerWorkerStart {
      * reports the expected ABI wins.
      */
     libraryPaths: string[];
+    /** Configured device: cpu, gpu, or auto. Validated by select_backend. */
+    device: DeviceMode;
     jobId: string;
     miningSeed: Uint8Array;
     targets: Uint8Array;
@@ -50,6 +54,10 @@ export type ScorerWorkerOutbound =
       abiVersion: number;
       backend: string;
       featureMask: number | null;
+      /** Configured device mode that was selected successfully (CPU today). */
+      device: DeviceMode;
+      /** Device mask advertised by the scorer library. */
+      capabilities: number | null;
     }
   | { type: "unavailable"; code: string; message: string }
   | {

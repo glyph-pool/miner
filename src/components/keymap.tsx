@@ -1,13 +1,13 @@
 import type { PageId } from "../lib/store/routing";
 import type { Theme } from "../theme";
 
-const GLOBAL_HINTS = ["1-5 pages", "left/right tab", "? keys", "q quit", "ctrl+c quit"];
+const GLOBAL_HINTS = ["[ ] pages", "g jump", "r refresh", "R reconnect", "? keys", "q quit"];
 
 const PAGE_HINTS: Record<PageId, string[]> = {
   dashboard: [],
-  mining: [],
+  mining: ["space pause"],
   ann: [],
-  payouts: [],
+  payouts: ["r refresh"],
   settings: ["u check updates", "e replace rig", "x forget rig"],
 };
 

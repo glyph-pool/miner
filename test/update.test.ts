@@ -10,6 +10,7 @@ import {
   parseSemver,
   performUpdate,
   platformKey,
+  resolveManifestUrl,
   scorerLibraryFileName,
   selectRelease,
   sha256Hex,
@@ -151,6 +152,28 @@ describe("manifest and channel selection", () => {
     );
   });
 
+  it("requires the release channel field and version shape to agree", () => {
+    const mismatched = parseManifest(
+      release({
+        channel: "beta",
+        version: "0.2.0",
+        assets: { "linux-x64": platformAsset(ASSET_URL, LIBRARY_URL) },
+      }),
+    );
+    expect(() => selectRelease(mismatched, "beta")).toThrowError(/no beta release/);
+    expect(() => selectRelease(mismatched, "stable")).toThrowError(/no stable release/);
+
+    const nightlyAsBeta = parseManifest(
+      release({
+        channel: "beta",
+        version: "0.3.0-nightly.20261209",
+        assets: { "linux-x64": platformAsset(ASSET_URL, LIBRARY_URL) },
+      }),
+    );
+    expect(() => selectRelease(nightlyAsBeta, "beta")).toThrowError(/no beta release/);
+    expect(() => selectRelease(nightlyAsBeta, "nightly")).toThrowError(/no nightly release/);
+  });
+
   it("rejects malformed manifests and insecure asset URLs", () => {
     expect(() => parseManifest({ version: "1.0.0", channel: "stable", assets: {} })).toThrowError(
       /at least one asset/,
@@ -176,6 +199,36 @@ describe("manifest and channel selection", () => {
     expect(scorerLibraryFileName("darwin-arm64")).toBe("libglyph_scorer.dylib");
     expect(() => platformKey("darwin", "x64")).toThrowError(/unsupported platform/);
     expect(() => platformKey("win32", "x64")).toThrowError(/unsupported platform/);
+  });
+
+  it("resolves channel manifest URLs and rejects insecure overrides", () => {
+    expect(resolveManifestUrl({}, "stable")).toBe(
+      "https://github.com/glyph-pool/miner/releases/latest/download/manifest.json",
+    );
+    expect(
+      resolveManifestUrl(
+        { GLYPH_MINER_RELEASES_BASE_URL: "https://releases.example.test/glyph/" },
+        "beta",
+      ),
+    ).toBe("https://releases.example.test/glyph/download/beta/manifest.json");
+    expect(
+      resolveManifestUrl(
+        { GLYPH_MINER_MANIFEST_URL: "https://releases.example.test/manifest.json" },
+        "nightly",
+      ),
+    ).toBe("https://releases.example.test/manifest.json");
+    expect(() =>
+      resolveManifestUrl(
+        { GLYPH_MINER_MANIFEST_URL: "http://example.test/manifest.json" },
+        "stable",
+      ),
+    ).toThrowError(/https/);
+    expect(() =>
+      resolveManifestUrl(
+        { GLYPH_MINER_MANIFEST_URL: "https://user:pass@example.test/manifest.json" },
+        "stable",
+      ),
+    ).toThrowError(/credentials/);
   });
 });
 
@@ -382,6 +435,17 @@ describe("atomic update", () => {
     ).rejects.toThrowError(/no rollback pair/);
   });
 
+  it("refuses a rollback with only one backed-up file", async () => {
+    const { path, libraryPath } = await installedBinary();
+    await writeFile(`${path}.rollback`, "previous-binary", { mode: 0o750 });
+
+    await expect(
+      performUpdate({ ...base, installPath: path, rollback: true }),
+    ).rejects.toThrowError(/no rollback pair/);
+    expect(await readFile(path, "utf8")).toBe("old-binary");
+    expect(await readFile(libraryPath, "utf8")).toBe("old-scorer-library");
+  });
+
   it("is idempotent when the installed version matches the channel", async () => {
     const { path, libraryPath } = await installedBinary();
     const calls: string[] = [];
@@ -421,6 +485,26 @@ describe("atomic update", () => {
 });
 
 describe("update command", () => {
+  it("rejects inline values on boolean flags and unknown flags", async () => {
+    const deps = {
+      env: {},
+      execPath: "/usr/local/bin/bun",
+      home: "/home/tester",
+      currentVersion: "0.1.0",
+      stdout: () => undefined,
+      fetchImpl: () => Promise.reject(new Error("network must not be used")),
+    };
+
+    await expect(runUpdate(["--check=true"], deps)).rejects.toThrowError(
+      /--check does not take a value/,
+    );
+    await expect(runUpdate(["--rollback=yes"], deps)).rejects.toThrowError(
+      /--rollback does not take a value/,
+    );
+    await expect(runUpdate(["--nope"], deps)).rejects.toThrowError(/unknown flag/);
+    await expect(runUpdate(["--channel", "canary"], deps)).rejects.toThrowError(/unknown channel/);
+  });
+
   it("prints the installed version for --version without network access", async () => {
     const lines: string[] = [];
     const code = await runUpdate(["--version"], {

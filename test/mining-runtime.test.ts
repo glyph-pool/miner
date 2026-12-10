@@ -208,6 +208,8 @@ describe("mining runtime", () => {
         abiVersion: 2,
         backend: "avx2",
         featureMask: 2,
+        device: start.input.device,
+        capabilities: 1,
       });
       workerEmit(worker, {
         type: "progress",
@@ -241,6 +243,7 @@ describe("mining runtime", () => {
       rigId: "rig-token",
       scorerPath: "/tmp/libglyph_scorer.so",
       env: {},
+      shareStatePath: null,
       fetchImpl,
       cacheDir,
       workerFactory: factory,
@@ -269,6 +272,9 @@ describe("mining runtime", () => {
     expect(start.input.threshold).toBe("4350");
     expect(start.input.acceptThreshold).toBe("4350");
     expect(start.input.publicKey.length).toBe(32);
+    expect(start.input.device).toBe("cpu");
+    expect(verified.scorer.device).toBe("cpu");
+    expect(verified.scorer.capabilities).toBe(1);
 
     const settled = await waitForView(runtime, (view) => view.shares.accepted === 1);
     expect(settled.shares.submitted).toBe(1);
@@ -276,6 +282,85 @@ describe("mining runtime", () => {
     expect(settled.worker.best?.score).toBe(10);
     runtime.stop();
     expect(workers[0]?.terminated).toBe(true);
+  });
+
+  it("fails closed with an explicit state when a GPU device is requested", async () => {
+    const bytes = artifactBundle();
+    const jobPayload = job(bytes);
+    const server = startServer(jobPayload);
+    const cacheDir = await mkdtemp(join(tmpdir(), "glyph-runtime-"));
+    temporary.push(cacheDir);
+    const { factory, workers } = fakeWorkerFactory((worker, start) => {
+      expect(start.input.device).toBe("gpu");
+      workerEmit(worker, {
+        type: "unavailable",
+        code: "scorer.backend_unavailable",
+        message: "gpu device requested: requested backend is not available in this build",
+      });
+    });
+    const runtime = createMiningRuntime({
+      wsUrl: `ws://127.0.0.1:${server.port}`,
+      rigId: "rig-token",
+      scorerPath: "/tmp/libglyph_scorer.so",
+      device: "gpu",
+      env: {},
+      shareStatePath: null,
+      fetchImpl: async () => new Response(body(bytes)),
+      cacheDir,
+      workerFactory: factory,
+    });
+    cleanups.push(() => runtime.stop());
+    runtime.start();
+
+    const view = await waitForView(runtime, (state) => state.scorer.state === "unavailable");
+    expect(view.device).toBe("gpu");
+    expect(view.scorer.device).toBe("gpu");
+    expect(view.scorer.backend).toBeNull();
+    expect(view.scorer.error?.code).toBe("scorer.backend_unavailable");
+    expect(view.scorer.error?.message).toContain("gpu device requested");
+    expect(view.worker.state).toBe("error");
+    expect(view.worker.stopReason).toBe("scorer unavailable");
+    expect(workers.length).toBe(1);
+  });
+
+  it("pauses production without releasing the job and resumes with a fresh worker", async () => {
+    const bytes = artifactBundle();
+    const jobPayload = job(bytes);
+    const server = startServer(jobPayload);
+    const cacheDir = await mkdtemp(join(tmpdir(), "glyph-runtime-"));
+    temporary.push(cacheDir);
+    const { factory, workers } = fakeWorkerFactory((worker, start) => {
+      workerEmit(worker, {
+        type: "ready",
+        version: "test-version",
+        libraryPath: start.input.libraryPaths[0] ?? "",
+        abiVersion: 2,
+        backend: "avx2",
+        featureMask: 2,
+        device: start.input.device,
+        capabilities: 1,
+      });
+    });
+    const runtime = createMiningRuntime({
+      wsUrl: `ws://127.0.0.1:${server.port}`,
+      rigId: "rig-token",
+      scorerPath: "/tmp/libglyph_scorer.so",
+      env: {},
+      shareStatePath: null,
+      fetchImpl: async () => new Response(body(bytes)),
+      cacheDir,
+      workerFactory: factory,
+    });
+    cleanups.push(() => runtime.stop());
+    runtime.start();
+    await waitForView(runtime, (view) => view.worker.state === "running");
+    runtime.setPaused(true);
+    expect(runtime.snapshot.paused).toBe(true);
+    expect(runtime.snapshot.job).not.toBeNull();
+    expect(runtime.snapshot.artifact.state).toBe("verified");
+    runtime.setPaused(false);
+    await waitForView(runtime, (view) => view.worker.state === "running" && workers.length >= 2);
+    expect(runtime.snapshot.paused).toBe(false);
   });
 
   it("passes a non-root parent shift to the worker", async () => {
@@ -292,6 +377,8 @@ describe("mining runtime", () => {
         abiVersion: 2,
         backend: "avx2",
         featureMask: 2,
+        device: start.input.device,
+        capabilities: 1,
       });
     });
     const runtime = createMiningRuntime({
@@ -299,6 +386,7 @@ describe("mining runtime", () => {
       rigId: "rig-token",
       scorerPath: "/tmp/libglyph_scorer.so",
       env: {},
+      shareStatePath: null,
       fetchImpl: async () => new Response(body(bytes)),
       cacheDir,
       workerFactory: factory,
@@ -328,6 +416,7 @@ describe("mining runtime", () => {
       rigId: "rig-token",
       scorerPath: "/tmp/libglyph_scorer.so",
       env: {},
+      shareStatePath: null,
       fetchImpl: async () => new Response(body(bytes)),
       cacheDir,
       workerFactory: factory,
@@ -355,6 +444,7 @@ describe("mining runtime", () => {
       rigId: "rig-token",
       scorerPath: "/tmp/libglyph_scorer.so",
       env: {},
+      shareStatePath: null,
       fetchImpl: async () => new Response(body(bytes)),
       cacheDir,
       workerFactory: factory,
@@ -381,6 +471,7 @@ describe("mining runtime", () => {
       rigId: "rig-token",
       scorerPath: "/tmp/libglyph_scorer.so",
       env: {},
+      shareStatePath: null,
       fetchImpl: async () => new Response(body(bytes)),
       cacheDir,
       workerFactory: factory,
@@ -407,6 +498,7 @@ describe("mining runtime", () => {
       rigId: "rig-token",
       scorerPath: "/tmp/libglyph_scorer.so",
       env: {},
+      shareStatePath: null,
       fetchImpl: async () => new Response(body(bytes)),
       cacheDir,
       workerFactory: factory,
@@ -443,6 +535,7 @@ describe("mining runtime", () => {
       rigId: "rig-token",
       scorerPath: "/tmp/missing.so",
       env: {},
+      shareStatePath: null,
       fetchImpl: async () => new Response(body(bytes)),
       cacheDir,
       workerFactory: factory,

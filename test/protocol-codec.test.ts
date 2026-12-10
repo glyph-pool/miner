@@ -12,7 +12,8 @@ import {
   MAX_FRAME_BYTES,
 } from "../src/lib/protocol/messages";
 
-const FIXTURES = join(import.meta.dirname, "../../protocol/fixtures");
+const FIXTURES =
+  process.env.PROTOCOL_FIXTURES ?? join(import.meta.dirname, "../../protocol/fixtures");
 
 function fixtureMessage(file: string, index = 0): { message: GppMessage; hex: string } {
   const fixture = JSON.parse(readFileSync(join(FIXTURES, `${file}.json`), "utf8")) as {

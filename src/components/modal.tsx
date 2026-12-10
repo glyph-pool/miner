@@ -3,10 +3,10 @@ import type { PageId } from "../lib/store/routing";
 import type { Theme } from "../theme";
 
 const PAGE_KEYS: Record<PageId, string> = {
-  dashboard: "no dashboard actions in this slice",
-  mining: "no mining controls are active in this slice",
-  ann: "no ANN controls are active in this slice",
-  payouts: "no ledger controls are active in this slice",
+  dashboard: "r refresh latency · R reconnect",
+  mining: "space pause/resume production · r refresh · R reconnect",
+  ann: "r refresh · R reconnect",
+  payouts: "r refresh",
   settings: "u check updates · e replace rig · x forget rig",
 };
 
@@ -25,7 +25,11 @@ export function HelpOverlay({
     ? [
         { id: "global", text: " GLOBAL" },
         { id: "jump", text: "  1-5          jump to dashboard, mining, ann, payouts, settings" },
-        { id: "cycle", text: "  left/right   previous/next page (wraps)" },
+        { id: "cycle", text: "  [ / ]        previous/next page (wraps)" },
+        { id: "leader", text: "  g then d/m/a/p/s  jump to a page (750ms)" },
+        { id: "refresh", text: "  r            refresh latency/session data" },
+        { id: "reconnect", text: "  R            reconnect now" },
+        { id: "pause", text: "  space        pause/resume production on mining" },
         { id: "tab", text: "  tab          next page; shift+tab previous page" },
         { id: "help", text: "  ?            close this key map" },
         { id: "quit", text: "  q            quit; ctrl+c quits immediately" },
@@ -98,6 +102,37 @@ export function ForgetRigDialog({ theme, width }: { theme: Theme; width: number 
       <text> </text>
       <text fg={theme.boldFg} wrapMode="none" truncate>
         {" [enter] forget rig        [esc] cancel"}
+      </text>
+    </box>
+  );
+}
+
+export function QuitPendingDialog({
+  theme,
+  width,
+  inflight,
+  queued,
+}: {
+  theme: Theme;
+  width: number;
+  inflight: number;
+  queued: number;
+}) {
+  return (
+    <box style={{ flexDirection: "column" }}>
+      <text fg={theme.boldFg} wrapMode="none" truncate>
+        {" QUIT WITH PENDING SHARES"}
+      </text>
+      <Rule width={width} theme={theme} />
+      <text fg={theme.fg} wrapMode="none" truncate>
+        {` ${inflight} in-flight and ${queued} queued share(s) are unresolved.`}
+      </text>
+      <text fg={theme.dim} wrapMode="none" truncate>
+        {" Quitting stops production; unresolved shares stay in the local queue."}
+      </text>
+      <text> </text>
+      <text fg={theme.boldFg} wrapMode="none" truncate>
+        {" [enter] quit        [esc] keep mining"}
       </text>
     </box>
   );

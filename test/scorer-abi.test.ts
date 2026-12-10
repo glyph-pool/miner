@@ -6,6 +6,7 @@ import {
   type ScorerLibraryHandle,
   scorerLibraryCandidates,
 } from "../src/lib/scorer/abi";
+import { SCORER_BACKEND_CPU, SCORER_BACKEND_GPU } from "../src/lib/scorer/device";
 
 interface FakeState {
   closed: boolean;
@@ -22,6 +23,9 @@ interface FakeState {
   abiVersion: number;
   plainCalls: number;
   parentCalls: number;
+  capabilities: number;
+  backendError: string;
+  selectCalls: number[];
 }
 
 function fakeDlopen(state: FakeState): Dlopen {
@@ -31,6 +35,20 @@ function fakeDlopen(state: FakeState): Dlopen {
       glyph_scorer_abi_version: () => state.abiVersion,
       glyph_scorer_cpu_backend: () => "avx2",
       glyph_scorer_cpu_feature_mask: () => 3,
+      glyph_scorer_capabilities: () => state.capabilities,
+      glyph_scorer_select_backend: (...args: unknown[]) => {
+        const requested = args[0] as number;
+        state.selectCalls.push(requested);
+        const outSelected = args[1] as Uint32Array;
+        const error = args[2] as Uint8Array;
+        const missing = requested & ~state.capabilities;
+        if (requested === 0 || missing !== 0) {
+          Buffer.from(state.backendError).copy(error);
+          return -13;
+        }
+        outSelected[0] = requested;
+        return 0;
+      },
       glyph_scorer_init: (...args: unknown[]) => {
         state.initialized = new Uint8Array(args[0] as Uint8Array);
         if (state.failWith === -2) {
@@ -97,6 +115,9 @@ function fakeState(overrides: Partial<FakeState> = {}): FakeState {
     abiVersion: 2,
     plainCalls: 0,
     parentCalls: 0,
+    capabilities: SCORER_BACKEND_CPU,
+    backendError: "requested backend is not available in this build",
+    selectCalls: [],
     ...overrides,
   };
 }
@@ -139,6 +160,50 @@ describe("scorer FFI adapter", () => {
     library.shutdown();
     library.close();
     expect(state.closed).toBe(true);
+  });
+
+  it("selects CPU and fails closed for GPU or auto requests", async () => {
+    const state = fakeState();
+    const library = await loadScorerLibrary("/tmp/libglyph_scorer.so", {
+      dlopenImpl: fakeDlopen(state),
+    });
+    expect(library.capabilities).toBe(SCORER_BACKEND_CPU);
+    expect(library.selectBackend(SCORER_BACKEND_CPU)).toBe(SCORER_BACKEND_CPU);
+    expect(() => library.selectBackend(SCORER_BACKEND_GPU)).toThrowError(
+      /requested backend is not available/,
+    );
+    expect(() => library.selectBackend(SCORER_BACKEND_CPU | SCORER_BACKEND_GPU)).toThrowError(
+      /not available/,
+    );
+    expect(state.selectCalls).toEqual([
+      SCORER_BACKEND_CPU,
+      SCORER_BACKEND_GPU,
+      SCORER_BACKEND_CPU | SCORER_BACKEND_GPU,
+    ]);
+    library.close();
+  });
+
+  it("fails closed for GPU when the library lacks select_backend", async () => {
+    const capabilities: Array<number> = [];
+    const dlopenImpl: Dlopen = () => ({
+      symbols: {
+        glyph_scorer_version: () => "glyph-scorer 0.2.0+g0123456789ab",
+        glyph_scorer_abi_version: () => 2,
+        glyph_scorer_cpu_backend: () => "scalar",
+        glyph_scorer_init: () => 0,
+        glyph_scorer_shutdown: () => undefined,
+        glyph_score: () => 0,
+      },
+      close: () => capabilities.push(1),
+    });
+    const library = await loadScorerLibrary("/tmp/libglyph_scorer.so", { dlopenImpl });
+    expect(library.capabilities).toBeNull();
+    expect(library.selectBackend(SCORER_BACKEND_CPU)).toBe(SCORER_BACKEND_CPU);
+    expect(() => library.selectBackend(SCORER_BACKEND_GPU)).toThrowError(
+      /does not support the requested device mask 2/,
+    );
+    library.close();
+    expect(capabilities).toEqual([1]);
   });
 
   it("maps the parent-unrated sentinel without repairing it", async () => {

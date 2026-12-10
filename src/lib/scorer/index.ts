@@ -12,6 +12,14 @@ export {
   scorerCacheLibraryPath,
   scorerLibraryCandidates,
 } from "./abi";
+export {
+  DEVICE_MODES,
+  type DeviceMode,
+  deviceRequestMask,
+  isDeviceMode,
+  SCORER_BACKEND_CPU,
+  SCORER_BACKEND_GPU,
+} from "./device";
 export type {
   ScorerBest,
   ScorerWorkerInbound,

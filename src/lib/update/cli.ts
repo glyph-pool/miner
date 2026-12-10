@@ -63,6 +63,14 @@ export function parseUpdateArgs(argv: string[]): UpdateCliOptions {
       index += 1;
       return next;
     };
+    const rejectValue = (): void => {
+      if (inlineValue !== undefined) {
+        throw new UpdateError(
+          "update.unexpected_value",
+          `${name} does not take a value${inlineValue.length === 0 ? "" : `: ${inlineValue}`}`,
+        );
+      }
+    };
 
     switch (name) {
       case "--channel": {
@@ -80,18 +88,23 @@ export function parseUpdateArgs(argv: string[]): UpdateCliOptions {
         options.configPath = takeValue();
         break;
       case "--check":
+        rejectValue();
         options.check = true;
         break;
       case "--allow-downgrade":
+        rejectValue();
         options.allowDowngrade = true;
         break;
       case "--rollback":
+        rejectValue();
         options.rollback = true;
         break;
       case "--help":
+        rejectValue();
         options.help = true;
         break;
       case "--version":
+        rejectValue();
         options.version = true;
         break;
       default:

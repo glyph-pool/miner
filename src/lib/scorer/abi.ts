@@ -3,6 +3,7 @@ import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join } from "node:path";
 import { GppError } from "../protocol/errors";
 import { SCORER_ABI_VERSION, SCORER_SOLUTION_THRESHOLD } from "./constants";
+import { SCORER_BACKEND_CPU } from "./device";
 
 export { SCORER_ABI_VERSION, SCORER_SOLUTION_THRESHOLD };
 
@@ -41,6 +42,14 @@ export interface ScorerLibrary {
   readonly abiVersion: number;
   readonly backend: string;
   readonly featureMask: number | null;
+  /** Device mask advertised by the library; null when the symbol is absent. */
+  readonly capabilities: number | null;
+  /**
+   * Validates a requested device mask (CPU, GPU, or CPU|GPU) against the
+   * library and returns the selected mask. Throws `scorer.backend_unavailable`
+   * when a requested device is missing; it never substitutes silently.
+   */
+  selectBackend(requested: number): number;
   init(miningSeed: Uint8Array): void;
   score(input: ScorerScoreInput): ScorerScore;
   shutdown(): void;
@@ -86,6 +95,11 @@ const SYMBOLS = {
   glyph_scorer_abi_version: { args: [], returns: "u32" },
   glyph_scorer_cpu_backend: { args: [], returns: "cstring" },
   glyph_scorer_cpu_feature_mask: { args: [], returns: "u32" },
+  glyph_scorer_capabilities: { args: [], returns: "u32" },
+  glyph_scorer_select_backend: {
+    args: ["u32", "ptr", "ptr", "u64"],
+    returns: "i32",
+  },
   glyph_scorer_init: { args: ["ptr", "u64", "ptr", "u64"], returns: "i32" },
   glyph_scorer_shutdown: { args: [], returns: "void" },
   glyph_score_with_parent: {
@@ -202,6 +216,8 @@ export async function loadScorerLibrary(
   const abiSymbol = handle.symbols.glyph_scorer_abi_version;
   const backendSymbol = handle.symbols.glyph_scorer_cpu_backend;
   const featureMaskSymbol = handle.symbols.glyph_scorer_cpu_feature_mask;
+  const capabilitiesSymbol = handle.symbols.glyph_scorer_capabilities;
+  const selectBackendSymbol = handle.symbols.glyph_scorer_select_backend;
   const initSymbol = handle.symbols.glyph_scorer_init;
   const shutdownSymbol = handle.symbols.glyph_scorer_shutdown;
   const scoreWithParentSymbol = handle.symbols.glyph_score_with_parent;
@@ -265,6 +281,70 @@ export async function loadScorerLibrary(
     }
   }
 
+  let capabilities: number | null = null;
+  if (typeof capabilitiesSymbol === "function") {
+    try {
+      const raw = capabilitiesSymbol();
+      capabilities = typeof raw === "number" ? raw : Number(raw);
+      if (!Number.isInteger(capabilities)) capabilities = null;
+    } catch {
+      capabilities = null;
+    }
+  }
+
+  const selectBackend =
+    typeof selectBackendSymbol === "function"
+      ? (requested: number): number => {
+          const errorBuffer = new Uint8Array(ERROR_CAPACITY);
+          const outSelected = new Uint32Array(1);
+          let status: unknown;
+          try {
+            status = selectBackendSymbol(
+              requested,
+              outSelected,
+              errorBuffer,
+              BigInt(ERROR_CAPACITY),
+            );
+          } catch (error) {
+            throw libraryError(
+              "scorer.backend_unavailable",
+              "glyph_scorer_select_backend raised inside the FFI call",
+              error,
+            );
+          }
+          const numericStatus = typeof status === "number" ? status : Number(status);
+          if (numericStatus !== 0) {
+            const detail = readErrorBuffer(errorBuffer);
+            throw libraryError(
+              SCORER_ERROR_CODES[numericStatus] ?? "scorer.backend_unavailable",
+              detail.length > 0 ? detail : `glyph_scorer_select_backend returned ${numericStatus}`,
+            );
+          }
+          const selected = outSelected[0] ?? 0;
+          if (selected === 0 || selected !== requested) {
+            throw libraryError(
+              "scorer.backend_unavailable",
+              `glyph_scorer_select_backend selected mask ${selected} for request ${requested}; refusing a partial or substituted device`,
+            );
+          }
+          return selected;
+        }
+      : (requested: number): number => {
+          // ABI v2 libraries export select_backend. Without it, only an
+          // unambiguous CPU request is accepted; GPU/auto fail closed because
+          // the selection cannot be validated.
+          const advertised = capabilities ?? SCORER_BACKEND_CPU;
+          const cpuSelected =
+            requested === SCORER_BACKEND_CPU && (advertised & SCORER_BACKEND_CPU) !== 0;
+          if (!cpuSelected) {
+            throw libraryError(
+              "scorer.backend_unavailable",
+              `this scorer library does not support the requested device mask ${requested} (capabilities ${advertised})`,
+            );
+          }
+          return SCORER_BACKEND_CPU;
+        };
+
   let version: string;
   try {
     const raw = versionSymbol();
@@ -284,6 +364,8 @@ export async function loadScorerLibrary(
     abiVersion,
     backend,
     featureMask,
+    capabilities,
+    selectBackend,
     init(miningSeed: Uint8Array): void {
       if (miningSeed.length !== 32) {
         throw libraryError("scorer.invalid_input", "mining seed must be 32 bytes");

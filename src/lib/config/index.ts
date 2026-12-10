@@ -1,6 +1,8 @@
 import { parse as parseToml } from "smol-toml";
 import { z } from "zod";
+import { ACCOUNTING_MODES, type AccountingMode } from "../protocol/messages";
 import { normalizeRigId, RIG_ID_MAX_LENGTH } from "../rig/credentials";
+import { DEVICE_MODES, type DeviceMode, isDeviceMode } from "../scorer/device";
 import {
   AUTO_UPDATE_MODES,
   type AutoUpdateMode,
@@ -19,7 +21,9 @@ export type ConfigKey =
   | "apiUrl"
   | "wsUrl"
   | "scorerPath"
+  | "device"
   | "rigId"
+  | "accountingMode"
   | "theme"
   | "ascii"
   | "color"
@@ -31,7 +35,10 @@ export interface ConfigValues {
   apiUrl: string;
   wsUrl: string;
   scorerPath: string;
+  device: DeviceMode;
   rigId: string;
+  /** Requested rig mode; null leaves the pool's stored/default mode untouched. */
+  accountingMode: AccountingMode | null;
   theme: ThemeName;
   ascii: boolean;
   color: boolean;
@@ -62,7 +69,9 @@ const DEFAULTS: ConfigValues = {
   // Empty means resolve GLYPH_SCORER_LIB, the executable directory, then the
   // XDG cache. A value here is an explicit library-path override.
   scorerPath: "",
+  device: "cpu",
   rigId: "",
+  accountingMode: null,
   theme: "graphite",
   ascii: false,
   color: true,
@@ -76,6 +85,8 @@ const fileSchema = z
     api_url: z.string().optional(),
     ws_url: z.string().optional(),
     scorer_path: z.string().min(1).optional(),
+    device: z.enum(DEVICE_MODES).optional(),
+    accounting_mode: z.enum(ACCOUNTING_MODES).optional(),
     theme: z.enum(THEMES).optional(),
     ascii: z.boolean().optional(),
     color: z.boolean().optional(),
@@ -173,6 +184,17 @@ export function parseCliArgs(argv: string[]): ParsedCli {
       case "--scorer":
         values.scorerPath = takeValue();
         break;
+      case "--device": {
+        const value = takeValue();
+        if (!isDeviceMode(value)) {
+          throw new ConfigError(
+            "config.invalid_device",
+            `unknown device: ${value} (use cpu, gpu, or auto)`,
+          );
+        }
+        values.device = value;
+        break;
+      }
       case "--username":
         // Removed with the account-login path; kept as a stable error.
         throw new ConfigError(
@@ -182,6 +204,17 @@ export function parseCliArgs(argv: string[]): ParsedCli {
       case "--rig":
         values.rigId = takeValue();
         break;
+      case "--accounting-mode": {
+        const value = takeValue();
+        if (!ACCOUNTING_MODES.some((mode) => mode === value)) {
+          throw new ConfigError(
+            "config.invalid_accounting_mode",
+            `unknown accounting mode: ${value} (use solo or pplns)`,
+          );
+        }
+        values.accountingMode = value as AccountingMode;
+        break;
+      }
       case "--theme": {
         const theme = takeValue();
         if (!THEMES.includes(theme as ThemeName)) {
@@ -273,6 +306,28 @@ export function resolveConfig(input: ConfigInput): ResolvedConfig {
   apply("scorerPath", env.GLYPH_SCORER_PATH, "env");
   apply("rigId", env.GLYPH_RIG_ID, "env");
 
+  const envAccountingMode = env.GLYPH_ACCOUNTING_MODE;
+  if (envAccountingMode !== undefined) {
+    if (!ACCOUNTING_MODES.some((mode) => mode === envAccountingMode)) {
+      throw new ConfigError(
+        "config.invalid_accounting_mode",
+        `unknown GLYPH_ACCOUNTING_MODE: ${envAccountingMode} (use solo or pplns)`,
+      );
+    }
+    apply("accountingMode", envAccountingMode as AccountingMode, "env");
+  }
+
+  const envDevice = env.GLYPH_SCORER_DEVICE;
+  if (envDevice !== undefined) {
+    if (!isDeviceMode(envDevice)) {
+      throw new ConfigError(
+        "config.invalid_device",
+        `unknown GLYPH_SCORER_DEVICE: ${envDevice} (use cpu, gpu, or auto)`,
+      );
+    }
+    apply("device", envDevice, "env");
+  }
+
   const envChannel = env.GLYPH_MINER_CHANNEL;
   if (envChannel !== undefined) {
     if (!isChannel(envChannel)) {
@@ -302,7 +357,9 @@ export function resolveConfig(input: ConfigInput): ResolvedConfig {
   apply("apiUrl", parsed.values.apiUrl, "cli");
   apply("wsUrl", parsed.values.wsUrl, "cli");
   apply("scorerPath", parsed.values.scorerPath, "cli");
+  apply("device", parsed.values.device, "cli");
   apply("rigId", parsed.values.rigId, "cli");
+  apply("accountingMode", parsed.values.accountingMode, "cli");
   apply("theme", parsed.values.theme, "cli");
   apply("ascii", parsed.values.ascii, "cli");
   apply("color", parsed.values.color, "cli");
@@ -382,6 +439,8 @@ function applyFile(
   apply("apiUrl", file.api_url, "file");
   apply("wsUrl", file.ws_url, "file");
   apply("scorerPath", file.scorer_path, "file");
+  apply("device", file.device, "file");
+  apply("accountingMode", file.accounting_mode, "file");
   apply("theme", file.theme, "file");
   apply("ascii", file.ascii, "file");
   apply("color", file.color, "file");
@@ -444,7 +503,9 @@ export function configHelp(): string {
     "  --api-url <url>          Pool HTTP API origin",
     "  --ws-url <url>           GPP/1 WebSocket origin",
     "  --scorer <path>          Scorer shared-library path (default: bundled)",
+    "  --device <mode>          cpu | gpu | auto (default: cpu; gpu fails closed)",
     "  --rig <id>               Rig ID credential (or GLYPH_RIG_ID)",
+    "  --accounting-mode <mode> solo | pplns (default: keep the pool's mode)",
     "  --theme <name>           graphite | monochrome | high-contrast",
     "  --ascii                  ASCII-only borders and glyphs",
     "  --no-color               Disable ANSI color",

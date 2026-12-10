@@ -85,6 +85,17 @@ export function SettingsPage({
         value={config.scorerPath.length > 0 ? config.scorerPath : "bundled (beside executable)"}
         source={config.sources.scorerPath}
       />
+      <ConfigRow
+        theme={theme}
+        label="device"
+        value={config.device}
+        source={config.sources.device}
+      />
+      {config.device === "cpu" ? null : (
+        <text fg={theme.boldFg} wrapMode="none" truncate>
+          {"             GPU scoring is not implemented; gpu/auto mining fails closed"}
+        </text>
+      )}
       <text fg={theme.dim} wrapMode="none" truncate>
         {" display     "}
         <span fg={theme.fg}>{config.theme}</span>

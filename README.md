@@ -5,10 +5,25 @@ Terminal miner for the Glyph Pool Qubic mining pool, built with Bun and OpenTUI
 speaks GPP/1 over WSS + MessagePack, and delegates all scoring to the native
 `libglyph_scorer` shared library.
 
-**Status:** the rig-credential and release slices are implemented. There is no account
-login: a user creates a rig in the pool dashboard and enters the Rig ID once. The shell has
-dashboard, mining, ANN, payouts, and settings pages; mining, protocol, scoring, and ledger
-features remain explicit empty states until the pool sends real events.
+**Status:** the miner runtime is implemented for the rig-credential, GPP/1, scoring, TUI and
+release slices. There is no account login: a user creates a rig in the pool dashboard and enters
+the Rig ID once. Implemented today:
+
+- rig credential validation, `0600` storage, replacement and forget;
+- GPP/1 WebSocket client: hello/welcome, version and capability negotiation, heartbeat,
+  reconnect, resume, epoch/job/difficulty, share submission, verdicts, credit snapshots and
+  hashrate reports;
+- verified `glyph-task-v1` artifact download by content hash and the ANN/scorer worker over the
+  ABI v2 shared library;
+- live dashboard, mining and ANN pages, a read-only payouts page backed by the pool's
+  `GET /v1/rig/ledger` snapshot, a live status bar, settings/update UI, pause/reconnect controls,
+  and the checksum-verified installer/updater.
+
+Remaining gaps:
+
+- `src/components/progress` and `src/components/sparkline` are reserved directories with no
+  implementation;
+- no release tag has been published from this checkout, although the release workflow exists.
 
 ## Purpose
 
@@ -77,7 +92,7 @@ bun install            # install dependencies, commit bun.lock
 bun run dev            # run the TUI with watch mode
 bun run start          # run the TUI
 bun run typecheck      # tsc --noEmit
-bun run test           # vitest
+bun run test           # test suite
 bun run lint           # biome check
 bun run format         # biome check --write
 bun run build:linux-x64
@@ -107,10 +122,12 @@ defaults.
 | `GLYPH_POOL_WS_URL` | `wss://api.pool.glyphq.org` | GPP/1 WebSocket origin |
 | `GLYPH_SCORER_PATH` | bundled | Explicit scorer shared-library path override |
 | `GLYPH_SCORER_LIB` | unset | Authoritative scorer library override (no fallback) |
+| `GLYPH_SCORER_DEVICE` | `cpu` | `cpu`, `gpu`, or `auto`; GPU/auto fail closed until a GPU kernel ships |
 | `GLYPH_RIG_ID` | unset | Secret Rig ID credential |
 | `GLYPH_MINER_CHANNEL` | `stable` | `stable`, `beta`, or `nightly` |
 | `GLYPH_MINER_AUTO_UPDATE` | `notify` | `notify` or `off` |
 | `GLYPH_MINER_MANIFEST_URL` | channel default | Override the release manifest URL |
+| `GLYPH_MINER_RELEASES_BASE_URL` | GitHub Releases | Override the release base for manifests and the installer |
 | `GLYPH_MINER_INSTALL_PATH` | compiled path | Override the self-update target |
 
 Passwords, Rig IDs, and resume tokens never belong in `.env`, the TOML file, or CLI
@@ -125,17 +142,18 @@ checksum, ABI, or download failure leaves the installed pair untouched; the prev
 is available through `glyph-miner update --rollback`. Startup checks are notify-only.
 
 See [`docs/RELEASE.md`](docs/RELEASE.md) for channels, the manifest schema, the release
-workflow, and pinned rollback.
+workflow, and pinned rollback. The workflow is implemented; no release tag exists yet.
 
 ## Protocol and scoring boundaries
 
 - No npm protocol package exists or is used. GPP/1 codecs and schemas live in
   `src/lib/protocol`, derived from the canonical spec and conformance fixtures in the
   `protocol` repository.
-- Every accepted share is re-scored by the pool; the provider verdict is authoritative for
+- Every submitted share is re-scored by the pool; the provider verdict is authoritative for
   credit. The local score is advisory and diagnostic.
-- Task artifacts are fetched out of band over HTTPS/R2 by SHA-256 content address and
-  verified before use. They are never inlined into job frames.
+- Task artifacts are fetched out of band over HTTPS by SHA-256 content address and verified before
+  use. The current pool serves them from Postgres via `GET /v1/tasks/:sha256`; R2 is a target.
+  They are never inlined into job frames.
 - The miner never contacts the provider or a Qubic node directly. All mining lifecycle
   traffic goes through the pool.
 
@@ -157,12 +175,16 @@ miner/
 ├── install.sh          # no-sudo, checksum-verified installer
 ├── src/
 │   ├── pages/          # rig prompt, dashboard, mining, ann, payouts, settings
-│   ├── components/     # header, nav, status-bar, progress, sparkline, ann-canvas,
-│   │                   # keymap, modal, update banner
+│   ├── components/     # header, nav, status-bar, ann-canvas, keymap, modal,
+│   │                   # rule, update banner; progress/ and sparkline/ are reserved
 │   ├── lib/
 │   │   ├── rig/        # Rig ID validation, 0600 storage, manager
+│   │   ├── mining/     # session runtime, controller/state, nonce loop, share queue
+│   │   ├── protocol/   # GPP/1 client, codec, messages, artifact, task
+│   │   ├── scorer/     # FFI ABI, rating, worker protocol and worker
 │   │   ├── update/     # manifest, channels, semver, checksum, atomic replace
-│   │   ├── api/, protocol/, config/, store/, format/
+│   │   ├── api/        # placeholder; the miner uses GPP/1, not a REST client
+│   │   ├── config/, store/, format/
 │   │   └── version.ts  # package.json is the version source
 │   └── theme/          # palette, glyphs, layout tokens
 ├── test/               # config, rig credential, release/update tests

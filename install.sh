@@ -7,7 +7,8 @@ set -eu
 
 CHANNEL="stable"
 VERSION=""
-PREFIX="${PREFIX:-$HOME/.local/bin}"
+PREFIX="${PREFIX:-}"
+PREFIX_SET=0
 DRY_RUN=0
 ROLLBACK=0
 BASE_URL="${GLYPH_MINER_RELEASES_BASE_URL:-https://github.com/glyph-pool/miner/releases}"
@@ -84,10 +85,12 @@ while [ "$#" -gt 0 ]; do
     --prefix)
       [ "$#" -ge 2 ] || die "--prefix requires a value"
       PREFIX="$2"
+      PREFIX_SET=1
       shift 2
       ;;
     --prefix=*)
       PREFIX="${1#*=}"
+      PREFIX_SET=1
       shift
       ;;
     --dry-run)
@@ -117,15 +120,27 @@ case "$CHANNEL" in
   *) die "unsupported channel: $CHANNEL (use stable, beta, or nightly)" ;;
 esac
 
-[ -n "$PREFIX" ] || die "--prefix must not be empty"
+while [ "${BASE_URL%/}" != "$BASE_URL" ]; do
+  BASE_URL="${BASE_URL%/}"
+done
+[ -n "$BASE_URL" ] || die "GLYPH_MINER_RELEASES_BASE_URL must not be empty"
+
+if [ "$PREFIX_SET" -eq 1 ] && [ -z "$PREFIX" ]; then
+  die "--prefix must not be empty"
+fi
+if [ -z "$PREFIX" ]; then
+  [ -n "${HOME:-}" ] || die "HOME is not set; pass --prefix"
+  PREFIX="$HOME/.local/bin"
+fi
 
 if [ -n "$VERSION" ]; then
   VERSION="${VERSION#v}"
   case "$VERSION" in
     *[!0-9A-Za-z.+-]*) die "invalid version: $VERSION" ;;
-    [0-9]*.[0-9]*.[0-9]*) ;;
-    *) die "version must look like 0.1.0 or 0.1.0-beta.1" ;;
   esac
+  printf '%s\n' "$VERSION" | grep -Eq \
+    '^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-((0|[1-9][0-9]*|[0-9A-Za-z-]*[A-Za-z-][0-9A-Za-z-]*)(\.(0|[1-9][0-9]*|[0-9A-Za-z-]*[A-Za-z-][0-9A-Za-z-]*))*))?(\+([0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*))?$' \
+    || die "version must be a semantic version like 0.1.0 or 0.1.0-beta.1: $VERSION"
 fi
 
 OS="$(uname -s)"
@@ -175,10 +190,16 @@ SUMS_URL="$RELEASE_URL/SHA256SUMS"
 
 if [ -n "${XDG_CACHE_HOME:-}" ] && [ "${XDG_CACHE_HOME#/}" != "$XDG_CACHE_HOME" ]; then
   CACHE_ROOT="$XDG_CACHE_HOME"
-else
+elif [ -n "${HOME:-}" ]; then
   CACHE_ROOT="$HOME/.cache"
+else
+  CACHE_ROOT=""
 fi
-CACHE_LIBRARY="$CACHE_ROOT/glyph-pool/scorer/$LIBRARY_LOCAL"
+if [ -n "$CACHE_ROOT" ]; then
+  CACHE_LIBRARY="$CACHE_ROOT/glyph-pool/scorer/$LIBRARY_LOCAL"
+else
+  CACHE_LIBRARY="(HOME is not set)"
+fi
 
 if [ "$ROLLBACK" -eq 1 ]; then
   if [ "$DRY_RUN" -eq 1 ]; then
@@ -312,6 +333,26 @@ if ! mv -f "$LIBRARY_STAGE" "$LIBRARY_DESTINATION"; then
 fi
 LIBRARY_STAGE=""
 
+REPORTED="$("$DESTINATION" --version 2>/dev/null || true)"
+if [ -n "$VERSION" ] && [ "$REPORTED" != "glyph-miner $VERSION" ]; then
+  if [ -f "$BINARY_ROLLBACK" ]; then
+    cp -p "$BINARY_ROLLBACK" "$DESTINATION" || true
+  else
+    rm -f "$DESTINATION"
+  fi
+  if [ -f "$LIBRARY_ROLLBACK" ]; then
+    cp -p "$LIBRARY_ROLLBACK" "$LIBRARY_DESTINATION" || true
+  else
+    rm -f "$LIBRARY_DESTINATION"
+  fi
+  if [ -f "$BINARY_ROLLBACK" ] || [ -f "$LIBRARY_ROLLBACK" ]; then
+    outcome="previous install restored"
+  else
+    outcome="removed the failed install"
+  fi
+  die "installed binary reported '${REPORTED:-nothing}' (expected glyph-miner $VERSION); $outcome"
+fi
+
 printf 'installed glyph-miner %s\n' "$VERSION_LABEL"
 printf '  binary  %s (mode %s)\n' "$DESTINATION" "$BINARY_MODE"
 printf '  library %s (mode %s)\n' "$LIBRARY_DESTINATION" "$LIBRARY_MODE"
@@ -319,9 +360,10 @@ printf '  sha256  %s\n' "$BINARY_SHA"
 printf '  sha256  %s\n' "$LIBRARY_SHA"
 printf '  source  %s\n' "$RELEASE_URL"
 printf '  cache   %s\n' "$CACHE_LIBRARY"
-REPORTED="$("$DESTINATION" --version 2>/dev/null || true)"
 if [ -n "$REPORTED" ]; then
   printf '  version %s\n' "$REPORTED"
+elif [ -z "$VERSION" ]; then
+  printf '  warning installed binary did not report a version\n'
 fi
 
 case ":$PATH:" in

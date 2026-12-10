@@ -39,6 +39,10 @@ export const MESSAGE_TYPES = [
 
 export type GppMessageType = (typeof MESSAGE_TYPES)[number];
 
+/** Accounting modes a miner may request for its authenticated rig. */
+export const ACCOUNTING_MODES = ["solo", "pplns"] as const;
+export type AccountingMode = (typeof ACCOUNTING_MODES)[number];
+
 export const EPOCH_PHASES = ["open", "mining", "closing", "closed"] as const;
 
 const messageTypeSet: Record<string, true> = Object.fromEntries(
@@ -360,6 +364,7 @@ export const HelloPayload = z
         (value) => value.rigToken !== undefined || value.bearer !== undefined,
         "auth must carry a rig token",
       ),
+    accountingMode: z.enum(ACCOUNTING_MODES).optional(),
     resume: z
       .object({ token: z.string().min(1).max(512) })
       .loose()

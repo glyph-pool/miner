@@ -1,5 +1,6 @@
 import type { AnnTreePayload, GppState, JobSnapshot } from "../protocol";
 import type { GppError } from "../protocol/errors";
+import type { DeviceMode } from "../scorer/device";
 
 export type ArtifactState = "none" | "fetching" | "verified" | "error";
 export type ScorerState = "idle" | "loading" | "ready" | "unavailable";
@@ -9,6 +10,19 @@ export interface MiningError {
   at: number;
   code: string;
   message: string;
+  /** Bounded, non-secret diagnostic fields such as artifact short hashes. */
+  detail?: Record<string, string | number | boolean>;
+}
+
+export interface VerdictView {
+  at: number;
+  shareId: string;
+  status: string;
+  stage: string;
+  final: boolean;
+  reasonCode: string | null;
+  score: string | null;
+  credit: string | null;
 }
 
 export interface ArtifactView {
@@ -27,6 +41,10 @@ export interface ScorerView {
   abiVersion: number | null;
   backend: string | null;
   featureMask: number | null;
+  /** Configured device mode: cpu, gpu, or auto. */
+  device: DeviceMode;
+  /** Device mask advertised by the loaded scorer; null until loaded/reported. */
+  capabilities: number | null;
   error: MiningError | null;
 }
 
@@ -60,6 +78,11 @@ export interface SharesView {
   rejected: number;
   stale: number;
   providerPending: number;
+  duplicates: number;
+  dropped: number;
+  lastDropReason: string | null;
+  queueFull: boolean;
+  verdicts: VerdictView[];
   lastVerdict: {
     shareId: string;
     status: string;
@@ -110,6 +133,8 @@ export interface AnnView {
 
 export interface MiningView {
   rigConfigured: boolean;
+  /** Device mode the session was configured with, echoed for every page. */
+  device: DeviceMode;
   rigLabel: string;
   connection: GppState;
   endpoint: string;
@@ -117,8 +142,17 @@ export interface MiningView {
   capabilities: string[];
   serverOffsetMs: number | null;
   rttMs: number | null;
+  maxInflightShares: number | null;
   reconnecting: boolean;
   nextRetryAt: number | null;
+  paused: boolean;
+  /** Last local runtime update; null until the first event. */
+  updatedAt: number | null;
+  /** Wall clock of the first ready transition in this process, if any. */
+  connectedSince: number | null;
+  resumeAvailable: boolean;
+  /** Last hashrate actually reported to the pool; never estimated for display. */
+  hashrate: { sampledAt: number; windowMs: number; hashesPerSecond: string } | null;
   epoch: EpochView | null;
   job: JobView | null;
   artifact: ArtifactView;
@@ -135,6 +169,25 @@ export interface MiningView {
   errors: MiningError[];
 }
 
+export function connectionLabel(state: GppState): string {
+  switch (state) {
+    case "ready":
+      return "* live";
+    case "degraded":
+      return "! degraded";
+    case "closed":
+      return "x offline";
+    case "idle":
+      return "? unknown";
+    case "connecting":
+      return "~ resolving";
+    case "handshaking":
+      return "~ handshake";
+    case "unassigned":
+      return "~ syncing";
+  }
+}
+
 export function emptyArtifact(): ArtifactView {
   return {
     state: "none",
@@ -146,7 +199,7 @@ export function emptyArtifact(): ArtifactView {
   };
 }
 
-export function emptyScorer(): ScorerView {
+export function emptyScorer(device: DeviceMode = "cpu"): ScorerView {
   return {
     state: "idle",
     version: null,
@@ -154,6 +207,8 @@ export function emptyScorer(): ScorerView {
     abiVersion: null,
     backend: null,
     featureMask: null,
+    device,
+    capabilities: null,
     error: null,
   };
 }
@@ -180,6 +235,11 @@ export function emptyShares(): SharesView {
     rejected: 0,
     stale: 0,
     providerPending: 0,
+    duplicates: 0,
+    dropped: 0,
+    lastDropReason: null,
+    queueFull: false,
+    verdicts: [],
     lastVerdict: null,
   };
 }
@@ -188,9 +248,12 @@ export function initialMiningView(options: {
   rigConfigured: boolean;
   rigLabel: string;
   endpoint: string;
+  device?: DeviceMode;
 }): MiningView {
+  const device = options.device ?? "cpu";
   return {
     rigConfigured: options.rigConfigured,
+    device,
     rigLabel: options.rigLabel,
     connection: "idle",
     endpoint: options.endpoint,
@@ -198,12 +261,18 @@ export function initialMiningView(options: {
     capabilities: [],
     serverOffsetMs: null,
     rttMs: null,
+    maxInflightShares: null,
     reconnecting: false,
     nextRetryAt: null,
+    paused: false,
+    updatedAt: null,
+    connectedSince: null,
+    resumeAvailable: false,
+    hashrate: null,
     epoch: null,
     job: null,
     artifact: emptyArtifact(),
-    scorer: emptyScorer(),
+    scorer: emptyScorer(device),
     worker: emptyWorker(),
     shares: emptyShares(),
     credit: null,
@@ -235,5 +304,11 @@ export function jobView(job: JobSnapshot, parentShift: number | null): JobView {
 }
 
 export function errorView(error: GppError, now: number): MiningError {
-  return { at: now, code: error.code, message: error.message };
+  const detail = error.detail;
+  return {
+    at: now,
+    code: error.code,
+    message: error.message,
+    ...(Object.keys(detail).length === 0 ? {} : { detail: { ...detail } }),
+  };
 }

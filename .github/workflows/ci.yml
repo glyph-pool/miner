@@ -14,11 +14,39 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  workflows:
+    name: workflows
+    uses: glyph-pool/.github/.github/workflows/workflow-lint.yml@main
+
   ci:
-    uses: glyph-pool/.github/.github/workflows/ci-bun.yml@main
-    with:
-      working-directory: .
-      run-build: false
-      # The reusable workflow runs `bun test` directly; the scaffold has no test files,
-      # so tests re-enable when the protocol/scorer test suites land.
-      run-test: false
+    name: bun
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      PROTOCOL_FIXTURES: ${{ github.workspace }}/protocol/fixtures
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Checkout protocol fixtures
+        uses: actions/checkout@v4
+        with:
+          repository: glyph-pool/protocol
+          path: protocol
+
+      - name: Set up Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.x
+
+      - name: Install
+        run: bun install --frozen-lockfile
+
+      - name: Lint
+        run: bun run lint
+
+      - name: Typecheck
+        run: bun run typecheck
+
+      - name: Test
+        run: bun run test

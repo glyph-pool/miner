@@ -6,7 +6,9 @@ native `libglyph_scorer` shared library with `bun:ffi` and calls the C ABI docum
 scoring protocol between processes.
 
 The ABI version is **2**. The library is CPU-only in this release; GPU is reserved and not
-advertised.
+advertised. The miner still models device choice explicitly (see
+[Device selection](#device-selection)) so a GPU build is a configuration change, not a
+silent behavior change.
 
 ## Bundled install layout
 
@@ -48,6 +50,59 @@ resolved path is shown in the Mining and Settings views. If every candidate fail
 does not start and the view shows `scorer.unavailable` with the attempted paths. The miner
 never fabricates a score or silently falls back to a different scoring implementation.
 
+## Device selection
+
+The miner's device mode is resolved like every other setting: `--device` on the command
+line, then `GLYPH_SCORER_DEVICE`, then `device` in `config.toml`, then the default `cpu`
+(see [`CONFIG.md`](CONFIG.md)). The worker passes the mode to the library instead of
+guessing from the host:
+
+| Mode | Requested mask | Today |
+| --- | --- | --- |
+| `cpu` | `GLYPH_SCORER_BACKEND_CPU` (`1`) | Selected and used |
+| `gpu` | `GLYPH_SCORER_BACKEND_GPU` (`2`) | `scorer.backend_unavailable` |
+| `auto` | `CPU+GPU` (`3`) | `scorer.backend_unavailable` |
+
+After loading and ABI verification, the worker calls
+`glyph_scorer_select_backend(requested, &selected, error, error_len)` and requires a zero
+return before `glyph_scorer_init`. A negative return (today
+`GLYPH_SCORER_ERR_BACKEND_UNAVAILABLE = -13`) is reported as
+`scorer.backend_unavailable`; the run does not start and no CPU work is substituted. The
+Mining, Dashboard, and Settings views show the configured device, and the status bar shows
+it beside scorer health. The ready state also reports the library's
+`glyph_scorer_capabilities()` mask.
+
+`auto` is deliberately a CPU|GPU request, not "try GPU then quietly use CPU". In a CPU-only
+build that request fails closed, exactly like `gpu`. An operator who wants CPU work asks
+for `cpu`.
+
+### GPU kernel blocker
+
+No GPU scoring kernel exists in this repository. `glyph_scorer_capabilities()` returns
+`GLYPH_SCORER_BACKEND_CPU`, and `glyph_scorer_select_backend()` rejects any mask containing
+the GPU bit with `GLYPH_SCORER_ERR_BACKEND_UNAVAILABLE`. A GPU helper that is not bit-exact
+against the CPU paths must not be advertised.
+
+A future GPU backend must meet this contract before the miner will report it available:
+
+- **Hardware and driver:** an x86_64 or aarch64 host with a vendor-supported accelerator
+  and a working CUDA (or OpenCL) runtime/driver that the scorer library can initialize at
+  startup. A device that fails initialization is absent, not emulated.
+- **Toolchain:** an explicit opt-in build (`GLYPH_SCORER_ENABLE_GPU=ON`) linking a real
+  backend; the default build stays CPU-only and ships no GPU code.
+- **Correctness:** byte-exact `score`, `shift`, `ranking_key`, `parent_error`, and
+  `parent_shift` for every input, verified against the CPU scalar/AVX2/AVX-512 paths and the
+  pinned epoch-243 fixture. No tolerance and no fallback that fabricates a score.
+- **Failure semantics:** allocation, launch, and driver failures are typed negative scorer
+  codes; a failed walk is rejected, never scored as zero.
+- **Ownership and determinism:** caller-owned buffers at the ABI boundary, no retained host
+  pointers, no floating point or nondeterministic reductions in the scoring path.
+
+The interface is frozen in
+[`scorer/docs/GPU.md`](../../scorer/docs/GPU.md) and
+[`scorer/docs/FFI.md`](../../scorer/docs/FFI.md); the miner side needs no ABI change when
+that backend lands.
+
 ## Verification
 
 Before initializing a job the loader checks the loaded library:
@@ -56,9 +111,11 @@ Before initializing a job the loader checks the loaded library:
 - `glyph_scorer_cpu_backend()` must report `avx512`, `avx2`, or `scalar`; the selected
   backend and ABI are reported in the ready state and UI.
 - Required symbols `glyph_scorer_version`, `glyph_scorer_init`,
-  `glyph_score_with_parent` (or the root-only `glyph_score` fallback), and
+  `glyph_score_with_parent` (or the legacy `glyph_score` root fallback), and
   `glyph_scorer_shutdown` must exist.
 - `glyph_scorer_cpu_feature_mask()` is reported when present; it is diagnostic only.
+- For a configured `gpu` or `auto` device, `glyph_scorer_select_backend()` must accept the
+  requested mask. A CPU-only library rejects it with `scorer.backend_unavailable`.
 
 The version string is printed as shipped, e.g. `glyph-scorer 0.1.0+g9f2c1a0b7d4e`. The
 scorer release manifest records the same version, git SHA, ABI, and CPU dispatch note; the
@@ -85,6 +142,8 @@ release contract.
 ## Failure behavior
 
 - Missing library: `scorer.unavailable`; mining pauses.
+- Requested GPU or auto device on a CPU-only library: `scorer.backend_unavailable`; mining
+  does not start and the view shows the configured device and error message.
 - ABI mismatch: `scorer.abi_mismatch`; mining pauses and the offending path is shown.
 - Initialization or scoring failure: `scorer.init_failed` / a mapped negative scorer code;
   the worker reports it and stops the run.

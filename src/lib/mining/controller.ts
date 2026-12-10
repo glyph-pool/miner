@@ -12,15 +12,16 @@ import {
   type WebSocketFactory,
 } from "../protocol/client";
 import { GppError } from "../protocol/errors";
-import type { JobPayload, VerdictPayload } from "../protocol/messages";
+import type { AccountingMode, JobPayload, VerdictPayload } from "../protocol/messages";
 import { type DecodedTaskArtifact, decodeTaskArtifact, TASK_WINDOW_WIDTH } from "../protocol/task";
 import { maskRigId } from "../rig/credentials";
 import { scorerLibraryCandidates } from "../scorer/abi";
+import type { DeviceMode } from "../scorer/device";
 import type { ScorerWorkerInbound, ScorerWorkerOutbound } from "../scorer/worker-protocol";
+import { defaultShareStatePath, ShareQueueStore } from "./share-queue";
 import {
   emptyArtifact,
   emptyScorer,
-  emptyShares,
   emptyWorker,
   errorView,
   initialMiningView,
@@ -43,7 +44,11 @@ export type MiningViewListener = (view: MiningView) => void;
 export interface MiningRuntimeOptions {
   wsUrl: string;
   rigId: string;
+  /** Requested rig accounting mode; omitted leaves the pool's setting untouched. */
+  accountingMode?: AccountingMode;
   scorerPath: string;
+  /** Device mode: cpu (default), gpu, or auto. GPU requests fail closed. */
+  device?: DeviceMode;
   /** Compiled executable path; defaults to process.execPath. */
   execPath?: string;
   /** Home directory for the XDG scorer cache; defaults to the OS home. */
@@ -54,6 +59,8 @@ export interface MiningRuntimeOptions {
   env?: Record<string, string | undefined>;
   fetchImpl?: FetchLike;
   cacheDir?: string;
+  /** Persisted unresolved-share path; null disables persistence (tests/embedders). */
+  shareStatePath?: string | null;
   workerFactory?: MiningWorkerFactory;
   webSocketFactory?: WebSocketFactory;
   reconnectBaseMs?: number;
@@ -66,7 +73,9 @@ export interface MiningRuntime {
   start(): void;
   stop(): void;
   reconnect(): void;
+  refresh(): boolean;
   retryScorer(): void;
+  setPaused(paused: boolean): void;
 }
 
 const MAX_ERRORS = 20;
@@ -110,8 +119,10 @@ export class MiningSession implements MiningRuntime {
   private readonly workerFactory: MiningWorkerFactory;
   private readonly scorerLibraryPath: string;
   private readonly scorerLibraryPaths: string[];
+  private readonly device: DeviceMode;
   private readonly fetchImpl: FetchLike | undefined;
   private readonly cacheDir: string | undefined;
+  private readonly shareStore: ShareQueueStore | null;
   private readonly now: () => number;
   private readonly listeners = new Set<MiningViewListener>();
 
@@ -128,6 +139,8 @@ export class MiningSession implements MiningRuntime {
   private workerGeneration = 0;
   private jobGeneration = 0;
   private deadlineTimer: ReturnType<typeof setTimeout> | null = null;
+  private hashrateTimer: ReturnType<typeof setInterval> | null = null;
+  private hashrateBaseline: { attempts: number; at: number } | null = null;
   private retireTimers = new Set<ReturnType<typeof setTimeout>>();
   private readonly verdicts = new Map<string, VerdictPayload>();
 
@@ -140,13 +153,20 @@ export class MiningSession implements MiningRuntime {
       home: options.home ?? homedir(),
     });
     this.scorerLibraryPath = this.scorerLibraryPaths[0] ?? "";
+    this.device = options.device ?? "cpu";
     this.fetchImpl = options.fetchImpl;
     this.cacheDir = options.cacheDir;
     this.now = options.now ?? Date.now;
+    const shareStatePath =
+      options.shareStatePath === null
+        ? null
+        : (options.shareStatePath ?? defaultShareStatePath(env, options.home ?? homedir()));
+    this.shareStore = shareStatePath === null ? null : new ShareQueueStore(shareStatePath);
     this.view = initialMiningView({
       rigConfigured: options.rigId.trim().length > 0,
       rigLabel: maskRigId(options.rigId.trim()),
       endpoint: gppEndpoint(options.wsUrl),
+      device: this.device,
     });
 
     const rigId = options.rigId.trim();
@@ -162,6 +182,7 @@ export class MiningSession implements MiningRuntime {
       this.client = new GppClient({
         wsUrl: options.wsUrl,
         rigId,
+        ...(options.accountingMode === undefined ? {} : { accountingMode: options.accountingMode }),
         ...(options.clientVersion === undefined ? {} : { clientVersion: options.clientVersion }),
         ...(options.webSocketFactory === undefined
           ? {}
@@ -169,6 +190,7 @@ export class MiningSession implements MiningRuntime {
         ...(options.reconnectBaseMs === undefined
           ? {}
           : { reconnectBaseMs: options.reconnectBaseMs }),
+        ...(this.shareStore === null ? {} : { shareStore: this.shareStore }),
         now: this.now,
       });
       this.client.subscribe((event) => this.applyClientEvent(event));
@@ -200,25 +222,44 @@ export class MiningSession implements MiningRuntime {
   }
 
   private patch(changes: Partial<MiningView>): void {
-    this.view = { ...this.view, ...changes };
+    this.view = { ...this.view, ...changes, updatedAt: this.now() };
     this.publish();
   }
 
   private patchSync(): void {
     if (this.client === null) return;
     const snapshot = this.client.snapshot;
+    const connectedSince =
+      snapshot.state === "closed"
+        ? null
+        : (this.view.connectedSince ??
+          (snapshot.state === "ready" || snapshot.state === "unassigned" ? this.now() : null));
     this.patch({
       connection: snapshot.state,
       sessionId: snapshot.sessionId,
       capabilities: snapshot.capabilities,
       serverOffsetMs: snapshot.serverOffsetMs,
       rttMs: snapshot.rttMs,
+      maxInflightShares: snapshot.maxInflightShares,
       reconnecting: snapshot.reconnecting,
       nextRetryAt: snapshot.nextRetryAt,
+      resumeAvailable: snapshot.resumeAvailable,
+      connectedSince,
+      ...(snapshot.epoch === null
+        ? {}
+        : {
+            epoch: {
+              epoch: snapshot.epoch.epoch,
+              phase: snapshot.epoch.phase,
+              startsAt: snapshot.epoch.startsAt,
+              endsAt: snapshot.epoch.endsAt,
+            },
+          }),
       shares: {
         ...this.view.shares,
         inflight: snapshot.inflightShares,
         queued: snapshot.queuedShares,
+        queueFull: snapshot.inflightShares + snapshot.queuedShares >= snapshot.maxQueuedShares,
       },
       ...(snapshot.credit === null
         ? {}
@@ -246,6 +287,7 @@ export class MiningSession implements MiningRuntime {
     }
     this.client.start();
     this.patchSync();
+    this.startHashrateSampler();
   }
 
   stop(): void {
@@ -253,6 +295,9 @@ export class MiningSession implements MiningRuntime {
     this.jobGeneration += 1;
     clearTimeout(this.deadlineTimer as unknown as number);
     this.deadlineTimer = null;
+    if (this.hashrateTimer !== null) clearInterval(this.hashrateTimer as unknown as number);
+    this.hashrateTimer = null;
+    this.hashrateBaseline = null;
     for (const timer of this.retireTimers) clearTimeout(timer as unknown as number);
     this.retireTimers.clear();
     this.terminateWorker();
@@ -264,7 +309,64 @@ export class MiningSession implements MiningRuntime {
     this.client?.reconnect();
   }
 
+  refresh(): boolean {
+    return this.client?.refresh() ?? false;
+  }
+
+  setPaused(paused: boolean): void {
+    if (this.view.paused === paused) return;
+    this.patch({ paused });
+    if (paused) {
+      this.stopWorker("paused by user");
+    } else {
+      this.retryScorer();
+    }
+  }
+
+  /**
+   * Reports the measured worker attempt rate when the pool granted hashrate
+   * messages. The value is a real rate over the elapsed window, never a model
+   * or a placeholder; no sample is reported when the worker made no progress.
+   */
+  private startHashrateSampler(): void {
+    if (this.hashrateTimer !== null) return;
+    this.hashrateBaseline = null;
+    this.hashrateTimer = setInterval(() => {
+      if (this.stopped || this.client === null) return;
+      if (!this.client.snapshot.capabilities.includes("gpp/hashrate-1")) return;
+      if (this.client.snapshot.state !== "ready") return;
+      if (this.view.worker.state !== "running") return;
+      const sampleAt = this.now();
+      const attempts = this.view.worker.attempts;
+      const baseline = this.hashrateBaseline;
+      if (baseline === null) {
+        this.hashrateBaseline = { attempts, at: sampleAt };
+        return;
+      }
+      const elapsed = sampleAt - baseline.at;
+      const delta = attempts - baseline.attempts;
+      if (elapsed < 1000 || delta <= 0) {
+        if (elapsed >= 1000) this.hashrateBaseline = { attempts, at: sampleAt };
+        return;
+      }
+      const windowMs = Math.min(3_600_000, elapsed);
+      const perSecond = (delta / (elapsed / 1000)).toFixed(1);
+      try {
+        this.client.reportHashrate({ sampledAt: sampleAt, windowMs, hashesPerSecond: perSecond });
+        this.hashrateBaseline = { attempts, at: sampleAt };
+        this.patch({
+          hashrate: { sampledAt: sampleAt, windowMs, hashesPerSecond: perSecond },
+        });
+      } catch (error) {
+        if (error instanceof GppError) this.appendError(error);
+      }
+    }, 5000);
+  }
+
   retryScorer(): void {
+    if (this.stopped || this.view.paused) return;
+    if (this.view.connection !== "ready") return;
+    if (this.view.epoch !== null && this.view.epoch.phase !== "mining") return;
     if (this.currentJob === null || this.decodedTask === null) return;
     if (this.currentJob.payload.deadline <= this.now()) return;
     if (this.currentParentShift === null || this.decodedTask.miningSeed === null) return;
@@ -337,6 +439,16 @@ export class MiningSession implements MiningRuntime {
       case "latency":
         this.patch({ rttMs: event.rttMs, serverOffsetMs: event.offsetMs });
         return;
+      case "shares_dropped":
+        if (event.shareIds.length === 0) return;
+        this.patch({
+          shares: {
+            ...this.view.shares,
+            dropped: this.view.shares.dropped + event.shareIds.length,
+            lastDropReason: event.reason,
+          },
+        });
+        return;
       case "state":
         this.patchSync();
         if (event.state === "degraded" || event.state === "closed") {
@@ -361,6 +473,11 @@ export class MiningSession implements MiningRuntime {
     const previous = this.verdicts.get(payload.shareId);
     if (previous?.final === true) return;
     this.verdicts.set(payload.shareId, payload);
+    while (this.verdicts.size > 512) {
+      const oldest = this.verdicts.keys().next();
+      if (oldest.done === true) break;
+      this.verdicts.delete(oldest.value);
+    }
     let accepted = 0;
     let rejected = 0;
     let stale = 0;
@@ -373,15 +490,29 @@ export class MiningSession implements MiningRuntime {
       else stale += 1;
     }
     const shares = this.client?.snapshot;
+    const entry = {
+      at: this.now(),
+      shareId: payload.shareId,
+      status: payload.status,
+      stage: payload.stage,
+      final: payload.final,
+      reasonCode: payload.reasonCode ?? null,
+      score: payload.score ?? null,
+      credit: payload.credit ?? null,
+    };
+    const queueFull = this.view.shares.queueFull;
     this.patch({
       shares: {
-        submitted: this.view.shares.submitted,
+        ...this.view.shares,
         inflight: shares?.inflightShares ?? 0,
         queued: shares?.queuedShares ?? 0,
+        queueFull: false,
         accepted,
         rejected,
         stale,
         providerPending,
+        duplicates: this.view.shares.duplicates + (payload.duplicate ? 1 : 0),
+        verdicts: [entry, ...this.view.shares.verdicts].slice(0, 50),
         lastVerdict: {
           shareId: payload.shareId,
           status: payload.status,
@@ -393,6 +524,7 @@ export class MiningSession implements MiningRuntime {
         },
       },
     });
+    if (queueFull && !this.view.paused) this.retryScorer();
   }
 
   private async acceptJob(job: { payload: JobPayload; extensions: JobExtensions }): Promise<void> {
@@ -403,16 +535,20 @@ export class MiningSession implements MiningRuntime {
     this.currentParentIsRoot = parentRating?.root ?? false;
     this.decodedTask = null;
     this.nextNumericNonce = BigInt(job.payload.nonce.min);
-    this.verdicts.clear();
     this.jobGeneration += 1;
     const generation = this.jobGeneration;
     const jobViewValue = jobView(job, this.currentParentShift);
     this.patch({
       job: jobViewValue,
       artifact: { ...emptyArtifact(), state: "fetching" },
-      scorer: { ...emptyScorer(), libraryPath: this.scorerLibraryPath },
+      scorer: { ...emptyScorer(this.device), libraryPath: this.scorerLibraryPath },
       worker: emptyWorker(),
-      shares: emptyShares(),
+      shares: {
+        ...this.view.shares,
+        inflight: 0,
+        queued: 0,
+        queueFull: false,
+      },
       ann: {
         state: "ready",
         tree: job.extensions.tree,
@@ -442,6 +578,10 @@ export class MiningSession implements MiningRuntime {
               category: "artifact",
               retryable: true,
             });
+      if (this.isFatalArtifact(failure)) {
+        this.dropUnusableJob(failure);
+        return;
+      }
       this.appendError(failure);
       this.patch({
         artifact: {
@@ -470,6 +610,10 @@ export class MiningSession implements MiningRuntime {
                 category: "artifact",
               },
             );
+      if (this.isFatalArtifact(failure)) {
+        this.dropUnusableJob(failure, verified.fromCache);
+        return;
+      }
       this.appendError(failure);
       this.patch({
         artifact: {
@@ -491,6 +635,10 @@ export class MiningSession implements MiningRuntime {
         `the task carries ${decoded.targets.length} targets but shift limit ${shiftLimit} requires ${TASK_WINDOW_WIDTH + shiftLimit}`,
         { category: "artifact" },
       );
+      if (this.isFatalArtifact(failure)) {
+        this.dropUnusableJob(failure, verified.fromCache);
+        return;
+      }
       this.appendError(failure);
       this.patch({
         artifact: {
@@ -564,6 +712,12 @@ export class MiningSession implements MiningRuntime {
       });
       return;
     }
+    if (job.payload.deadline <= this.now()) {
+      this.patch({
+        worker: { ...emptyWorker(), state: "stopped", stopReason: "job deadline passed" },
+      });
+      return;
+    }
     this.startWorker(
       job,
       decoded,
@@ -572,6 +726,38 @@ export class MiningSession implements MiningRuntime {
       this.currentParentShift,
       this.currentParentIsRoot,
     );
+  }
+
+  private isFatalArtifact(failure: GppError): boolean {
+    return (
+      failure.code === "artifact.hash_mismatch" ||
+      failure.code === "artifact.invalid" ||
+      failure.code === "artifact.targets_length" ||
+      failure.code === "artifact.size_mismatch"
+    );
+  }
+
+  /**
+   * Verifies-and-drops: an artifact that cannot be trusted never starts a
+   * scorer. The job is released locally and the UI keeps the typed error; the
+   * pool may announce a replacement job.
+   */
+  private dropUnusableJob(failure: GppError, fromCache = false): void {
+    this.stopWorker("artifact rejected");
+    this.currentJob = null;
+    this.decodedTask = null;
+    this.currentParentShift = null;
+    this.currentParentIsRoot = false;
+    this.nextNumericNonce = null;
+    this.jobGeneration += 1;
+    this.appendError(failure);
+    const error = errorView(failure, this.now());
+    this.patch({
+      job: null,
+      artifact: { ...emptyArtifact(), state: "error", fromCache, error },
+      ann: { state: "none", tree: null, root: null, annBytes: 0 },
+      worker: { ...emptyWorker(), state: "error", stopReason: "artifact rejected", error },
+    });
   }
 
   private startWorker(
@@ -583,7 +769,8 @@ export class MiningSession implements MiningRuntime {
     parentIsRoot: boolean,
   ): void {
     this.stopWorker("restart");
-    if (this.stopped || job.payload.deadline <= this.now()) return;
+    if (this.stopped || this.view.paused || job.payload.deadline <= this.now()) return;
+    this.hashrateBaseline = null;
     if (decoded.miningSeed === null) return;
     if (this.nextNumericNonce === null) return;
     this.workerGeneration += 1;
@@ -605,7 +792,11 @@ export class MiningSession implements MiningRuntime {
     }
     this.worker = worker;
     this.patch({
-      scorer: { ...emptyScorer(), libraryPath: this.scorerLibraryPath, state: "loading" },
+      scorer: {
+        ...emptyScorer(this.device),
+        libraryPath: this.scorerLibraryPath,
+        state: "loading",
+      },
     });
     this.patch({ worker: { ...emptyWorker(), state: "starting" } });
 
@@ -631,6 +822,7 @@ export class MiningSession implements MiningRuntime {
       type: "start",
       input: {
         libraryPaths: this.scorerLibraryPaths,
+        device: this.device,
         jobId: job.payload.jobId,
         miningSeed: decoded.miningSeed,
         targets: decoded.targets,
@@ -652,12 +844,14 @@ export class MiningSession implements MiningRuntime {
     const remaining = job.payload.deadline - this.now();
     if (remaining <= 0) {
       this.stopWorker("deadline");
+      this.client?.expireShares(job.payload.jobId, "deadline_passed");
       return;
     }
     this.deadlineTimer = setTimeout(
       () => {
         this.deadlineTimer = null;
         this.stopWorker("deadline");
+        this.client?.expireShares(job.payload.jobId, "deadline_passed");
       },
       Math.min(remaining, 0x7fff_ffff),
     );
@@ -682,6 +876,8 @@ export class MiningSession implements MiningRuntime {
             abiVersion: message.abiVersion,
             backend: message.backend,
             featureMask: message.featureMask,
+            device: message.device,
+            capabilities: message.capabilities,
             error: null,
           },
           worker: { ...this.view.worker, state: "running" },
@@ -698,6 +894,8 @@ export class MiningSession implements MiningRuntime {
             abiVersion: null,
             backend: null,
             featureMask: null,
+            device: this.device,
+            capabilities: null,
             error: errorView(failure, this.now()),
           },
           worker: {
@@ -764,7 +962,8 @@ export class MiningSession implements MiningRuntime {
   }
 
   private submitCandidate(message: Extract<ScorerWorkerOutbound, { type: "candidate" }>): void {
-    if (this.stopped || this.client === null || this.currentJob === null) return;
+    if (this.stopped || this.view.paused || this.client === null || this.currentJob === null)
+      return;
     if (this.view.connection !== "ready") return;
     try {
       this.client.submitShare({ nonce: message.nonce, solution: message.solution });
@@ -775,16 +974,22 @@ export class MiningSession implements MiningRuntime {
           submitted: this.view.shares.submitted + 1,
           inflight: shares.inflightShares,
           queued: shares.queuedShares,
+          queueFull: false,
         },
       });
     } catch (error) {
       if (error instanceof GppError) {
+        if (error.code === "pool.queue_full") {
+          this.patch({ shares: { ...this.view.shares, queueFull: true } });
+          this.stopWorker("queue full — submission paused");
+        }
         this.appendError(error);
       }
     }
   }
 
   private stopWorker(reason: string): void {
+    this.hashrateBaseline = null;
     clearTimeout(this.deadlineTimer as unknown as number);
     this.deadlineTimer = null;
     const worker = this.worker;
@@ -827,7 +1032,7 @@ export class MiningSession implements MiningRuntime {
     this.patch({
       job: null,
       artifact: emptyArtifact(),
-      scorer: emptyScorer(),
+      scorer: emptyScorer(this.device),
       worker: emptyWorker(),
       ann: { state: "none", tree: null, root: null, annBytes: 0 },
     });

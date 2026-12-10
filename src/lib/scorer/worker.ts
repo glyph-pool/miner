@@ -1,6 +1,7 @@
 import { generateNonce, nextNumericNonce } from "../mining/nonce";
 import { GppError } from "../protocol/errors";
 import { loadScorerLibrary, type ScorerLibrary, type ScorerScore } from "./abi";
+import { deviceRequestMask } from "./device";
 import { candidateBeatsBest, evaluateCandidate } from "./rating";
 import type {
   ScorerBest,
@@ -66,6 +67,21 @@ async function run(start: ScorerWorkerStart): Promise<void> {
     return;
   }
   library = loaded;
+  // Device selection is fail-closed: a gpu/auto request that the library does
+  // not advertise never falls back to CPU scoring.
+  try {
+    library.selectBackend(deviceRequestMask(input.device));
+  } catch (error) {
+    const failure = describe(error);
+    scope.postMessage({
+      type: "unavailable",
+      code: failure.code,
+      message: `${input.device} device requested: ${failure.message}`,
+    });
+    library.close();
+    running = false;
+    return;
+  }
   if (input.miningSeed.length !== 32) {
     scope.postMessage({
       type: "fatal",
@@ -93,6 +109,8 @@ async function run(start: ScorerWorkerStart): Promise<void> {
     abiVersion: library.abiVersion,
     backend: library.backend,
     featureMask: library.featureMask,
+    device: input.device,
+    capabilities: library.capabilities,
   });
 
   let threshold: bigint;

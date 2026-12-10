@@ -1,6 +1,8 @@
+import type { PendingShareRecord, ShareQueueStore } from "../mining/share-queue";
 import { describeClose, GppError, isTerminalClose } from "./errors";
 import { ulid, uuidv7 } from "./ids";
 import {
+  type AccountingMode,
   type AnnTreePayload,
   type ClosePayload,
   type CreditPayload,
@@ -61,6 +63,9 @@ export interface GppSnapshot {
   stats: StatsPayload | null;
   inflightShares: number;
   queuedShares: number;
+  maxInflightShares: number;
+  maxQueuedShares: number;
+  resumeAvailable: boolean;
   lastError: { code: string; message: string } | null;
   reconnecting: boolean;
   nextRetryAt: number | null;
@@ -77,6 +82,7 @@ export type GppClientEvent =
   | { type: "credit"; payload: CreditPayload }
   | { type: "stats"; payload: StatsPayload }
   | { type: "latency"; rttMs: number; offsetMs: number }
+  | { type: "shares_dropped"; shareIds: string[]; reason: string }
   | { type: "error"; error: GppError };
 
 export interface WebSocketLike {
@@ -97,6 +103,8 @@ export type WebSocketFactory = (url: string, protocols: string[]) => WebSocketLi
 export interface GppClientOptions {
   wsUrl: string;
   rigId: string;
+  /** Requested rig accounting mode; omitted leaves the pool's setting untouched. */
+  accountingMode?: AccountingMode;
   clientVersion?: string;
   platform?: "linux" | "macos" | "windows" | "other";
   arch?: "x86_64" | "aarch64" | "other";
@@ -106,6 +114,8 @@ export interface GppClientOptions {
   reconnectMaxMs?: number;
   random?: () => number;
   now?: () => number;
+  /** Persists unresolved shares before their frame is written. */
+  shareStore?: ShareQueueStore;
 }
 
 interface OutboxEntry {
@@ -115,6 +125,8 @@ interface OutboxEntry {
   bytes: Uint8Array;
   sent: boolean;
   messageSentAt: number | null;
+  envelopeTs: number;
+  attempts: number;
 }
 
 const DEFAULT_CAPABILITIES = [
@@ -127,6 +139,8 @@ const DEFAULT_CAPABILITIES = [
 
 const QUEUE_LIMIT = 4096;
 const HANDSHAKE_TIMEOUT_MS = 10_000;
+const MAX_BUFFERED_BYTES = 64 * 1024;
+const SEND_BUFFER_RETRY_MS = 50;
 
 function endpointFor(wsUrl: string): string {
   const base = wsUrl.replace(/\/+$/, "");
@@ -169,6 +183,7 @@ function sameJob(left: JobPayload, right: JobPayload): boolean {
 export class GppClient {
   private readonly endpoint: string;
   private readonly rigId: string;
+  private readonly accountingMode: AccountingMode | null;
   private readonly clientVersion: string;
   private readonly platform: "linux" | "macos" | "windows" | "other";
   private readonly arch: "x86_64" | "aarch64" | "other";
@@ -218,10 +233,13 @@ export class GppClient {
   private readonly queued: OutboxEntry[] = [];
   private readonly outbox = new Map<string, OutboxEntry>();
   private readonly messageIndex = new Map<string, string>();
+  private readonly shareStore: ShareQueueStore | null;
+  private queueRestored = false;
 
   constructor(options: GppClientOptions) {
     this.endpoint = endpointFor(options.wsUrl);
     this.rigId = options.rigId.trim();
+    this.accountingMode = options.accountingMode ?? null;
     this.clientVersion = options.clientVersion ?? "0.0.0";
     this.platform = options.platform ?? platformName();
     this.arch = options.arch ?? archName();
@@ -233,6 +251,7 @@ export class GppClient {
     this.reconnectMaxMs = options.reconnectMaxMs ?? 60_000;
     this.now = options.now ?? Date.now;
     this.random = options.random ?? Math.random;
+    this.shareStore = options.shareStore ?? null;
   }
 
   get snapshot(): GppSnapshot {
@@ -251,6 +270,9 @@ export class GppClient {
       stats: this.stats,
       inflightShares: this.inflightCount(),
       queuedShares: this.queued.length,
+      maxInflightShares: this.maxInflight,
+      maxQueuedShares: QUEUE_LIMIT,
+      resumeAvailable: this.resumeToken !== null,
       lastError: this.lastError,
       reconnecting: this.retryTimer !== null,
       nextRetryAt: this.nextRetryAt,
@@ -295,7 +317,68 @@ export class GppClient {
       return;
     }
     this.stopped = false;
+    this.restoreQueue();
     this.connect();
+  }
+
+  private restoreQueue(): void {
+    if (this.shareStore === null || this.queueRestored) return;
+    this.queueRestored = true;
+    let loaded: { records: PendingShareRecord[]; corrupt: boolean };
+    try {
+      loaded = this.shareStore.load();
+    } catch (error) {
+      this.lastError = {
+        code: "mining.queue_unreadable",
+        message: error instanceof Error ? error.message : String(error),
+      };
+      return;
+    }
+    if (loaded.corrupt) {
+      this.lastError = {
+        code: "mining.queue_corrupt",
+        message: "the persisted pending-share queue was discarded as unreadable",
+      };
+    }
+    for (const record of loaded.records) {
+      if (this.outbox.has(record.shareId)) continue;
+      const solution = new Uint8Array(Buffer.from(record.solution, "base64"));
+      if (solution.length !== 32) continue;
+      const payload: SharePayload = {
+        shareId: record.shareId,
+        jobId: record.jobId,
+        nonce: record.nonce,
+        solution,
+      };
+      const entry: OutboxEntry = {
+        shareId: record.shareId,
+        messageId: record.messageId,
+        payload,
+        bytes: encodeShare(payload, { id: record.messageId, ts: record.ts }),
+        sent: false,
+        messageSentAt: null,
+        envelopeTs: record.ts,
+        attempts: record.attempts,
+      };
+      this.messageIndex.set(entry.messageId, entry.shareId);
+      this.outbox.set(entry.shareId, entry);
+      this.queued.push(entry);
+    }
+  }
+
+  /** Re-measure latency without reconnecting; no job state is invented. */
+  refresh(): boolean {
+    if (this.stopped) return false;
+    if (this.state !== "ready" && this.state !== "unassigned") return false;
+    if (this.socket === null || this.socket.readyState !== 1) return false;
+    this.pingNonce += 1n;
+    this.pendingPings.set(this.pingNonce, this.now());
+    try {
+      this.sendEnvelope("ping", { nonce: this.pingNonce });
+      return true;
+    } catch {
+      return false;
+    }
   }
 
   stop(code = 1000, reason = "miner shutdown"): void {
@@ -332,6 +415,11 @@ export class GppClient {
         category: "pool",
       });
     }
+    if (this.epoch !== null && this.job.payload.epoch !== this.epoch.epoch) {
+      throw new GppError("pool.stale_job", "the active job belongs to a previous epoch", {
+        category: "pool",
+      });
+    }
     if (this.now() > this.job.payload.deadline + this.shareDeadlineGraceMs) {
       throw new GppError("pool.deadline_passed", "the job deadline has passed", {
         category: "pool",
@@ -358,7 +446,8 @@ export class GppClient {
       nonce: input.nonce,
       solution: new Uint8Array(input.solution),
     };
-    const bytes = encodeShare(payload, { id: envelopeId, ts: this.now() });
+    const envelopeTs = this.now();
+    const bytes = encodeShare(payload, { id: envelopeId, ts: envelopeTs });
     const entry: OutboxEntry = {
       shareId,
       messageId: envelopeId,
@@ -366,12 +455,38 @@ export class GppClient {
       bytes,
       sent: false,
       messageSentAt: null,
+      envelopeTs,
+      attempts: 0,
     };
+    this.persist(entry);
     this.messageIndex.set(envelopeId, shareId);
     this.outbox.set(shareId, entry);
     this.queued.push(entry);
     this.flushShares();
     return { shareId };
+  }
+
+  private persist(entry: OutboxEntry): void {
+    if (this.shareStore === null) return;
+    try {
+      this.shareStore.put({
+        shareId: entry.shareId,
+        messageId: entry.messageId,
+        jobId: entry.payload.jobId,
+        nonce: entry.payload.nonce,
+        solution: Buffer.from(entry.payload.solution).toString("base64"),
+        ts: entry.envelopeTs,
+        attempts: entry.attempts,
+      });
+    } catch (error) {
+      throw new GppError(
+        "mining.queue_persist",
+        error instanceof Error
+          ? `cannot persist the pending share: ${error.message}`
+          : "cannot persist the pending share",
+        { category: "mining", cause: error },
+      );
+    }
   }
 
   reportHashrate(payload: { sampledAt: number; windowMs: number; hashesPerSecond: string }): void {
@@ -391,8 +506,16 @@ export class GppClient {
     this.sendEnvelope("hashrate", payload);
   }
 
+  /** Drops unresolved shares for a job the miner can no longer serve. */
+  expireShares(jobId: string, reason: "deadline_passed" | "epoch_closed"): void {
+    this.dropShares((entry) => entry.payload.jobId === jobId, reason);
+  }
+
   private connect(): void {
     this.teardownSocket();
+    this.sessionId = null;
+    this.protocolVersion = null;
+    this.granted = [];
     this.setState("connecting");
     let socket: WebSocketLike;
     try {
@@ -474,7 +597,11 @@ export class GppClient {
         this.setState("closed");
         return;
       }
-      this.scheduleReconnect("transport.closed", 0, description?.freshHello === true);
+      this.scheduleReconnect(
+        "transport.closed",
+        this.retryDelay(null),
+        description?.freshHello === true,
+      );
     };
   }
 
@@ -492,6 +619,9 @@ export class GppClient {
       // session and no bearer field in the live handshake.
       auth: { rigToken: this.rigId },
     };
+    if (this.accountingMode !== null) {
+      payload.accountingMode = this.accountingMode;
+    }
     if (!this.freshHello && this.resumeToken !== null) {
       payload.resume = { token: this.resumeToken };
     }
@@ -564,10 +694,24 @@ export class GppClient {
         this.applyWelcome(message.payload);
         return;
       case "epoch":
+        if (this.sessionId === null) {
+          this.failAndDecode("epoch arrived before welcome");
+          return;
+        }
+        if (this.job !== null && this.job.payload.epoch !== message.payload.epoch) {
+          const staleJobId = this.job.payload.jobId;
+          this.job = null;
+          this.setState("unassigned");
+          this.dropShares((entry) => entry.payload.jobId === staleJobId, "epoch_closed");
+        }
         this.epoch = message.payload;
         this.emit({ type: "epoch", payload: message.payload });
         return;
       case "job":
+        if (this.sessionId === null) {
+          this.failAndDecode("job arrived before welcome");
+          return;
+        }
         this.applyJob(message.payload);
         return;
       case "job_cancel":
@@ -575,9 +719,14 @@ export class GppClient {
           this.job = null;
           this.setState("unassigned");
         }
+        this.dropShares((entry) => entry.payload.jobId === message.payload.jobId, "job_cancelled");
         this.emit({ type: "job_cancel", payload: message.payload });
         return;
       case "difficulty":
+        if (this.sessionId === null) {
+          this.failAndDecode("difficulty arrived before welcome");
+          return;
+        }
         this.difficulty = message.payload;
         this.emit({ type: "difficulty", payload: message.payload });
         return;
@@ -654,7 +803,9 @@ export class GppClient {
     }
     this.reconnectAttempts = 0;
     this.nextRetryAt = null;
-    if (!payload.resumed) this.freshHello = false;
+    // A completed handshake, resumed or fresh, yields a usable token for the
+    // next reconnection. Never reuse an accepted token within this handshake.
+    this.freshHello = false;
     this.setState("unassigned");
     this.emit({
       type: "welcome",
@@ -663,12 +814,9 @@ export class GppClient {
     });
     this.startHeartbeat();
 
-    for (const entry of this.outbox.values()) {
-      entry.sent = false;
-      entry.messageSentAt = null;
-    }
+    // Requeue every share that was sent but not decided. Unsent entries are
+    // already queued/persisted; `resendOutbox` keeps their envelope bytes.
     this.resendOutbox();
-    if (this.job !== null) this.setState("ready");
   }
 
   private applyJob(payload: JobPayload): void {
@@ -695,8 +843,14 @@ export class GppClient {
         );
         return;
       }
+      if (this.state !== "ready") {
+        this.setState("ready");
+        this.flushShares();
+        this.emit({ type: "job", payload, extensions: this.job.extensions });
+      }
       return;
     }
+    this.dropShares((entry) => entry.payload.jobId !== payload.jobId, "job_replaced");
     this.job = {
       payload,
       extensions: {
@@ -717,6 +871,13 @@ export class GppClient {
     if (entry !== undefined && payload.final) {
       this.outbox.delete(payload.shareId);
       this.messageIndex.delete(entry.messageId);
+      const queued = this.queued.findIndex((candidate) => candidate.shareId === payload.shareId);
+      if (queued !== -1) this.queued.splice(queued, 1);
+      try {
+        this.shareStore?.remove(payload.shareId);
+      } catch {
+        // The stored entry is idempotent at the pool; leave it for the next load.
+      }
     }
     this.emit({ type: "verdict", payload });
     this.flushShares();
@@ -753,8 +914,19 @@ export class GppClient {
       const shareId = this.messageIndex.get(payload.ref);
       if (shareId !== undefined) {
         const entry = this.outbox.get(shareId);
+        if (entry !== undefined && !payload.retryable) {
+          // A non-retryable per-share rejection releases the in-flight slot;
+          // a later final verdict still updates the session counters.
+          this.dropShares((candidate) => candidate.shareId === shareId, error.code);
+        }
         if (entry !== undefined && payload.retryable) {
           entry.sent = false;
+          entry.attempts += 1;
+          try {
+            this.persist(entry);
+          } catch {
+            // The original frame is already durable when this write fails.
+          }
           if (!this.queued.includes(entry)) this.queued.push(entry);
           this.scheduleFlush(payload.retryAfterMs ?? 250);
         }
@@ -847,12 +1019,24 @@ export class GppClient {
   private flushShares(): void {
     if (this.state !== "ready" || this.socket === null || this.socket.readyState !== 1) return;
     if (this.epoch !== null && this.epoch.phase !== "mining") return;
+    if (this.job === null) return;
+    const jobId = this.job.payload.jobId;
+    this.dropShares((entry) => entry.payload.jobId !== jobId, "job_not_active");
+    if (this.now() > this.job.payload.deadline + this.shareDeadlineGraceMs) {
+      this.dropShares((entry) => entry.payload.jobId === jobId, "deadline_passed");
+      return;
+    }
+    if ((this.socket.bufferedAmount ?? 0) > MAX_BUFFERED_BYTES) {
+      this.scheduleFlush(SEND_BUFFER_RETRY_MS);
+      return;
+    }
+    const socket = this.socket;
     while (this.inflightCount() < this.maxInflight) {
       const entry = this.queued.shift();
       if (entry === undefined) return;
       if (entry.sent) continue;
       try {
-        this.socket.send(entry.bytes);
+        socket.send(entry.bytes);
       } catch {
         entry.sent = false;
         this.queued.unshift(entry);
@@ -860,7 +1044,39 @@ export class GppClient {
       }
       entry.sent = true;
       entry.messageSentAt = this.now();
+      if ((socket.bufferedAmount ?? 0) > MAX_BUFFERED_BYTES) {
+        this.scheduleFlush(SEND_BUFFER_RETRY_MS);
+        return;
+      }
     }
+  }
+
+  /**
+   * Removes unresolved shares matching the predicate from memory and the
+   * persisted queue, then reports the reason once. Dropped shares are never
+   * resubmitted under a different job.
+   */
+  private dropShares(predicate: (entry: OutboxEntry) => boolean, reason: string): void {
+    const dropped: string[] = [];
+    for (const entry of this.outbox.values()) {
+      if (!predicate(entry)) continue;
+      this.outbox.delete(entry.shareId);
+      this.messageIndex.delete(entry.messageId);
+      dropped.push(entry.shareId);
+    }
+    if (dropped.length === 0) return;
+    for (let index = this.queued.length - 1; index >= 0; index -= 1) {
+      const entry = this.queued[index];
+      if (entry !== undefined && dropped.includes(entry.shareId)) this.queued.splice(index, 1);
+    }
+    for (const shareId of dropped) {
+      try {
+        this.shareStore?.remove(shareId);
+      } catch {
+        // A stale persisted entry is dropped again on the next job change.
+      }
+    }
+    this.emit({ type: "shares_dropped", shareIds: dropped, reason });
   }
 
   private resendOutbox(): void {
@@ -905,7 +1121,7 @@ export class GppClient {
       this.reconnectMaxMs,
       this.reconnectBaseMs * 2 ** Math.min(this.reconnectAttempts, 16),
     );
-    const jittered = Math.floor(exponential * (0.5 + this.random() * 0.5));
+    const jittered = Math.floor(exponential * this.random());
     const delay = Math.max(jittered, lowerBoundMs ?? 0);
     this.reconnectAttempts += 1;
     return Math.max(0, delay);

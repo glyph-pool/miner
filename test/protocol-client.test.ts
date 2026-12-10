@@ -177,10 +177,14 @@ function nextEvent(
   });
 }
 
-function clientFor(port: number, overrides: Partial<{ rigId: string }> = {}): GppClient {
+function clientFor(
+  port: number,
+  overrides: Partial<{ rigId: string; accountingMode: "solo" | "pplns" }> = {},
+): GppClient {
   return new GppClient({
     wsUrl: `ws://127.0.0.1:${port}`,
     rigId: overrides.rigId ?? "rig-test-token",
+    ...(overrides.accountingMode === undefined ? {} : { accountingMode: overrides.accountingMode }),
     reconnectBaseMs: 10,
     reconnectMaxMs: 50,
   });
@@ -196,6 +200,7 @@ describe("GPP/1 client", () => {
     await welcome;
     const jobEvent = (await job) as Extract<GppClientEvent, { type: "job" }>;
     expect(server.state.hellos[0]?.auth).toEqual({ rigToken: "rig-test-token" });
+    expect(server.state.hellos[0]).not.toHaveProperty("accountingMode");
     expect(client.snapshot.state).toBe("ready");
 
     const verdict = nextEvent(client, (event) => event.type === "verdict" && event.payload.final);
@@ -212,6 +217,16 @@ describe("GPP/1 client", () => {
     expect(settled.payload.credit).toBe("100");
     expect(server.state.shares[0]?.jobId).toBe((jobEvent.payload as JobPayload).jobId);
     expect(client.snapshot.inflightShares).toBe(0);
+    client.stop();
+  });
+
+  it("sends the configured accounting mode in hello", async () => {
+    const server = startServer({});
+    const client = clientFor(server.port, { accountingMode: "solo" });
+    const welcome = nextEvent(client, (event) => event.type === "welcome");
+    client.start();
+    await welcome;
+    expect(server.state.hellos[0]?.accountingMode).toBe("solo");
     client.stop();
   });
 

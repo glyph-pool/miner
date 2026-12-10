@@ -83,6 +83,7 @@ TLS + WSS upgrade → hello → welcome → epoch / job / difficulty → ready �
    | `client.arch` | `x86_64`, `aarch64`, or `other` |
    | `capabilities` | `gpp/resume-1`, `gpp/two-stage-verdict-1`, `gpp/hashrate-1`, `gpp/credit-1`, `gpp/stats-1` |
    | `auth.rigToken` | opaque Rig ID credential stored at `~/.config/glyph-pool/credentials` (0600) |
+   | `accountingMode` | optional `solo` or `pplns`; sent only when configured, and applied to this rig before `welcome` |
    | `resume.token` | previous `welcome.resumeToken`, only if it was granted |
 
 3. The Rig ID appears **only** at `hello.payload.auth.rigToken`. It is never in the upgrade
@@ -90,7 +91,9 @@ TLS + WSS upgrade → hello → welcome → epoch / job / difficulty → ready �
 4. `welcome.payload` supplies `sessionId`, negotiated `protocolVersion`, granted
    `capabilities`, `serverTime`, `heartbeat { intervalMs, timeoutMs }`, optional
    `resumeToken`, `resumed`, and `limits { maxFrameBytes, maxInflightShares,
-   shareDeadlineGraceMs }`.
+   shareDeadlineGraceMs }`. The live pool may also include runtime-only `rigId`
+   and `userId` identification fields; they are not in the canonical schema or
+   fixtures and must be ignored, not treated as protocol errors.
 5. Verify the negotiated major is still `1` and does not exceed the client minor. Grant
    only the intersection of requested and returned capabilities; never assume a capability
    the pool did not echo.
@@ -124,8 +127,8 @@ idle → resolving → connecting → handshaking → ready
 
 - `epoch` carries the provider epoch number and normalized phase `open`, `mining`,
   `closing`, or `closed`; treat unknown phases as opaque and display them.
-- `job` carries a ULID `jobId`, anchor, parent ANN as raw `bin` bytes (≤ 4 KiB), a task
-  descriptor with hashes and an HTTPS artifact URL, immutable thresholds, a nonce range,
+- `job` carries a ULID `jobId`, anchor, parent ANN as raw `bin` bytes (exactly 34,816
+  bytes), a task descriptor with hashes and an HTTPS artifact URL, immutable thresholds, a nonce range,
   and a deadline. Announcements never inline task artifacts.
 - A `job_cancel` invalidates the job immediately. Stop producing shares for it; queued
   shares for a cancelled/expired job are dropped with a visible reason, not submitted.
@@ -156,7 +159,7 @@ idle → resolving → connecting → handshaking → ready
 ## Shares and idempotency
 
 - Generate a UUIDv7 `shareId` before the first send. The id is the idempotency key; the
-  `(jobId, nonce)` pair is unique on the pool. Persist the bounded queue entry (shareId,
+  `(jobId, sha256(solution))` pair is unique on the pool. Persist the bounded queue entry (shareId,
   jobId, nonce, solution, attempt count) with `0600` state permissions **before** writing
   the frame.
 - Retries resend the exact same envelope and payload bytes. Never regenerate the id,
@@ -176,8 +179,9 @@ idle → resolving → connecting → handshaking → ready
   populated.
 - Verdicts are two-stage only when `gpp/two-stage-verdict-1` is granted: a provisional
   `stage: "pool"`, `final: false` verdict may arrive first, then `stage: "provider"`,
-  `final: true`. The provider stage is authoritative for credit. Without the capability,
-  expect exactly one final verdict per share.
+  `final: true`. The provider stage is authoritative for credit, but a provider acceptance is only
+  made final after its on-chain commit or an epoch-close reconciliation; until then the share stays
+  pending. Without the capability, expect exactly one final verdict per share.
 - The pool re-scores every accepted share; the provider verdict is authoritative. The local
   scorer result is advisory and never presented as credit. The TUI process never performs
   scoring; candidate evaluation/validation goes through the dedicated Bun worker calling

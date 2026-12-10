@@ -20,6 +20,12 @@ export {
   nextNumericNonce,
 } from "./nonce";
 export {
+  defaultShareStatePath,
+  type PendingShareLoad,
+  type PendingShareRecord,
+  ShareQueueStore,
+} from "./share-queue";
+export {
   type AnnView,
   type ArtifactState,
   type ArtifactView,
