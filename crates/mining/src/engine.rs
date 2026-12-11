@@ -113,6 +113,7 @@ struct ActiveJob {
     /// keeps its `K` byte inside them.
     k_min: u8,
     k_max: u8,
+    walk: Option<gpp_core::Walk>,
     task: Option<gpp_core::TaskArtifact>,
     shift_limit: Option<u8>,
 }
@@ -143,6 +144,7 @@ impl ActiveJob {
             nonce_max: job.nonce.max.parse().ok(),
             k_min,
             k_max,
+            walk: job.walk.clone(),
             task: None,
             shift_limit: None,
         }
@@ -354,9 +356,16 @@ impl Session {
         };
         let loaded = store.load();
         let mut actions = Vec::new();
+        let mut kept = Vec::with_capacity(loaded.records.len());
         for record in loaded.records {
-            if record.job_id != job.job_id || record.score.is_empty() {
-                let _ = store.remove(record.share_id.as_str());
+            let drop_reason = if record.job_id != job.job_id {
+                Some("job_changed")
+            } else if record.score.is_empty() {
+                Some("unrecoverable")
+            } else {
+                None
+            };
+            if let Some(reason) = drop_reason {
                 if let Some(position) = self
                     .pending_records
                     .iter()
@@ -364,41 +373,39 @@ impl Session {
                 {
                     self.pending_records.remove(position);
                     self.snapshot.shares.stale += 1;
-                    self.snapshot.shares.last_drop_reason = Some("unrecoverable".to_owned());
+                    self.snapshot.shares.last_drop_reason = Some(reason.to_owned());
                     self.snapshot.push_log(
                         at,
                         LogLevel::Warn,
-                        format!("pending share {} dropped · unrecoverable", record.share_id),
+                        format!("pending share {} dropped · {}", record.share_id, reason),
                     );
                 }
                 continue;
             }
             let Ok(solution) = base64::engine::general_purpose::STANDARD.decode(&record.solution)
             else {
-                let _ = store.remove(record.share_id.as_str());
                 continue;
             };
-            let Ok(mut solution) = <[u8; 32]>::try_from(solution.as_slice()) else {
-                let _ = store.remove(record.share_id.as_str());
+            let Ok(solution) = <[u8; 32]>::try_from(solution.as_slice()) else {
                 continue;
             };
-            // The GPP share body is the full 32-byte solution.
-            let _ = &mut solution;
             actions.push(Action::Client(Command::SubmitShare {
-                share_id: record.share_id,
-                message_id: record.message_id,
+                share_id: record.share_id.clone(),
+                message_id: record.message_id.clone(),
                 share: gpp_core::Share {
-                    job_id: record.job_id,
+                    job_id: record.job_id.clone(),
                     solution,
-                    nonce: record.nonce,
-                    score: record.score,
+                    nonce: record.nonce.clone(),
+                    score: record.score.clone(),
                     shift: record.shift,
-                    ranking: record.ranking,
+                    ranking: record.ranking.clone(),
                     parent_error: record.parent_error.to_string(),
                     parent_shift: record.parent_shift,
                 },
             }));
+            kept.push(record);
         }
+        let _ = store.replace(&kept);
         self.snapshot.shares.queued = self.pending_records.len() as u64;
         self.touch(at);
         actions
@@ -932,6 +939,7 @@ impl Session {
             threshold,
             nonce_min: next_nonce,
             nonce_max,
+            walk: job.walk.clone(),
             k_min: job.k_min,
             k_max: job.k_max,
             progress_interval: PROGRESS_INTERVAL,
@@ -1387,7 +1395,7 @@ impl Session {
                     .collect(),
             });
             self.touch(at);
-            return Some(Command::Hashrate(gpp_core::Hashrate {
+            return Some(Command::Hashrate(Box::new(gpp_core::Hashrate {
                 sampled_at: at,
                 window_ms: 1_000,
                 hashes_per_second: "0.0".to_owned(),
@@ -1404,7 +1412,7 @@ impl Session {
                 error_code,
                 error_message,
                 details: Some(self.miner_details(at)),
-            }));
+            })));
         }
         let attempts = self.snapshot.worker.attempts;
         match self.hashrate_baseline {
@@ -1435,7 +1443,7 @@ impl Session {
                         .collect(),
                 });
                 self.touch(at);
-                Some(Command::Hashrate(gpp_core::Hashrate {
+                Some(Command::Hashrate(Box::new(gpp_core::Hashrate {
                     sampled_at: at,
                     window_ms,
                     hashes_per_second: per_second.clone(),
@@ -1452,7 +1460,7 @@ impl Session {
                     error_code: None,
                     error_message: None,
                     details: Some(self.miner_details(at)),
-                }))
+                })))
             }
         }
     }
@@ -1914,6 +1922,7 @@ mod tests {
                 id: "bpp9000".into(),
                 version: "1.0.0".into(),
             },
+            walk: None,
         }
     }
 

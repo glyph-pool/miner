@@ -420,15 +420,15 @@ mod tests {
         assert_eq!(decoded, hashrate);
         let details = field(&envelope.payload, "details").expect("details field");
         assert_eq!(
-            as_str(&field(details, "algorithm").unwrap()),
+            as_str(field(details, "algorithm").unwrap()),
             Some("bpp9000/1.0.0")
         );
         assert_eq!(
-            as_u64(&field(details, "jobDeadline").unwrap()),
+            as_u64(field(details, "jobDeadline").unwrap()),
             Some(1_765_389_600_000)
         );
-        assert_eq!(as_str(&field(details, "rttMs").unwrap()), Some("42.5"));
+        assert_eq!(as_str(field(details, "rttMs").unwrap()), Some("42.5"));
         let shares = field(details, "shares").unwrap();
-        assert_eq!(as_u64(&field(shares, "providerPending").unwrap()), Some(1));
+        assert_eq!(as_u64(field(shares, "providerPending").unwrap()), Some(1));
     }
 }

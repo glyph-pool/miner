@@ -93,15 +93,6 @@ impl SettingsOverlay {
             false,
         ));
         rows.push(row(
-            "LANE",
-            config
-                .lane
-                .map(|lane| lane.to_string())
-                .unwrap_or_else(|| "all".to_owned()),
-            "lane".to_owned(),
-            false,
-        ));
-        rows.push(row(
             "ACCOUNTING MODE",
             state
                 .accounting_mode
@@ -331,7 +322,6 @@ mod tests {
             "RIG ID",
             "DEVICE",
             "THREADS",
-            "LANE",
             "ACCOUNTING MODE",
             "CHANNEL",
             "AUTO-UPDATE",

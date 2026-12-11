@@ -24,6 +24,7 @@ pub use message::{
     EPOCH_PHASES, Envelope, Epoch, Hashrate, HashrateDevice, HashrateShares, Heartbeat, Hello, Job,
     JobCancel, Limits, MAX_FRAME_BYTES, MESSAGE_TYPES, MinerDetails, MinerDetailsShares,
     NonceRange, PARENT_ANN_BYTES, PROTOCOL_VERSION, Parent, Ping, Pong, SUBPROTOCOL, Share,
-    ShareHashrate, SharePayload, Stats, Task, Thresholds, Verdict, Welcome, decode_envelope,
+    ShareHashrate, SharePayload, Stats, Task, Thresholds, Verdict, WALK_ARMS_MAX, WALK_K_MAX,
+    WALK_L_MAX, WALK_L_MIN, WALK_LINKS, WALK_STEPS, Walk, WalkArm, Welcome, decode_envelope,
     decode_payload, encode_envelope, is_message_type, message_type,
 };

@@ -191,6 +191,12 @@ impl ShareStateStore {
         self.write(&entries)
     }
 
+    /// Replace the whole queue atomically. Used when reconciling a batch of
+    /// records; per-record removes rewrite the file each time and are O(n²).
+    pub fn replace(&self, entries: &[PendingShareRecord]) -> Result<(), ShareStateError> {
+        self.write(entries)
+    }
+
     fn write(&self, entries: &[PendingShareRecord]) -> Result<(), ShareStateError> {
         let directory = self
             .path

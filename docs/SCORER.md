@@ -195,6 +195,28 @@ entropy. The numeric index is incremented with overflow checking; the loop stops
 range is exhausted. The `share.nonce` field is the decimal index, while `solution` is the
 32-byte nonce, so a resend of the same candidate is byte-identical.
 
+When the job carries `walk`, the sampler uses the job's arms and salt instead:
+
+```text
+byte 0   = 1                      algorithm bpp9000
+byte 1   = (2 << 4) | l            l from the selected arm, 1..=10
+byte 2   = k                       k from the selected arm, 0..=255
+bytes 3..8                         zero
+bytes 8..16                        fresh 64-bit counter, little-endian
+bytes 16..24                       job walk salt, little-endian
+bytes 24..32                       zero
+```
+
+The arm is chosen in proportion to its positive integer weight. A root cut walk
+(`walk.cut` + `walk.cutSteps`) asks the native scorer's `glyph_scorer_craft` for counters
+whose opening steps rewire every listed slot (`cut:S:slots`); those counters replace the
+fresh counter. A missing craft symbol, a deadline, or an empty search falls back to fresh
+entropy and retries later, so the miner keeps producing valid shares even when the cut
+search cannot run. `share.nonce` remains the in-range numeric hint; dedup is by
+`(jobId, sha256(solution))`.
+
+Jobs without `walk` keep the legacy uniform sampler above unchanged.
+
 ## Scoring loop
 
 `spawn_scorer` starts one OS thread per job. The thread:

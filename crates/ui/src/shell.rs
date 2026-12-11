@@ -906,7 +906,6 @@ mod tests {
             "RIG ID",
             "DEVICE",
             "THREADS",
-            "LANE",
             "ACCOUNTING MODE",
             "CHANNEL",
             "AUTO-UPDATE",
@@ -919,11 +918,11 @@ mod tests {
             assert!(text.contains(label), "missing {label}: {text}");
         }
         assert!(text.contains("read-only"), "{text}");
-        for _ in 0..6 {
+        for _ in 0..5 {
             app.press("down");
         }
-        assert_eq!(shell.borrow().settings.selected, 6);
-        assert_eq!(shell.borrow().settings_rows()[6].label, "ACCOUNTING MODE");
+        assert_eq!(shell.borrow().settings.selected, 5);
+        assert_eq!(shell.borrow().settings_rows()[5].label, "ACCOUNTING MODE");
         // Esc returns to the page.
         app.press("escape");
         let text = app.render().text();

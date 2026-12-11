@@ -12,7 +12,9 @@ pub mod nonce;
 pub mod rating;
 pub mod search;
 
-pub use abi::{Score, ScoreInput, Scorer, ScorerConfig, ScorerMetadata};
+pub use abi::{
+    CraftHit, CraftRequest, CraftResult, Score, ScoreInput, Scorer, ScorerConfig, ScorerMetadata,
+};
 pub use constants::{SCORER_ABI_VERSION, SCORER_SOLUTION_THRESHOLD};
 pub use device::{Device, SCORER_BACKEND_ALL, SCORER_BACKEND_CPU, SCORER_BACKEND_GPU};
 pub use nonce::{

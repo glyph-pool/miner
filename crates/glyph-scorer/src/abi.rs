@@ -98,6 +98,29 @@ type ProbeFn = unsafe extern "C" fn(
     *mut c_char,
     usize,
 ) -> i32;
+
+type CraftFn = unsafe extern "C" fn(
+    *const u8,
+    *const u8,
+    *const u8,
+    usize,
+    u32,
+    u32,
+    *const c_char,
+    usize,
+    u64,
+    u32,
+    u64,
+    u32,
+    u32,
+    *mut u64,
+    *mut u32,
+    usize,
+    *mut usize,
+    *mut u64,
+    *mut c_char,
+    usize,
+) -> i32;
 type ScoreBatchActiveFn = unsafe extern "C" fn(
     *const u8,
     usize,
@@ -191,6 +214,37 @@ pub struct AnnShape {
     pub free: u32,
 }
 
+/// One native craft search. The scorer hashes nonce candidates against the
+/// active mining seed and returns the first `want` counters whose walk changes
+/// satisfy `spec` (`cut:S:s,s` for root cut walks).
+#[derive(Debug, Clone)]
+pub struct CraftRequest<'a> {
+    pub public_key: &'a [u8; 32],
+    pub anchor_digest: &'a [u8; 32],
+    pub parent_ann: &'a [u8],
+    pub changes_per_step: u8,
+    pub mutation_budget: u8,
+    pub spec: &'a str,
+    pub salt: u64,
+    pub want: u32,
+    pub max_tries: u64,
+    pub threads: u32,
+    pub deadline_ms: u32,
+}
+
+/// A crafted nonce counter and the mutation budget the scorer reported.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CraftHit {
+    pub counter: u64,
+    pub mutation_budget: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CraftResult {
+    pub hits: Vec<CraftHit>,
+    pub tries: u64,
+}
+
 /// A loaded scorer library with an initialized context.
 pub struct Scorer {
     metadata: ScorerMetadata,
@@ -203,6 +257,7 @@ pub struct Scorer {
     score_batch: Option<ScoreBatchActiveFn>,
     ann_shape: Option<AnnShapeFn>,
     probe: Option<ProbeFn>,
+    craft: Option<CraftFn>,
     shutdown_done: AtomicBool,
 }
 
@@ -288,6 +343,12 @@ impl Scorer {
         let probe = unsafe {
             library
                 .get::<ProbeFn>(b"glyph_scorer_probe\0")
+                .ok()
+                .map(|symbol| *symbol)
+        };
+        let craft = unsafe {
+            library
+                .get::<CraftFn>(b"glyph_scorer_craft\0")
                 .ok()
                 .map(|symbol| *symbol)
         };
@@ -398,6 +459,7 @@ impl Scorer {
             score_batch,
             ann_shape,
             probe,
+            craft,
             shutdown_done: AtomicBool::new(false),
         })
     }
@@ -497,6 +559,88 @@ impl Scorer {
             ));
         }
         Ok(errors.into_iter().zip(shifts).collect())
+    }
+
+    /// True when this library exposes the native craft search.
+    pub fn supports_craft(&self) -> bool {
+        self.craft.is_some()
+    }
+
+    /// Searches nonce counters whose walk changes satisfy `request.spec`.
+    ///
+    /// A deadline is not an error when the library already produced hits: the
+    /// partial result is returned, and the caller can use it before a refill.
+    pub fn craft(&self, request: &CraftRequest<'_>) -> Result<CraftResult, Error> {
+        let Some(craft) = self.craft else {
+            return Err(Error::scorer(
+                "scorer.abi_mismatch",
+                "this scorer library does not export glyph_scorer_craft",
+            ));
+        };
+        if request.parent_ann.is_empty() {
+            return Err(Error::scorer(
+                "scorer.invalid_input",
+                "parent ANN must not be empty",
+            ));
+        }
+        if request.want == 0 {
+            return Ok(CraftResult {
+                hits: Vec::new(),
+                tries: 0,
+            });
+        }
+        let capacity = request.want as usize;
+        let mut counters = vec![0u64; capacity];
+        let mut ks = vec![0u32; capacity];
+        let mut out_count = 0usize;
+        let mut out_tries = 0u64;
+        let mut error_buffer = [0 as c_char; ERROR_CAPACITY];
+        // SAFETY: every pointer refers to a live buffer for the call; the
+        // length arguments match those buffers; the spec is valid UTF-8.
+        let status = unsafe {
+            craft(
+                request.public_key.as_ptr(),
+                request.anchor_digest.as_ptr(),
+                request.parent_ann.as_ptr(),
+                request.parent_ann.len(),
+                u32::from(request.changes_per_step),
+                u32::from(request.mutation_budget),
+                request.spec.as_ptr().cast::<c_char>(),
+                request.spec.len(),
+                request.salt,
+                request.want,
+                request.max_tries,
+                request.threads,
+                request.deadline_ms,
+                counters.as_mut_ptr(),
+                ks.as_mut_ptr(),
+                capacity,
+                &mut out_count,
+                &mut out_tries,
+                error_buffer.as_mut_ptr(),
+                error_buffer.len(),
+            )
+        };
+        let count = out_count.min(capacity);
+        if status != 0 && count == 0 {
+            return Err(Error::scorer(
+                "scorer.craft",
+                status_message(&error_buffer, "glyph_scorer_craft", status),
+            ));
+        }
+        counters.truncate(count);
+        ks.truncate(count);
+        Ok(CraftResult {
+            hits: counters
+                .into_iter()
+                .zip(ks)
+                .map(|(counter, mutation_budget)| CraftHit {
+                    counter,
+                    mutation_budget,
+                })
+                .collect(),
+            tries: out_tries,
+        })
     }
 
     /// True when this library exposes the batched CUDA entry point.

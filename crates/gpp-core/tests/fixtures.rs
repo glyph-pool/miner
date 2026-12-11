@@ -238,6 +238,26 @@ fn job_ann_is_the_production_length() {
     assert_eq!(job.seed.len(), 32);
     assert_eq!(job.anchor.digest.len(), 32);
     assert_eq!(job.task.size_bytes, 1_048_576);
+    assert_eq!(job.walk, None, "the legacy fixture carries no walk recipe");
+}
+
+#[test]
+fn walk_fixture_decodes_the_recipe_and_keeps_the_legacy_job_valid() {
+    let path = fixtures_dir().join("job-walk.json");
+    let fixture: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(path).unwrap()).unwrap();
+    let hex = fixture["messages"][0]["msgpack"]["hex"].as_str().unwrap();
+    let envelope = decode_envelope(&from_hex(hex)).unwrap();
+    let job: Job = decode_payload(&envelope.payload).unwrap();
+    let walk = job.walk.expect("walk recipe");
+    assert_eq!(walk.salt, 9_000_000_000_000_000);
+    assert_eq!(walk.arms.len(), 4);
+    assert_eq!(walk.arms[0].l, 10);
+    assert_eq!(walk.arms[0].k, 36);
+    assert_eq!(walk.arms[0].weight, 50);
+    assert_eq!(walk.cut.as_deref(), Some(&[1, 9][..]));
+    assert_eq!(walk.cut_steps, Some(4));
+    assert_eq!(job.parent.ann.len(), 34_816);
 }
 
 #[test]

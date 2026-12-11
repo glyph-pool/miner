@@ -168,7 +168,7 @@ pub fn run(defaults: SetupDefaults) -> anyhow::Result<Option<SetupResult>> {
     Ok(value)
 }
 
-fn field<'a>(app: &App, label: &str, widget: &'a impl Widget, theme: &Theme) -> View {
+fn field(app: &App, label: &str, widget: &impl Widget, theme: &Theme) -> View {
     View::new(app)
         .row()
         .height(1)

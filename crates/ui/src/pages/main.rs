@@ -222,8 +222,7 @@ impl MainPage {
 
         // Band four: history, log, and controls.
         let row = band(app, layout.heights[3]);
-        let wide = cx.width >= 120;
-        let (log_grow, controls_grow, log_span) = if wide { (2.0, 1.0, 2) } else { (2.0, 1.0, 2) };
+        let (log_grow, controls_grow, log_span) = (2.0, 1.0, 2);
         row.add(&performance_panel(
             app,
             theme,
@@ -769,17 +768,14 @@ fn recent_verdicts(theme: &Theme, verdicts: &[VerdictRow]) -> Vec<Span<'static>>
 fn pool_lines(
     theme: &Theme,
     state: &UiState,
-    config: &crate::UiConfig,
+    _config: &crate::UiConfig,
     width: u16,
     now: u64,
 ) -> Vec<Vec<Span<'static>>> {
     let width = usize::from(width);
     let endpoint = state.endpoint.as_deref().unwrap_or("—");
     let rig = state.rig_masked.as_deref().unwrap_or("—");
-    let lane = config
-        .lane
-        .map(|lane| lane.to_string())
-        .unwrap_or_else(|| "all".to_owned());
+    let lane = "single".to_owned();
     let epoch = state
         .epoch
         .as_ref()
@@ -1127,10 +1123,7 @@ fn controls_lines(
     } else {
         config.device.clone()
     };
-    let lane = config
-        .lane
-        .map(|lane| lane.to_string())
-        .unwrap_or_else(|| "all".to_owned());
+    let lane = "single".to_owned();
     let config_pairs = vec![
         ("mode", mode.to_owned(), Tone::Normal),
         ("device", device, Tone::Normal),
@@ -1543,8 +1536,10 @@ mod tests {
             endpoint: Some("a".to_owned()),
             job: None,
         };
-        let mut state = UiState::default();
-        state.connection = ConnectionKind::Closed;
+        let state = UiState {
+            connection: ConnectionKind::Closed,
+            ..UiState::default()
+        };
         page.sample(&state);
         assert!(page.samples.is_empty());
     }
@@ -1564,14 +1559,16 @@ mod tests {
             device: "auto".to_owned(),
             ..UiConfig::default()
         };
-        let mut state = UiState::default();
-        state.job = Some(JobInfo {
-            algorithm_id: "glyph".to_owned(),
-            algorithm_version: "1".to_owned(),
-            pool_threshold: "2048".to_owned(),
-            network_threshold: "4096".to_owned(),
-            ..JobInfo::default()
-        });
+        let state = UiState {
+            job: Some(JobInfo {
+                algorithm_id: "glyph".to_owned(),
+                algorithm_version: "1".to_owned(),
+                pool_threshold: "2048".to_owned(),
+                network_threshold: "4096".to_owned(),
+                ..JobInfo::default()
+            }),
+            ..UiState::default()
+        };
         let summary = header_mode(&state, &config);
         assert!(summary.contains("mode auto"), "{summary}");
         assert!(summary.contains("glyph/1"), "{summary}");

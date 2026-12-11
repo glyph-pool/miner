@@ -9,10 +9,12 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use glyph_scorer::{Device, ScoreInput, Scorer};
+use glyph_scorer::{CraftRequest, Device, ScoreInput, Scorer};
 use tokio::sync::mpsc;
 
-use crate::nonce::{NONCE_LEN, OsRandom, generate_nonce, next_numeric_nonce};
+use crate::nonce::{
+    CounterCraft, NONCE_LEN, OsRandom, WalkSampler, cut_spec, generate_nonce, next_numeric_nonce,
+};
 use crate::view::BestView;
 
 /// `0xffff_ffff` is Core's "parent rating unavailable" sentinel.
@@ -35,6 +37,9 @@ pub struct ScorerTask {
     pub threshold: u64,
     pub nonce_min: u64,
     pub nonce_max: u64,
+    /// Optional per-job walk recipe. Absent keeps the legacy random-arm nonce
+    /// sampler unchanged.
+    pub walk: Option<gpp_core::Walk>,
     /// Provider mutation-budget bounds (`job.nonce.min..=max`, `kMax <= 255`).
     /// Every generated nonce keeps `K` inside them; the pool rejects a nonce
     /// whose mutation budget exceeds the provider rule.
@@ -390,6 +395,62 @@ fn run_scorer(task: ScorerTask, stop: Arc<AtomicBool>, sender: mpsc::Sender<Scor
     );
 }
 
+/// Native craft search bound to one job. A missing symbol or a failed search
+/// returns no counters; the sampler then keeps mining with fresh entropy.
+struct ScorerCraft<'a> {
+    scorer: &'a Scorer,
+    task: &'a ScorerTask,
+    spec: String,
+    threads: u32,
+    deadline_ms: u32,
+}
+
+impl CounterCraft for ScorerCraft<'_> {
+    fn craft(&mut self, arm: gpp_core::WalkArm, want: usize) -> Vec<u64> {
+        if !self.scorer.supports_craft() || want == 0 {
+            return Vec::new();
+        }
+        let Some(walk) = &self.task.walk else {
+            return Vec::new();
+        };
+        let request = CraftRequest {
+            public_key: &self.task.public_key,
+            anchor_digest: &self.task.anchor_digest,
+            parent_ann: &self.task.parent_ann,
+            changes_per_step: arm.l,
+            mutation_budget: arm.k,
+            spec: &self.spec,
+            salt: walk.salt,
+            want: u32::try_from(want).unwrap_or(u32::MAX),
+            max_tries: 50_000_000,
+            threads: self.threads.max(1),
+            deadline_ms: self.deadline_ms,
+        };
+        match self.scorer.craft(&request) {
+            Ok(result) => result
+                .hits
+                .into_iter()
+                .filter(|hit| hit.mutation_budget == u32::from(arm.k))
+                .map(|hit| hit.counter)
+                .collect(),
+            Err(_) => Vec::new(),
+        }
+    }
+}
+
+fn sample_attempt(
+    sampler: &mut Option<WalkSampler>,
+    task: &ScorerTask,
+    numeric: u64,
+    random: &mut OsRandom,
+    craft: &mut ScorerCraft<'_>,
+) -> crate::nonce::NonceAttempt {
+    match sampler {
+        Some(sampler) => sampler.next(numeric, random, craft),
+        None => generate_nonce(numeric, task.k_min, task.k_max, random),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn score_gpu_range(
     scorer: &Scorer,
@@ -401,6 +462,8 @@ fn score_gpu_range(
     numeric: &mut u64,
     next_numeric: &mut Option<u64>,
     random: &mut OsRandom,
+    sampler: &mut Option<WalkSampler>,
+    craft: &mut ScorerCraft<'_>,
     best: &mut Option<BestView>,
     stop: &AtomicBool,
     sender: &mpsc::Sender<ScorerEvent>,
@@ -424,6 +487,8 @@ fn score_gpu_range(
     let (parent_error, parent_shift) = if task.parent_is_root {
         (PARENT_RATING_UNAVAILABLE, task.parent_shift)
     } else {
+        // Any canonical nonce re-rates the same unmutated parent; do not spend
+        // a craft search on this probe.
         let probe = generate_nonce(*numeric, task.k_min, task.k_max, random);
         input.nonce = probe.bytes;
         let parent = match scorer.score(input) {
@@ -474,7 +539,7 @@ fn score_gpu_range(
         let mut cursor = *numeric;
         let mut cursor_next = *next_numeric;
         loop {
-            let attempt = generate_nonce(cursor, task.k_min, task.k_max, random);
+            let attempt = sample_attempt(sampler, task, cursor, random, craft);
             nonces.push(attempt.bytes);
             attempts.push(attempt);
             if nonces.len() >= BATCH {
@@ -631,8 +696,32 @@ fn score_range(
     let mut numeric = start;
     let mut next_numeric = next_numeric_nonce(numeric, start, end);
     let mut random = OsRandom;
+    let gpu_batch = scorer.supports_batch() && matches!(task.device, Device::Gpu | Device::Auto);
+    let mut sampler = task
+        .walk
+        .as_ref()
+        .map(|walk| WalkSampler::new(walk, if gpu_batch { 1024 } else { 64 }));
+    let craft_spec = task
+        .walk
+        .as_ref()
+        .and_then(|walk| match (&walk.cut, walk.cut_steps) {
+            (Some(slots), Some(steps)) => Some(cut_spec(slots, steps)),
+            _ => None,
+        })
+        .unwrap_or_default();
+    let mut craft = ScorerCraft {
+        scorer,
+        task,
+        spec: craft_spec,
+        threads: if gpu_batch {
+            u32::try_from(task.threads.clamp(1, 64)).unwrap_or(1)
+        } else {
+            1
+        },
+        deadline_ms: if gpu_batch { 3_000 } else { 500 },
+    };
 
-    if scorer.supports_batch() && matches!(task.device, Device::Gpu | Device::Auto) {
+    if gpu_batch {
         return score_gpu_range(
             scorer,
             task,
@@ -643,6 +732,8 @@ fn score_range(
             &mut numeric,
             &mut next_numeric,
             &mut random,
+            &mut sampler,
+            &mut craft,
             &mut best,
             stop,
             sender,
@@ -655,7 +746,7 @@ fn score_range(
         if stop.load(Ordering::Relaxed) {
             break;
         }
-        let attempt = generate_nonce(numeric, task.k_min, task.k_max, &mut random);
+        let attempt = sample_attempt(&mut sampler, task, numeric, &mut random, &mut craft);
         input.nonce = attempt.bytes;
         let rating = match scorer.score(&input) {
             Ok(rating) => rating,

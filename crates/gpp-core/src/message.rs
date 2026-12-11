@@ -21,6 +21,17 @@ pub const MAX_TARGET_LENGTH: usize = 65_536;
 pub const TASK_WINDOW_WIDTH: usize = 8_760;
 pub const CLIENT_NAME: &str = "glyph-tui";
 
+/// bpp9000 walk law: `L` changes per step, at most 10.
+pub const WALK_L_MIN: u8 = 1;
+pub const WALK_L_MAX: u8 = 10;
+pub const WALK_K_MAX: u8 = 255;
+/// Links in the canonical ANN (`populationThreshold × 3`).
+pub const WALK_LINKS: u32 = 3_072;
+/// Reference engine steps per walk (`numberOfMutations`).
+pub const WALK_STEPS: u32 = 1_000;
+/// Upper bound on a job's arm list.
+pub const WALK_ARMS_MAX: usize = 32;
+
 pub const MESSAGE_TYPES: [&str; 15] = [
     "hello",
     "welcome",
@@ -538,6 +549,9 @@ pub struct Job {
     pub thresholds: Thresholds,
     pub nonce: NonceRange,
     pub algorithm: Algorithm,
+    /// Optional walk recipe. Absent on legacy jobs, where the miner samples
+    /// canonical nonces as before.
+    pub walk: Option<Walk>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -643,6 +657,123 @@ pub struct Algorithm {
     pub version: String,
 }
 
+/// One walk shape: `[L, K, weight]` on the wire. The weight is a positive
+/// integer relative weight, because GPP/1 forbids floats on the wire.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WalkArm {
+    pub l: u8,
+    pub k: u8,
+    pub weight: u32,
+}
+
+impl Serialize for WalkArm {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        (self.l, self.k, self.weight).serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for WalkArm {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let (l, k, weight) = <(u64, u64, u64)>::deserialize(deserializer)?;
+        let l = u8::try_from(l)
+            .ok()
+            .filter(|l| (WALK_L_MIN..=WALK_L_MAX).contains(l))
+            .ok_or_else(|| de::Error::custom("walk arm L must be 1..=10"))?;
+        let k = u8::try_from(k).map_err(|_| de::Error::custom("walk arm K must be 0..=255"))?;
+        let weight = u32::try_from(weight)
+            .ok()
+            .filter(|weight| *weight > 0)
+            .ok_or_else(|| de::Error::custom("walk arm weight must be a positive u32"))?;
+        Ok(WalkArm { l, k, weight })
+    }
+}
+
+/// Optional per-job walk recipe. `arms` is weighted; `salt` is fixed for the
+/// job and fills nonce bytes 16..24; `cut`/`cutSteps` ask for a root cut walk
+/// whose first steps rewire exactly those ANN slots. Salt travels as a decimal
+/// string, like every other uint64 in GPP/1.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Walk {
+    pub arms: Vec<WalkArm>,
+    pub salt: u64,
+    pub cut: Option<Vec<u32>>,
+    pub cut_steps: Option<u32>,
+}
+
+impl Serialize for Walk {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeStruct;
+        let fields = 2 + usize::from(self.cut.is_some()) + usize::from(self.cut_steps.is_some());
+        let mut state = serializer.serialize_struct("Walk", fields)?;
+        state.serialize_field("arms", &self.arms)?;
+        state.serialize_field("salt", &self.salt.to_string())?;
+        if let Some(cut) = &self.cut {
+            state.serialize_field("cut", cut)?;
+        }
+        if let Some(cut_steps) = self.cut_steps {
+            state.serialize_field("cutSteps", &cut_steps)?;
+        }
+        state.end()
+    }
+}
+
+impl<'de> Deserialize<'de> for Walk {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Raw {
+            arms: Vec<WalkArm>,
+            #[serde(deserialize_with = "validate::decimal")]
+            salt: String,
+            #[serde(default)]
+            cut: Option<Vec<u32>>,
+            #[serde(default)]
+            cut_steps: Option<u32>,
+        }
+        let raw = Raw::deserialize(deserializer)?;
+        let salt = raw
+            .salt
+            .parse::<u64>()
+            .map_err(|_| de::Error::custom("walk salt exceeds uint64"))?;
+        if raw.arms.is_empty() || raw.arms.len() > WALK_ARMS_MAX {
+            return Err(de::Error::custom(
+                "walk arms must be a non-empty bounded list",
+            ));
+        }
+        match (&raw.cut, raw.cut_steps) {
+            (None, None) => {}
+            (Some(slots), Some(cut_steps)) => {
+                if slots.is_empty() || slots.len() > WALK_LINKS as usize {
+                    return Err(de::Error::custom("walk cut must be a non-empty slot list"));
+                }
+                if !(1..=WALK_STEPS).contains(&cut_steps) {
+                    return Err(de::Error::custom("walk cutSteps must be 1..=1000"));
+                }
+                let mut seen = std::collections::BTreeSet::new();
+                for slot in slots {
+                    if *slot >= WALK_LINKS {
+                        return Err(de::Error::custom("walk cut slot must be below 3072"));
+                    }
+                    if !seen.insert(*slot) {
+                        return Err(de::Error::custom("walk cut slots must be unique"));
+                    }
+                }
+            }
+            _ => {
+                return Err(de::Error::custom(
+                    "walk cut and cutSteps must both be present or both absent",
+                ));
+            }
+        }
+        Ok(Walk {
+            arms: raw.arms,
+            salt,
+            cut: raw.cut,
+            cut_steps: raw.cut_steps,
+        })
+    }
+}
+
 impl<'de> Deserialize<'de> for Job {
     fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
     where
@@ -664,6 +795,8 @@ impl<'de> Deserialize<'de> for Job {
             thresholds: Thresholds,
             nonce: NonceRange,
             algorithm: Algorithm,
+            #[serde(default)]
+            walk: Option<Walk>,
         }
         let raw = Raw::deserialize(deserializer)?;
         if raw.deadline <= raw.issued_at {
@@ -681,6 +814,7 @@ impl<'de> Deserialize<'de> for Job {
             thresholds: raw.thresholds,
             nonce: raw.nonce,
             algorithm: raw.algorithm,
+            walk: raw.walk,
         })
     }
 }
@@ -992,34 +1126,34 @@ impl<'de> Deserialize<'de> for MinerDetails {
         bounded_detail(&raw.endpoint, 256).map_err(de::Error::custom)?;
         bounded_detail(&raw.pool_threshold, 78).map_err(de::Error::custom)?;
         bounded_detail(&raw.network_threshold, 78).map_err(de::Error::custom)?;
-        if let Some(best_score) = &raw.best_score {
-            if !ids::is_decimal(best_score) {
-                return Err(de::Error::custom("bestScore must be a decimal string"));
-            }
+        if let Some(best_score) = &raw.best_score
+            && !ids::is_decimal(best_score)
+        {
+            return Err(de::Error::custom("bestScore must be a decimal string"));
         }
-        if let Some(pool) = &raw.pool_threshold {
-            if !ids::is_decimal(pool) {
-                return Err(de::Error::custom("poolThreshold must be a decimal string"));
-            }
+        if let Some(pool) = &raw.pool_threshold
+            && !ids::is_decimal(pool)
+        {
+            return Err(de::Error::custom("poolThreshold must be a decimal string"));
         }
-        if let Some(network) = &raw.network_threshold {
-            if !ids::is_decimal(network) {
-                return Err(de::Error::custom(
-                    "networkThreshold must be a decimal string",
-                ));
-            }
+        if let Some(network) = &raw.network_threshold
+            && !ids::is_decimal(network)
+        {
+            return Err(de::Error::custom(
+                "networkThreshold must be a decimal string",
+            ));
         }
-        if let Some(phase) = &raw.phase {
-            if !EPOCH_PHASES.contains(&phase.as_str()) {
-                return Err(de::Error::custom(
-                    "phase must be open, mining, closing or closed",
-                ));
-            }
+        if let Some(phase) = &raw.phase
+            && !EPOCH_PHASES.contains(&phase.as_str())
+        {
+            return Err(de::Error::custom(
+                "phase must be open, mining, closing or closed",
+            ));
         }
-        if let Some(rtt_ms) = &raw.rtt_ms {
-            if !ids::is_decimal_fraction(rtt_ms) {
-                return Err(de::Error::custom("rttMs must be a decimal-fraction string"));
-            }
+        if let Some(rtt_ms) = &raw.rtt_ms
+            && !ids::is_decimal_fraction(rtt_ms)
+        {
+            return Err(de::Error::custom("rttMs must be a decimal-fraction string"));
         }
         Ok(Self {
             algorithm: raw.algorithm,
@@ -1242,48 +1376,48 @@ impl<'de> Deserialize<'de> for Hashrate {
             if raw.devices[..index].iter().any(|seen| seen.id == device.id) {
                 return Err(de::Error::custom("device ids must be unique"));
             }
-            if let Some(kind) = &device.kind {
-                if !matches!(kind.as_str(), "cpu" | "gpu") {
-                    return Err(de::Error::custom("device kind must be cpu or gpu"));
-                }
+            if let Some(kind) = &device.kind
+                && !matches!(kind.as_str(), "cpu" | "gpu")
+            {
+                return Err(de::Error::custom("device kind must be cpu or gpu"));
             }
-            if let Some(model) = &device.model {
-                if model.is_empty() || model.len() > 128 {
-                    return Err(de::Error::custom(
-                        "device model must be 1..=128 bytes when present",
-                    ));
-                }
-            }
-        }
-        if let Some(backend) = &raw.backend {
-            if !matches!(backend.as_str(), "cpu" | "gpu" | "auto") {
-                return Err(de::Error::custom("backend must be cpu, gpu or auto"));
+            if let Some(model) = &device.model
+                && (model.is_empty() || model.len() > 128)
+            {
+                return Err(de::Error::custom(
+                    "device model must be 1..=128 bytes when present",
+                ));
             }
         }
-        if let Some(threads) = raw.threads {
-            if !(1..=256).contains(&threads) {
-                return Err(de::Error::custom("threads must be 1..=256"));
-            }
+        if let Some(backend) = &raw.backend
+            && !matches!(backend.as_str(), "cpu" | "gpu" | "auto")
+        {
+            return Err(de::Error::custom("backend must be cpu, gpu or auto"));
         }
-        if let Some(job_id) = &raw.job_id {
-            if job_id.is_empty() || job_id.len() > 128 {
-                return Err(de::Error::custom("jobId must be 1..=128 bytes"));
-            }
+        if let Some(threads) = raw.threads
+            && !(1..=256).contains(&threads)
+        {
+            return Err(de::Error::custom("threads must be 1..=256"));
         }
-        if let Some(state) = &raw.state {
-            if !matches!(state.as_str(), "running" | "idle" | "error") {
-                return Err(de::Error::custom("state must be running, idle or error"));
-            }
+        if let Some(job_id) = &raw.job_id
+            && (job_id.is_empty() || job_id.len() > 128)
+        {
+            return Err(de::Error::custom("jobId must be 1..=128 bytes"));
         }
-        if let Some(code) = &raw.error_code {
-            if code.is_empty() || code.len() > 64 {
-                return Err(de::Error::custom("errorCode must be 1..=64 bytes"));
-            }
+        if let Some(state) = &raw.state
+            && !matches!(state.as_str(), "running" | "idle" | "error")
+        {
+            return Err(de::Error::custom("state must be running, idle or error"));
         }
-        if let Some(message) = &raw.error_message {
-            if message.is_empty() || message.len() > 256 {
-                return Err(de::Error::custom("errorMessage must be 1..=256 bytes"));
-            }
+        if let Some(code) = &raw.error_code
+            && (code.is_empty() || code.len() > 64)
+        {
+            return Err(de::Error::custom("errorCode must be 1..=64 bytes"));
+        }
+        if let Some(message) = &raw.error_message
+            && (message.is_empty() || message.len() > 256)
+        {
+            return Err(de::Error::custom("errorMessage must be 1..=256 bytes"));
         }
         Ok(Hashrate {
             sampled_at: raw.sampled_at,
@@ -1521,6 +1655,98 @@ mod tests {
         assert!(
             decode_payload::<NonceRange>(&object(vec![("min", text("2")), ("max", text("1")),]))
                 .is_err()
+        );
+    }
+
+    fn walk(arms: Value, extra: Vec<(&str, Value)>) -> Value {
+        let mut entries = vec![("arms", arms), ("salt", text("9000000000000000"))];
+        entries.extend(extra);
+        object(entries)
+    }
+
+    #[test]
+    fn walk_arms_and_cut_are_validated() {
+        let arms =
+            |l: u64, k: u64, weight: u64| Value::Array(vec![number(l), number(k), number(weight)]);
+        let valid = walk(
+            Value::Array(vec![arms(10, 36, 50), arms(1, 0, 7)]),
+            vec![
+                ("cut", Value::Array(vec![number(1), number(3071)])),
+                ("cutSteps", number(4)),
+            ],
+        );
+        let parsed = decode_payload::<Walk>(&valid).unwrap();
+        assert_eq!(parsed.arms.len(), 2);
+        assert_eq!(
+            parsed.arms[0],
+            WalkArm {
+                l: 10,
+                k: 36,
+                weight: 50
+            }
+        );
+        assert_eq!(parsed.cut.as_deref(), Some(&[1, 3071][..]));
+        assert_eq!(parsed.cut_steps, Some(4));
+        assert_eq!(
+            serde_json::to_value(&parsed).unwrap(),
+            serde_json::json!({
+                "arms": [[10, 36, 50], [1, 0, 7]],
+                "salt": "9000000000000000",
+                "cut": [1, 3071],
+                "cutSteps": 4,
+            })
+        );
+
+        assert!(decode_payload::<Walk>(&walk(Value::Array(vec![]), vec![])).is_err());
+        assert!(decode_payload::<Walk>(&walk(Value::Array(vec![arms(0, 0, 1)]), vec![])).is_err());
+        assert!(decode_payload::<Walk>(&walk(Value::Array(vec![arms(11, 0, 1)]), vec![])).is_err());
+        assert!(
+            decode_payload::<Walk>(&walk(Value::Array(vec![arms(1, 256, 1)]), vec![])).is_err()
+        );
+        assert!(decode_payload::<Walk>(&walk(Value::Array(vec![arms(1, 0, 0)]), vec![])).is_err());
+        assert!(
+            decode_payload::<Walk>(&walk(
+                Value::Array(vec![arms(1, 0, 1)]),
+                vec![("cut", Value::Array(vec![number(1)]))],
+            ))
+            .is_err()
+        );
+        assert!(
+            decode_payload::<Walk>(&walk(
+                Value::Array(vec![arms(1, 0, 1)]),
+                vec![("cutSteps", number(1))],
+            ))
+            .is_err()
+        );
+        assert!(
+            decode_payload::<Walk>(&walk(
+                Value::Array(vec![arms(1, 0, 1)]),
+                vec![
+                    ("cut", Value::Array(vec![number(1), number(1)])),
+                    ("cutSteps", number(1)),
+                ],
+            ))
+            .is_err()
+        );
+        assert!(
+            decode_payload::<Walk>(&walk(
+                Value::Array(vec![arms(1, 0, 1)]),
+                vec![
+                    ("cut", Value::Array(vec![number(3_072)])),
+                    ("cutSteps", number(1)),
+                ],
+            ))
+            .is_err()
+        );
+        assert!(
+            decode_payload::<Walk>(&walk(
+                Value::Array(vec![arms(1, 0, 1)]),
+                vec![
+                    ("cut", Value::Array(vec![number(1)])),
+                    ("cutSteps", number(0)),
+                ],
+            ))
+            .is_err()
         );
     }
 

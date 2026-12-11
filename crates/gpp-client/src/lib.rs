@@ -66,7 +66,7 @@ pub enum Command {
         message_id: String,
         share: gpp_core::Share,
     },
-    Hashrate(gpp_core::Hashrate),
+    Hashrate(Box<gpp_core::Hashrate>),
     Ping,
     Reconnect,
     Stop,
@@ -345,7 +345,7 @@ async fn run(
                                         }
                                     }
                                     Command::Hashrate(hashrate) => {
-                                        if let Err(error) = session.report_hashrate(hashrate, now) {
+                                        if let Err(error) = session.report_hashrate(*hashrate, now) {
                                             session.report_error(error);
                                         }
                                     }
