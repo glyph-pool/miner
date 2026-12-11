@@ -5,7 +5,10 @@
 //! [`MiningSnapshot`] stays cheap.
 
 use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::fs::{OpenOptions, create_dir_all};
+use std::io::Write;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, OnceLock};
 
 use glyph_scorer::Device;
 
@@ -426,6 +429,34 @@ pub struct MiningSnapshot {
 pub const MAX_ERRORS: usize = 20;
 pub const MAX_LOGS: usize = 100;
 
+static LOG_SINK: OnceLock<Option<Mutex<std::fs::File>>> = OnceLock::new();
+
+/// Route bounded miner logs to a file in addition to the TUI/headless view.
+/// The path is process-wide and set once by the mining runtime.
+pub fn set_log_path(path: Option<PathBuf>) {
+    let sink = path.and_then(|path| {
+        if let Some(parent) = path.parent() {
+            let _ = create_dir_all(parent);
+        }
+        OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+            .ok()
+            .map(Mutex::new)
+    });
+    let _ = LOG_SINK.set(sink);
+}
+
+fn write_log(at: u64, level: LogLevel, message: &str) {
+    let Some(Some(sink)) = LOG_SINK.get() else {
+        return;
+    };
+    if let Ok(mut file) = sink.lock() {
+        let _ = writeln!(file, "{at} {level:?} {message}");
+    }
+}
+
 impl MiningSnapshot {
     pub fn initial(
         rig_configured: bool,
@@ -480,14 +511,9 @@ impl MiningSnapshot {
 
     /// Add one operator-facing event, newest first.
     pub fn push_log(&mut self, at: u64, level: LogLevel, message: impl Into<String>) {
-        self.logs.insert(
-            0,
-            LogEntry {
-                at,
-                level,
-                message: message.into(),
-            },
-        );
+        let message = message.into();
+        write_log(at, level, &message);
+        self.logs.insert(0, LogEntry { at, level, message });
         self.logs.truncate(MAX_LOGS);
     }
 }

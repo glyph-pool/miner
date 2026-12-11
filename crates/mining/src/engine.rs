@@ -1871,6 +1871,7 @@ mod tests {
             client_version: "test".into(),
             cache_dir: None,
             share_state_path: None,
+            log_path: None,
         }
     }
 

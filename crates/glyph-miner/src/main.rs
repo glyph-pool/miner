@@ -236,7 +236,15 @@ fn start_mining(
         client_version: VERSION.to_owned(),
         cache_dir: Some(artifact_cache_dir(env, home)),
         share_state_path: Some(mining::default_share_state_path()),
+        log_path: Some(default_log_path(home)),
     })
+}
+
+fn default_log_path(home: &Path) -> PathBuf {
+    home.join(".local")
+        .join("state")
+        .join("glyph-pool")
+        .join("miner.log")
 }
 
 fn artifact_cache_dir(env: &HashMap<String, String>, home: &Path) -> PathBuf {

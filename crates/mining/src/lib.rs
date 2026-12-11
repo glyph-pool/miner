@@ -43,6 +43,8 @@ pub struct MiningConfig {
     pub cache_dir: Option<PathBuf>,
     /// Pending-share store path; `None` disables durability.
     pub share_state_path: Option<PathBuf>,
+    /// Append-only miner log; `None` disables the file sink.
+    pub log_path: Option<PathBuf>,
 }
 
 /// Commands accepted by the mining supervisor. They are low-rate and cheap to
@@ -100,6 +102,7 @@ mod tests {
             client_version: "test".into(),
             cache_dir: None,
             share_state_path: None,
+            log_path: None,
         }
     }
 
