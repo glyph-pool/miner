@@ -907,7 +907,10 @@ impl std::fmt::Debug for Scorer {
 
 impl Drop for Scorer {
     fn drop(&mut self) {
-        self.shutdown();
+        // The library keeps one global context shared by every Scorer handle in
+        // this process. Dropping an old job's handle must not clear the context
+        // a replacement job just initialized; the next init replaces it and the
+        // process exit releases it.
     }
 }
 

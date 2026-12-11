@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use std::env;
 use std::fs::{File, OpenOptions};
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitCode};
+use std::process::{Child, Command, ExitCode, Stdio};
 use std::time::Duration;
 
 use config::{Config, ConfigError};
@@ -98,6 +98,7 @@ fn run(args: &[String]) -> Result<i32, CliError> {
             .is_some_and(|value| matches!(value.as_str(), "1" | "true" | "yes"));
     let rig = resolve_rig(&mut loaded.config, args, &env, &home, no_tui)?;
     let _gpu_lock = claim_gpu(&mut loaded.config, &env, &home)?;
+    let _gpu_workers = spawn_gpu_workers(args, &loaded.config, &env, no_tui)?;
     let handle = start_mining(&loaded.config, &env, &home, &rig.id);
     let _ = handle.commands.send(MiningCommand::Start);
 
@@ -205,6 +206,59 @@ fn persist_rig(storage: &Path, rig_id: &str) {
             error.code, error.message
         );
     }
+}
+
+/// Child workers started automatically for the rest of the rig's GPUs. They are
+/// headless and die with the parent; the parent keeps the TUI for its own GPU.
+struct GpuWorkers(Vec<Child>);
+
+impl Drop for GpuWorkers {
+    fn drop(&mut self) {
+        for child in &mut self.0 {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+fn spawn_gpu_workers(
+    args: &[String],
+    config: &Config,
+    env: &HashMap<String, String>,
+    no_tui: bool,
+) -> Result<Option<GpuWorkers>, CliError> {
+    if config.device == "cpu"
+        || env.get("GLYPH_SUPERVISED").is_some()
+        || args
+            .iter()
+            .any(|arg| arg == "--lane" || arg.starts_with("--lane="))
+    {
+        return Ok(None);
+    }
+    let gpus = discover_gpus();
+    if gpus.len() <= 1 {
+        return Ok(None);
+    }
+    let exe = std::env::current_exe()
+        .map_err(|error| CliError::plain(format!("cannot locate glyph-miner: {error}")))?;
+    let mut children = Vec::with_capacity(gpus.len() - 1);
+    for _ in 1..gpus.len() {
+        let mut command = Command::new(&exe);
+        command
+            .args(args)
+            .env("GLYPH_SUPERVISED", "1")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        if !no_tui && !args.iter().any(|arg| arg == "--no-tui") {
+            command.arg("--no-tui");
+        }
+        let child = command
+            .spawn()
+            .map_err(|error| CliError::plain(format!("cannot start GPU worker: {error}")))?;
+        children.push(child);
+    }
+    Ok(Some(GpuWorkers(children)))
 }
 
 /// Claims one local GPU automatically. The lease lane itself is assigned by the
