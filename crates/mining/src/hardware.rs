@@ -51,6 +51,10 @@ impl HardwareSampler {
         let cpu_active = !matches!(mode, Device::Gpu);
         let gpu_active = matches!(mode, Device::Gpu);
         let single_gpu = gpus.len() == 1;
+        // A GPU worker owns one physical device. Without this filter every
+        // worker would report all seven GPUs with a zero rate, and the pool
+        // dashboard would lose the lane's real hashrate.
+        let selected_gpu = selected_gpu();
 
         let mut devices = Vec::with_capacity(1 + gpus.len().min(MAX_GPUS));
         devices.push(HashrateDevice {
@@ -75,7 +79,11 @@ impl HardwareSampler {
         });
 
         for gpu in gpus.into_iter().take(MAX_GPUS) {
-            let measured = gpu_active && single_gpu;
+            let owns_device = selected_gpu.is_none_or(|index| index == gpu.index);
+            if gpu_active && selected_gpu.is_some() && !owns_device {
+                continue;
+            }
+            let measured = gpu_active && (single_gpu || (selected_gpu.is_some() && owns_device));
             devices.push(HashrateDevice {
                 id: format!("gpu{}", gpu.index),
                 hashes_per_second: if measured {
@@ -161,6 +169,17 @@ impl Default for HardwareSampler {
     fn default() -> Self {
         Self::new()
     }
+}
+
+/// Physical GPU index pinned into this process by `claim_gpu`.
+fn selected_gpu() -> Option<u32> {
+    std::env::var("CUDA_VISIBLE_DEVICES")
+        .ok()?
+        .split(',')
+        .next()?
+        .trim()
+        .parse()
+        .ok()
 }
 
 #[derive(Clone, Debug)]

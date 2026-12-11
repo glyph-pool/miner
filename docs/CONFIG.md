@@ -1,6 +1,6 @@
 # Configuration
 
-Configuration is resolved once, before the terminal UI opens, into an immutable `Config`
+Configuration is resolved once, before mining starts, into an immutable `Config`
 value. Each field keeps the source it came from (`cli`, `env`, `file`, or `default`), and the
 Settings page displays that provenance. A configuration error is reported on stderr as
 `glyph-miner: <code> <message>` with exit status 1; the UI never opens half configured.
@@ -285,10 +285,9 @@ Resolved values:
 4. Normalize and validate URLs, the Rig ID, device, accounting mode, channel, and
    auto-update.
 5. Resolve the Rig ID from CLI, environment, or the credential file; if none is available,
-   prompt on the terminal. See [`AUTH.md`](AUTH.md).
+   exit with `rig.missing`. See [`AUTH.md`](AUTH.md).
 6. Start the mining supervisor, which resolves the scorer candidate list, loads the library,
    selects the configured device, and reports its version, ABI, capabilities, and backend.
-7. Open the OpenTUI shell. Missing values remain explicit (`—`, `awaiting assignment`,
-   `scorer unavailable`); the UI does not fabricate state.
-8. On quit, send `Stop`: stop producing shares, close GPP/1, stop the scorer, restore the
-   terminal.
+7. Start line-oriented output. Missing values remain explicit (`-`, `awaiting assignment`,
+   `scorer unavailable`); the miner does not fabricate state.
+8. On SIGINT/SIGTERM, send `Stop`: stop producing shares, close GPP/1, and stop the scorer.

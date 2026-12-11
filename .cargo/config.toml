@@ -1,9 +1,3 @@
-# OpenTUI's Rust crates link a prebuilt native library instead of building it.
-# scripts/fetch-opentui.sh fills this directory with the pinned archive for the
-# host platform (Linux x64 or Windows x64).
-[env]
-OPENTUI_LIB_DIR = { value = "target/opentui-native", relative = true }
-
-# Match the native archive: static MSVC CRT plus OpenTUI's static library.
+# Match the static MSVC CRT used by the release build.
 [target.x86_64-pc-windows-msvc]
 rustflags = ["-C", "target-feature=+crt-static"]

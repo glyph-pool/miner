@@ -431,7 +431,7 @@ pub const MAX_LOGS: usize = 100;
 
 static LOG_SINK: OnceLock<Option<Mutex<std::fs::File>>> = OnceLock::new();
 
-/// Route bounded miner logs to a file in addition to the TUI/headless view.
+/// Route bounded miner logs to a file in addition to the line-oriented view.
 /// The path is process-wide and set once by the mining runtime.
 pub fn set_log_path(path: Option<PathBuf>) {
     let sink = path.and_then(|path| {

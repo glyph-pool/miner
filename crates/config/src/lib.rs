@@ -269,7 +269,7 @@ pub fn config_help() -> String {
         "  --accounting-mode <mode> solo | pplns (default: keep the pool's mode)",
         "  --channel <name>         stable | beta | nightly (default: stable)",
         "  --auto-update <mode>     notify | off (default: notify)",
-        "  --no-tui                 line-oriented headless mode (diagnostics on stdout)",
+        "  --no-tui                 accepted for compatibility; line-oriented output is the default",
         "  --help                   Print usage and exit",
         "  --version                Print version and exit",
         "",

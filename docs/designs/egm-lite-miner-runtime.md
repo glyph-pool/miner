@@ -3,7 +3,8 @@
 Status: checklist executed in this change set (assignment-approved scope).
 
 Scope: `miner/src` excluding `src/lib/update/**`, `install.sh`, release scripts.
-Contracts: `docs/PROTOCOL.md`, `docs/SCORER.md`, `docs/TUI.md`, `docs/ANN.md`,
+Historical runtime design. The TUI described below was removed; see
+`docs/LOGGING.md`. Contracts: `docs/PROTOCOL.md`, `docs/SCORER.md`, `docs/ANN.md`,
 `protocol/spec/03-messages.md`, `protocol/spec/04-jobs-shares.md`.
 
 ## Checklist

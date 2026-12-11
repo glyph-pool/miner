@@ -252,7 +252,7 @@ cap and may queue it; see [`PROTOCOL.md`](PROTOCOL.md).
 | Init status non-zero | `scorer.init_failed` |
 | Scoring call non-zero | mapped scorer code; worker stops with a fatal state |
 | Parent shift disagreement | `scorer.parent_shift_mismatch`; worker stops |
-| Thread exits | worker state `Stopped`, reason `scorer thread exited`; the TUI stays running |
+| Thread exits | worker state `Stopped`, reason `scorer thread exited`; the miner keeps running |
 
 A fatal scorer failure stops the worker but never submits an unscored candidate. On the
 next job or reconnect the worker is restarted from the current nonce position when one is

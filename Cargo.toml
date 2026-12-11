@@ -7,25 +7,22 @@ members = [
     "crates/mining",
     "crates/config",
     "crates/update",
-    "crates/ui",
     "crates/glyph-miner",
 ]
 
 [workspace.package]
-version = "0.2.38"
+version = "0.2.39"
 edition = "2024"
 rust-version = "1.88"
 license = "Apache-2.0"
 
 [workspace.dependencies]
-anyhow = "1"
 base64 = "0.22"
 directories = "6"
 fs2 = "0.4"
 futures-util = "0.3"
 libc = "0.2"
 libloading = "0.8"
-opentui = { version = "0.9.17", features = ["tokio"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 rmpv = "1"
 semver = "1"
@@ -47,6 +44,6 @@ lto = "thin"
 strip = true
 
 [workspace.metadata.scorer]
-version = "0.1.12"
+version = "0.1.15"
 abi = 2
 repository = "glyph-pool/scorer"

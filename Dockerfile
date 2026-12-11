@@ -3,16 +3,13 @@
 FROM rust:1.88-bookworm AS build
 
 RUN apt-get update \
- && apt-get install -y --no-install-recommends build-essential curl unzip ca-certificates \
+ && apt-get install -y --no-install-recommends build-essential ca-certificates \
  && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /build
 COPY . .
 
-# OpenTUI is linked statically on Linux; the native archive is pinned by the
-# fetch script and never committed.
-RUN sh scripts/fetch-opentui.sh --platform linux-x64 \
- && cargo build --release --locked --package glyph-miner
+RUN cargo build --release --locked --package glyph-miner
 
 FROM debian:bookworm-slim AS runtime
 

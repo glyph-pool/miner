@@ -1,9 +1,10 @@
 # Glyph Pool Miner
 
-Terminal miner for the Glyph Pool Qubic mining pool. The miner is a Rust binary
-using OpenTUI's native Rust renderer. It connects to the pool with a secret Rig
-ID, speaks GPP/1 over WSS and MessagePack, and delegates scoring to the native
-`libglyph_scorer` library through its C ABI.
+Line-oriented miner for the Glyph Pool Qubic mining pool. The miner is a Rust
+binary. It connects to the pool with a secret Rig ID, speaks GPP/1 over WSS and
+MessagePack, and delegates scoring to the native `libglyph_scorer` library
+through its C ABI. Runtime data is printed as timestamped events and a periodic
+summary; there is no terminal UI.
 
 There is no JavaScript runtime, no Bun, and no scorer worker script. Scoring
 runs on a dedicated Rust thread inside the miner process.
@@ -19,15 +20,14 @@ runs on a dedicated Rust thread inside the miner process.
   targets before scoring.
 - Loads the scorer library from an explicit path, beside the executable, or the
   cache. A missing library is a typed state, never a crash.
-- One operations page: header, summary, hashrate (live, 30-minute line,
-  CPU/GPU breakdown), shares, pool, per-device CPU/GPU cards, performance
-  averages, and a bottom log. `Ctrl+K` opens every setting with its source.
+- Timestamped connection, session, job, worker, scorer, and share events plus a
+  30-second summary with hashrate, attempts, candidates, verdicts, and RTT.
+- Writes the same bounded log to `$HOME/.local/state/glyph-pool/miner.log`.
 - Checks stable, beta, and nightly releases; verifies both binary and scorer
   checksums; installs atomically and keeps a rollback pair.
 
 ## Requirements
 
-- A terminal of at least 80 columns × 24 rows.
 - Linux x86_64 with glibc 2.32+, or Windows 10 1809+ x64.
 - The bundled scorer library beside the binary:
   `libglyph_scorer.so` on Linux, `libglyph_scorer.dll` on Windows.
@@ -64,27 +64,25 @@ The previous pair is kept as `<file>.rollback`.
 
 ## First run
 
-Create a rig in the pool dashboard, then run the miner and paste the Rig ID into
-the hidden prompt. The credential is stored at
-`~/.config/glyph-pool/credentials` with mode `0600` on Unix.
+Create a rig in the pool dashboard, then run the miner with its Rig ID. The
+credential is stored at `~/.config/glyph-pool/credentials` with mode `0600` on
+Unix.
 
 ```sh
-glyph-miner
-# automation; the value is visible to the process list
+glyph-miner --rig '<rig-id>'
+# or keep the secret out of the process list
 GLYPH_RIG_ID='<rig-id>' glyph-miner
 ```
 
-`Ctrl+K` shows the masked Rig ID, storage path, release channel, scorer
-backend/ABI, device, threads, lane, accounting mode, and update state. Press
-`?` for the keymap. `q` quits; pending shares require confirmation.
+The default output is line-oriented and safe for systemd, screen, tmux, Docker,
+and piped log collection. Stop with `Ctrl-C` or SIGTERM; pending shares are
+drained before exit.
 
 ## Build and test
 
-Rust 1.88 or later is required. OpenTUI's native library is downloaded by the
-pinned fetch script; it is not committed.
+Rust 1.88 or later is required.
 
 ```sh
-scripts/fetch-opentui.sh --platform linux-x64
 cargo build --release --package glyph-miner
 cargo test --workspace
 cargo clippy --workspace --all-targets -- -D warnings
@@ -92,9 +90,8 @@ cargo fmt --all -- --check
 ./target/release/glyph-miner --version
 ```
 
-Windows CI builds on `windows-latest` with the MSVC target and the static
-OpenTUI archive. The binary is self-contained; the scorer DLL is shipped beside
-it.
+Windows CI builds on `windows-latest` with the MSVC target. The binary is
+self-contained; the scorer DLL is shipped beside it.
 
 ## Commands
 
@@ -168,8 +165,7 @@ crates/glyph-scorer  C ABI loader, device selection, rating, nonce
 crates/mining        runtime, scorer thread, snapshots, persistence
 crates/config        CLI/env/TOML precedence, credentials
 crates/update        manifest, channels, checksum, install/rollback
-crates/ui            OpenTUI shell, widgets, pages
-crates/glyph-miner   binary entrypoint
+crates/glyph-miner   binary entrypoint and line-oriented output
 ```
 
 ### Leases
@@ -179,8 +175,8 @@ One lease per GPU, never more than one lease for the same GPU.
 - **GPU rigs:** run one command with no lane argument. The miner starts one
   worker per GPU automatically: each claims a free local GPU with an OS lock,
   pins `CUDA_VISIBLE_DEVICES`, and the pool assigns its lease lane. The parent
-  keeps the TUI for its own GPU; the other workers are headless and stop with
-  the parent. More workers than GPUs fails with `gpu.busy` instead of sharing a
+  keeps the first GPU for its own scoring loop; the other workers are headless
+  and stop with the parent. More workers than GPUs fails with `gpu.busy` instead of sharing a
   device.
 - **CPU rigs:** one process, exactly one lease.
 - `--lane` is only a local GPU-index override for unusual environments; it

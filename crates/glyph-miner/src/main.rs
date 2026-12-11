@@ -1,5 +1,5 @@
 //! `glyph-miner` entrypoint: configuration, rig credential resolution, mining
-//! supervisor wiring, and the OpenTUI shell.
+//! supervisor wiring, and line-oriented runtime output.
 
 mod headless;
 mod update_cli;
@@ -10,12 +10,10 @@ use std::fs::{File, OpenOptions};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitCode, Stdio};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
 
 use config::{Config, ConfigError};
 use glyph_scorer::ScorerLibrarySearch;
 use mining::{MiningCommand, MiningConfig, MiningHandle};
-use ui::UiConfig;
 
 /// Miner version comes from the workspace crate version; the release workflow
 /// refuses tags that disagree with it.
@@ -111,36 +109,32 @@ fn run(args: &[String]) -> Result<i32, CliError> {
         // the machine and starve the CUDA submission path.
         loaded.config.threads = 1;
         if env.contains_key("GLYPH_SUPERVISED") {
-            // The parent owns the TUI and the command path. Keep headless GPU
-            // workers below it so a full batch never makes the rig unresponsive.
+            // Keep GPU worker processes below the parent's scoring thread so
+            // one saturating batch cannot make the machine unresponsive.
             #[cfg(unix)]
             unsafe {
                 libc::setpriority(libc::PRIO_PROCESS, 0, 10);
             }
         }
     }
-    let no_tui = args.iter().any(|argument| argument == "--no-tui")
-        || env
-            .get("GLYPH_NO_TUI")
-            .is_some_and(|value| matches!(value.as_str(), "1" | "true" | "yes"));
-    let rig = resolve_rig(&mut loaded.config, args, &env, &home, no_tui)?;
+    let rig = resolve_rig(&loaded.config, args, &env, &home)?;
     let _gpu_lock = claim_gpu(&mut loaded.config, &env, &home)?;
-    let _gpu_workers = spawn_gpu_workers(args, &loaded.config, &env, &home, no_tui)?;
+    let _gpu_workers = spawn_gpu_workers(args, &loaded.config, &env, &home)?;
     let handle = start_mining(&loaded.config, &env, &home, &rig.id);
     let _ = handle.commands.send(MiningCommand::Start);
 
-    if no_tui {
-        return headless::run(handle).map(|()| 0).map_err(CliError::plain);
-    }
+    println!(
+        "glyph-miner {VERSION} rig={} source={} api={} ws={} device={} threads={} credentials={}",
+        rig.masked,
+        rig.source,
+        loaded.config.api_url,
+        loaded.config.ws_url,
+        loaded.config.device,
+        loaded.config.threads,
+        rig.storage.display(),
+    );
 
-    let mut ui_config = ui_config(&loaded.config, &loaded.sources, &rig);
-    ui_config.update_available = update_available(&loaded.config, &env);
-    let stop = handle.commands.clone();
-    let result = ui::run(ui_config, handle);
-    let _ = stop.send(MiningCommand::Stop);
-
-    result.map_err(|error| CliError::plain(format!("{error:#}")))?;
-    Ok(0)
+    headless::run(handle).map(|()| 0).map_err(CliError::plain)
 }
 
 /// The effective rig credential and where it came from. The value is never
@@ -153,11 +147,10 @@ struct Rig {
 }
 
 fn resolve_rig(
-    config: &mut Config,
+    config: &Config,
     args: &[String],
     env: &HashMap<String, String>,
     home: &Path,
-    no_tui: bool,
 ) -> Result<Rig, CliError> {
     let storage = config::default_credentials_path(home);
     if let Some(rig_id) = config.rig_id.clone() {
@@ -179,36 +172,10 @@ fn resolve_rig(
 
     match config::read_credentials(&storage).map_err(CliError::from_config)? {
         Some(credentials) => Ok(rig_from(credentials.rig_id, "file", storage)),
-        None if no_tui => Err(CliError::coded(
+        None => Err(CliError::coded(
             "rig.missing",
-            "no rig ID is configured; pass --rig or write the credentials file before using --no-tui",
+            "no rig ID is configured; pass --rig or write ~/.config/glyph-pool/credentials",
         )),
-        None => {
-            let defaults = ui::setup::SetupDefaults {
-                rig_id: String::new(),
-                device: config.device.clone(),
-                threads: config.threads,
-                accounting_mode: config.accounting_mode.clone(),
-                channel: config.channel.clone(),
-            };
-            let Some(setup) = ui::setup::run(defaults)
-                .map_err(|error| CliError::plain(format!("setup: {error:#}")))?
-            else {
-                return Err(CliError::coded("setup.cancelled", "setup cancelled"));
-            };
-            config.device = setup.device;
-            config.threads = setup.threads;
-            config.accounting_mode = setup.accounting_mode;
-            config.channel = setup.channel;
-            if let Err(error) = config::save(&config.config_path, config) {
-                eprintln!(
-                    "glyph-miner: {} {}; setup will be applied for this run only",
-                    error.code, error.message
-                );
-            }
-            persist_rig(&storage, &setup.rig_id);
-            Ok(rig_from(setup.rig_id, "setup", storage))
-        }
     }
 }
 
@@ -236,8 +203,8 @@ fn persist_rig(storage: &Path, rig_id: &str) {
 }
 
 /// Child workers started automatically for the rest of the rig's GPUs. They are
-/// headless, supervised, and die with the parent; the parent keeps the TUI for
-/// its own GPU.
+/// headless, supervised, and die with the parent; the parent keeps the first
+/// GPU for its own scoring loop.
 struct WorkerPool {
     children: Vec<Child>,
     exe: std::path::PathBuf,
@@ -266,7 +233,8 @@ impl Drop for GpuWorkers {
 fn gpu_child_command(
     exe: &std::path::Path,
     args: &[String],
-    stderr: std::process::Stdio,
+    stdout: Stdio,
+    stderr: Stdio,
     slot: usize,
 ) -> Command {
     let mut command = Command::new(exe);
@@ -280,22 +248,24 @@ fn gpu_child_command(
         // inheriting the parent's CUDA_VISIBLE_DEVICES.
         .env_remove("CUDA_VISIBLE_DEVICES")
         .stdin(Stdio::null())
-        .stdout(Stdio::null())
+        .stdout(stdout)
         .stderr(stderr);
-    if !args.iter().any(|arg| arg == "--no-tui") {
-        command.arg("--no-tui");
-    }
     command
 }
 
-fn worker_stderr(home: &Path, slot: usize) -> Stdio {
+fn worker_logs(home: &Path, slot: usize) -> (Stdio, Stdio) {
     let directory = home.join(".local").join("state").join("glyph-pool");
     let _ = std::fs::create_dir_all(&directory);
     let path = directory.join(format!("gpu-worker-{slot}.log"));
-    match OpenOptions::new().create(true).append(true).open(path) {
-        Ok(file) => Stdio::from(file),
-        Err(_) => Stdio::null(),
-    }
+    let open = || {
+        OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+            .map(Stdio::from)
+            .unwrap_or_else(|_| Stdio::null())
+    };
+    (open(), open())
 }
 
 fn spawn_gpu_workers(
@@ -303,7 +273,6 @@ fn spawn_gpu_workers(
     config: &Config,
     env: &HashMap<String, String>,
     home: &Path,
-    _no_tui: bool,
 ) -> Result<Option<GpuWorkers>, CliError> {
     if config.device == "cpu"
         || env.contains_key("GLYPH_SUPERVISED")
@@ -335,9 +304,14 @@ fn spawn_gpu_workers(
     {
         let mut state = pool.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         for _ in 0..count {
-            let stderr = worker_stderr(home, state.children.len());
-            let mut command =
-                gpu_child_command(&state.exe, &state.args, stderr, state.children.len());
+            let (stdout, stderr) = worker_logs(home, state.children.len());
+            let mut command = gpu_child_command(
+                &state.exe,
+                &state.args,
+                stdout,
+                stderr,
+                state.children.len(),
+            );
             let child = command
                 .spawn()
                 .map_err(|error| CliError::plain(format!("cannot start GPU worker: {error}")))?;
@@ -370,9 +344,14 @@ fn spawn_gpu_workers(
                 if state.children.len() < state.count
                     && std::time::Instant::now() >= state.next_spawn_at
                 {
-                    let stderr = worker_stderr(&supervisor_home, state.children.len());
-                    let mut command =
-                        gpu_child_command(&state.exe, &state.args, stderr, state.children.len());
+                    let (stdout, stderr) = worker_logs(&supervisor_home, state.children.len());
+                    let mut command = gpu_child_command(
+                        &state.exe,
+                        &state.args,
+                        stdout,
+                        stderr,
+                        state.children.len(),
+                    );
                     if let Ok(child) = command.spawn() {
                         state.children.push(child);
                     }
@@ -534,52 +513,6 @@ fn device(value: &str) -> glyph_scorer::Device {
         "auto" => glyph_scorer::Device::Auto,
         _ => glyph_scorer::Device::Cpu,
     }
-}
-
-fn ui_config(config: &Config, sources: &config::Sources, rig: &Rig) -> UiConfig {
-    let mut ui = UiConfig::new(
-        config.api_url.clone(),
-        config.config_path.clone(),
-        VERSION.to_owned(),
-        config.channel.clone(),
-    );
-    ui.rig_masked = Some(rig.masked.clone());
-    ui.rig_source = rig.source.to_owned();
-    ui.rig_storage = Some(rig.storage.clone());
-    ui.ws_url = config.ws_url.clone();
-    ui.accounting_mode = config.accounting_mode.clone();
-    ui.update_check = config.update_check;
-    ui.threads = config.threads;
-    ui.device = config.device.clone();
-    ui.lane = config.lane;
-    ui.scorer_path = config.scorer_path.clone();
-    ui.sources = sources
-        .iter()
-        .map(|(key, source)| (key.as_str().to_owned(), source.as_str().to_owned()))
-        .collect();
-    ui
-}
-
-fn update_available(config: &Config, env: &HashMap<String, String>) -> Option<String> {
-    if !config.update_check {
-        return None;
-    }
-    let channel = update::Channel::parse(&config.channel)?;
-    let manifest_url = update::resolve_manifest_url(env, channel).ok()?;
-    let options = update::CheckOptions::new(manifest_url, channel, VERSION);
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .ok()?;
-    let check = runtime.block_on(async {
-        tokio::time::timeout(Duration::from_secs(2), update::check_for_update(&options))
-            .await
-            .ok()?
-            .ok()
-    })?;
-    check
-        .update_available
-        .then(|| format!("v{} available", check.release.version))
 }
 
 pub fn environment() -> HashMap<String, String> {

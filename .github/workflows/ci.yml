@@ -40,9 +40,6 @@ jobs:
       - name: Cache Rust build
         uses: Swatinem/rust-cache@v2
 
-      - name: Fetch OpenTUI native library
-        run: scripts/fetch-opentui.sh --platform linux-x64
-
       - name: Format
         run: cargo fmt --all -- --check
 

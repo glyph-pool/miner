@@ -18,5 +18,4 @@ glyph-scorer = { path = "../glyph-scorer" }
 libc.workspace = true
 mining = { path = "../mining" }
 tokio.workspace = true
-ui = { path = "../ui" }
 update = { path = "../update" }

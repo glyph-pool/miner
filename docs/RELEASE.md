@@ -25,11 +25,9 @@ The release ships two targets and no others:
 | `linux-x64` | `ubuntu-latest` | `x86_64-unknown-linux-gnu` | `glyph-miner-linux-x64` | `libglyph_scorer-linux-x64.so` |
 | `windows-x64` | `windows-latest` | `x86_64-pc-windows-msvc` | `glyph-miner-windows-x64.exe` | `libglyph_scorer-windows-x64.dll` |
 
-Both binaries link OpenTUI statically. The build fetches the pinned native archive with
-`scripts/fetch-opentui.sh --platform <target>` (OpenTUI `0.9.17`), and the workflow rejects
-a Linux binary whose `ldd` output mentions `libopentui`. Windows is built natively with the
-MSVC target; `.cargo/config.toml` sets `+crt-static`, and the workflow checks the output
-starts with the `MZ` PE magic.
+Both binaries are plain Rust executables with no terminal-library linkage. Windows is
+built natively with the MSVC target; `.cargo/config.toml` sets `+crt-static`, and the
+workflow checks the output starts with the `MZ` PE magic.
 
 ## Channels
 
@@ -142,11 +140,10 @@ nightly  <base>/download/nightly/manifest.json
    must be reachable from `origin/main`, and its base version must equal the `glyph-miner`
    crate version. `[workspace.metadata.scorer]` must pin both `version` and `abi`.
 2. **Build.** A matrix builds `linux-x64` and `windows-x64` natively with
-   `dtolnay/rust-toolchain@stable`, fetches the pinned OpenTUI archive, and runs
+   `dtolnay/rust-toolchain@stable`, and runs
    `cargo build --release --locked --package glyph-miner --target <rust-target>`.
 3. **Verify output.** The binary must be non-empty, Windows output must start with `4d5a`,
-   Linux output must not dynamically link `libopentui`, and `--version` must print exactly
-   `glyph-miner <tag version without v>`. Each bundle is uploaded as
+   and `--version` must print exactly `glyph-miner <tag version without v>`. Each bundle is uploaded as
    `miner-bundle-<target>`.
 4. **Bundle the scorer.** The release job downloads `manifest.json` from the
    `scorer-v<version>` release, requires matching `version` and `abiVersion`, requires a
@@ -159,8 +156,8 @@ nightly  <base>/download/nightly/manifest.json
    positive sizes, 64-hex digests, HTTPS URLs, and matching scorer ABI on every asset.
 6. **Publish.** The versioned release is created with `--verify-tag`. Stable releases are
    marked latest; beta and nightly releases are marked prerelease. Release notes state the
-   channel, scorer version and ABI, and that each platform ships the Rust binary with a
-   statically linked OpenTUI plus the platform-local scorer library.
+   channel, scorer version and ABI, and that each platform ships the Rust binary plus the
+   platform-local scorer library.
 7. **Rolling channels.** For beta and nightly the workflow also creates or updates the
    `beta`/`nightly` release with `manifest.json`, `SHA256SUMS`, and the four binaries so
    channel installs resolve to the newest verified build.
@@ -309,7 +306,6 @@ sh install.sh --dry-run
 cargo test -p update --test update
 cargo test -p gpp-core --test fixtures   # needs the sibling protocol/fixtures checkout
 cargo test -p glyph-scorer
-scripts/fetch-opentui.sh --platform linux-x64
 cargo build --release --locked --package glyph-miner
 ./target/release/glyph-miner --version
 ```

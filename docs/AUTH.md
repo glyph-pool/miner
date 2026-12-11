@@ -82,26 +82,20 @@ legacy `apiOrigin` field is accepted and ignored rather than enforced.
 
 ## First run
 
-The prompt happens before the terminal UI opens, after config resolution, when no `--rig`,
-`GLYPH_RIG_ID`, or stored credential is available.
+There is no interactive prompt. The miner exits with `rig.missing` when no
+credential is available, because headless installations are often supervised
+and must never block waiting for a terminal.
 
-```text
-Rig ID:
-```
-
-- Input is read with hidden echo from the terminal.
-- `Enter` submits; the value is trimmed and validated, then written to the credential file.
-- If stdin is not a terminal, the miner exits with `rig.missing` instead of waiting:
-  `a rig ID is required; set GLYPH_RIG_ID or run in a terminal to enter it`.
-- If the write fails, the run continues with the credential in memory and reports the
-  storage error as a warning.
-
-There is no in-UI rig credential page. The UI starts only after a credential is resolved.
+Supply the credential once with `--rig <id>` or `GLYPH_RIG_ID`; the miner writes
+it to `~/.config/glyph-pool/credentials` with mode `0600`. Alternatively, write
+that file yourself as `{"rigId":"..."}`. The value is trimmed and validated
+before use.
 
 ## Replacing and forgetting
 
-There are no Replace or Forget controls in the TUI. Settings shows the masked Rig ID, its
-source, and the credential file path; the Workers page shows the rotate/revoke guidance.
+The startup banner prints the masked Rig ID, its source, and the credential file
+path. To forget a credential, stop the miner and remove
+`~/.config/glyph-pool/credentials`.
 
 To **replace** a credential:
 

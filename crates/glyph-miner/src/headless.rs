@@ -1,11 +1,13 @@
-//! Line-oriented headless mode. This is the diagnostic surface for a rig:
-//! no terminal state, no alternate screen, every state change on stdout.
+//! Line-oriented runtime output. This is the default surface for a rig: no
+//! terminal state, no alternate screen, and every state change on stdout.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use mining::{ConnectionState, LogLevel, MiningCommand, MiningHandle, MiningSnapshot};
+
+const SUMMARY_INTERVAL_MS: u64 = 30_000;
 
 pub fn run(handle: MiningHandle) -> Result<(), String> {
     let stop = Arc::new(AtomicBool::new(false));
@@ -23,14 +25,14 @@ pub fn run(handle: MiningHandle) -> Result<(), String> {
     while !stop.load(Ordering::SeqCst) {
         match handle.snapshots.recv_timeout(Duration::from_millis(500)) {
             Ok(snapshot) => {
-                log_snapshot(
+                emit_changes(
                     &snapshot,
                     previous.as_ref(),
                     &mut last_error_count,
                     &mut last_log_at,
                 );
                 let now = snapshot.updated_at;
-                if now.saturating_sub(last_summary) >= 10_000 {
+                if now.saturating_sub(last_summary) >= SUMMARY_INTERVAL_MS {
                     last_summary = now;
                     print_summary(&snapshot);
                 }
@@ -42,50 +44,120 @@ pub fn run(handle: MiningHandle) -> Result<(), String> {
     }
 
     let _ = handle.commands.send(MiningCommand::Stop);
-    println!("glyph-miner headless: stopping");
+    println!("{} INFO miner stopping", timestamp(now_ms()));
     Ok(())
 }
 
-fn log_snapshot(
+fn emit_changes(
     snapshot: &MiningSnapshot,
     previous: Option<&MiningSnapshot>,
     last_error_count: &mut usize,
     last_log_at: &mut u64,
 ) {
-    let changed = previous.is_none_or(|old| {
-        old.connection != snapshot.connection
-            || old.session_id != snapshot.session_id
-            || old.reconnecting != snapshot.reconnecting
-            || old.paused != snapshot.paused
-            || old.job.as_ref().map(|job| &job.job_id)
-                != snapshot.job.as_ref().map(|job| &job.job_id)
-            || old.hashrate != snapshot.hashrate
-            || old.worker.state != snapshot.worker.state
-            || old.scorer.state != snapshot.scorer.state
-            || old.shares.accepted != snapshot.shares.accepted
-            || old.shares.rejected != snapshot.shares.rejected
-    });
-    if changed {
+    let first = previous.is_none();
+    let old = previous;
+
+    if first {
         println!(
-            "{} conn={:?} session={} job={} rate={} worker={:?} scorer={:?} shares={}/{} reconnecting={}",
+            "{} INFO miner starting rig={} endpoint={} device={:?} accounting={}",
             timestamp(snapshot.updated_at),
-            snapshot.connection,
-            snapshot.session_id.as_deref().unwrap_or("-"),
+            snapshot.rig_label,
+            snapshot.endpoint,
+            snapshot.device,
+            snapshot.accounting_mode.as_deref().unwrap_or("pool"),
+        );
+    }
+
+    if old.is_none_or(|old| {
+        old.connection != snapshot.connection || old.reconnecting != snapshot.reconnecting
+    }) {
+        let level = if snapshot.reconnecting {
+            "WARN"
+        } else {
+            "INFO"
+        };
+        println!(
+            "{} {} connection={} reconnecting={}",
+            timestamp(snapshot.updated_at),
+            level,
+            connection_label(snapshot.connection),
+            snapshot.reconnecting,
+        );
+    }
+
+    if old.is_none_or(|old| old.session_id != snapshot.session_id)
+        && let Some(session) = snapshot.session_id.as_deref()
+    {
+        println!(
+            "{} INFO session={} rtt={}",
+            timestamp(snapshot.updated_at),
+            session,
             snapshot
-                .job
-                .as_ref()
-                .map(|job| job.job_id.as_str())
-                .unwrap_or("-"),
+                .rtt_ms
+                .map(|rtt| format!("{rtt:.0}ms"))
+                .unwrap_or_else(|| "-".to_owned()),
+        );
+    }
+
+    if !first && old.is_some_and(|old| old.paused != snapshot.paused) {
+        println!(
+            "{} INFO miner {}",
+            timestamp(snapshot.updated_at),
+            if snapshot.paused { "paused" } else { "resumed" }
+        );
+    }
+
+    if old.and_then(|old| old.job.as_ref().map(|job| job.job_id.as_str()))
+        != snapshot.job.as_ref().map(|job| job.job_id.as_str())
+    {
+        match snapshot.job.as_ref() {
+            Some(job) => println!(
+                "{} INFO job={} epoch={} deadline={} parent_score={}",
+                timestamp(snapshot.updated_at),
+                job.job_id,
+                job.epoch,
+                timestamp(job.deadline),
+                job.parent_score,
+            ),
+            None => println!("{} INFO job=none", timestamp(snapshot.updated_at)),
+        }
+    }
+
+    if old.is_none_or(|old| old.scorer.state != snapshot.scorer.state) {
+        println!(
+            "{} INFO scorer={:?} backend={} version={}",
+            timestamp(snapshot.updated_at),
+            snapshot.scorer.state,
+            snapshot.scorer.backend.as_deref().unwrap_or("-"),
+            snapshot.scorer.version.as_deref().unwrap_or("-"),
+        );
+    }
+
+    if old.is_none_or(|old| old.worker.state != snapshot.worker.state) {
+        println!(
+            "{} INFO worker={:?} attempts={} candidates={} rate={}",
+            timestamp(snapshot.updated_at),
+            snapshot.worker.state,
+            snapshot.worker.attempts,
+            snapshot.worker.candidates,
             snapshot
                 .hashrate
                 .as_ref()
                 .map(|rate| rate.hashes_per_second.as_str())
                 .unwrap_or("-"),
-            snapshot.worker.state,
-            snapshot.scorer.state,
+        );
+    }
+
+    if old.is_none_or(|old| shares_changed(&old.shares, &snapshot.shares)) {
+        println!(
+            "{} INFO shares accepted={} rejected={} stale={} pending={} duplicates={} dropped={}",
+            timestamp(snapshot.updated_at),
             snapshot.shares.accepted,
             snapshot.shares.rejected,
-            snapshot.reconnecting,
+            snapshot.shares.stale,
+            snapshot.shares.provider_pending,
+            snapshot.shares.duplicates,
+            snapshot.shares.dropped,
         );
     }
 
@@ -104,6 +176,7 @@ fn log_snapshot(
         }
         *last_error_count = snapshot.errors.len();
     }
+
     for entry in snapshot.logs.iter().rev() {
         if entry.at <= *last_log_at {
             continue;
@@ -116,12 +189,18 @@ fn log_snapshot(
         println!("{} {} {}", timestamp(entry.at), level, entry.message);
         *last_log_at = (*last_log_at).max(entry.at);
     }
-    if snapshot.connection == ConnectionState::Closed && snapshot.reconnecting {
-        println!(
-            "{} WARN connection closed; reconnecting",
-            timestamp(snapshot.updated_at)
-        );
-    }
+}
+
+fn shares_changed(old: &mining::SharesView, new: &mining::SharesView) -> bool {
+    old.submitted != new.submitted
+        || old.inflight != new.inflight
+        || old.queued != new.queued
+        || old.accepted != new.accepted
+        || old.rejected != new.rejected
+        || old.stale != new.stale
+        || old.provider_pending != new.provider_pending
+        || old.duplicates != new.duplicates
+        || old.dropped != new.dropped
 }
 
 fn print_summary(snapshot: &MiningSnapshot) {
@@ -131,9 +210,9 @@ fn print_summary(snapshot: &MiningSnapshot) {
         .map(|job| format!("{} epoch={}", job.job_id, job.epoch))
         .unwrap_or_else(|| "none".to_owned());
     println!(
-        "{} SUMMARY conn={:?} job={} rate={} attempts={} candidates={} accepted={} rejected={} errors={}",
+        "{} SUMMARY conn={} job={} rate={} attempts={} candidates={} accepted={} rejected={} stale={} pending={} rtt={}",
         timestamp(snapshot.updated_at),
-        snapshot.connection,
+        connection_label(snapshot.connection),
         job,
         snapshot
             .hashrate
@@ -144,8 +223,73 @@ fn print_summary(snapshot: &MiningSnapshot) {
         snapshot.worker.candidates,
         snapshot.shares.accepted,
         snapshot.shares.rejected,
-        snapshot.errors.len(),
+        snapshot.shares.stale,
+        snapshot.shares.provider_pending,
+        snapshot
+            .rtt_ms
+            .map(|rtt| format!("{rtt:.0}ms"))
+            .unwrap_or_else(|| "-".to_owned()),
     );
+    if let Some(hashrate) = snapshot.hashrate.as_ref() {
+        for device in &hashrate.devices {
+            let model = device.model.as_deref().unwrap_or("-");
+            let mut parts = vec![
+                format!("id={}", device.id),
+                format!("kind={}", device.kind.as_deref().unwrap_or("-")),
+                format!("rate={}", device.hashes_per_second),
+            ];
+            if device.model.is_some() {
+                parts.push(format!("model={model}"));
+            }
+            if let Some(value) = device.utilization_percent {
+                parts.push(format!("util={value:.0}%"));
+            }
+            if let Some(value) = device.temperature_c {
+                parts.push(format!("temp={value:.0}C"));
+            }
+            if let Some(value) = device.power_w {
+                parts.push(format!("power={value:.0}W"));
+            }
+            if let Some(value) = device.fan_percent {
+                parts.push(format!("fan={value:.0}%"));
+            }
+            if let Some(value) = device.core_clock_mhz {
+                parts.push(format!("core={value}MHz"));
+            }
+            if let Some(value) = device.memory_clock_mhz {
+                parts.push(format!("mem={value}MHz"));
+            }
+            if let (Some(used), Some(total)) = (device.memory_used_mb, device.memory_total_mb) {
+                parts.push(format!("vram={used}/{total}MB"));
+            }
+            if let Some(value) = device.threads {
+                parts.push(format!("threads={value}"));
+            }
+            println!(
+                "{} DEVICE {}",
+                timestamp(snapshot.updated_at),
+                parts.join(" ")
+            );
+        }
+    }
+}
+
+fn connection_label(state: ConnectionState) -> &'static str {
+    match state {
+        ConnectionState::Connecting => "connecting",
+        ConnectionState::Handshaking => "handshaking",
+        ConnectionState::Ready => "ready",
+        ConnectionState::Unassigned => "unassigned",
+        ConnectionState::Degraded => "degraded",
+        ConnectionState::Closed => "closed",
+    }
+}
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_millis() as u64)
+        .unwrap_or(0)
 }
 
 fn timestamp(ms: u64) -> String {
