@@ -12,6 +12,9 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 const QUEUE_FILE_VERSION: u32 = 1;
+// Bumped when the semantics of persisted totals change. Version 1 resets the
+// pre-fix totals that were inflated by cross-lane provider verdict fan-out.
+const SHARE_TOTALS_VERSION: u32 = 1;
 pub const DEFAULT_MAX_ENTRIES: usize = 4096;
 
 /// One unresolved share persisted before its frame is written. The envelope id
@@ -79,6 +82,8 @@ struct FileDocument {
     entries: Vec<PendingShareRecord>,
     #[serde(default)]
     totals: ShareTotals,
+    #[serde(default)]
+    totals_version: u32,
 }
 
 /// Default unresolved-share path: `$XDG_STATE_HOME/glyph-pool/pending-shares.json`
@@ -175,7 +180,14 @@ impl ShareStateStore {
         }
         PendingShareLoad {
             records: document.entries,
-            totals: document.totals,
+            // Old files counted provider-final verdicts from every lane. Keep
+            // their pending queue, but discard the inflated historical totals;
+            // new final verdicts are scoped to this worker's own shares.
+            totals: if document.totals_version < SHARE_TOTALS_VERSION {
+                ShareTotals::default()
+            } else {
+                document.totals
+            },
             corrupt: false,
         }
     }
@@ -244,6 +256,7 @@ impl ShareStateStore {
             v: QUEUE_FILE_VERSION,
             entries: entries.to_vec(),
             totals,
+            totals_version: SHARE_TOTALS_VERSION,
         })?;
         let temporary = temporary_path(&self.path);
         let result = write_private(&temporary, &body)

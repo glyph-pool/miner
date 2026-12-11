@@ -1199,6 +1199,19 @@ impl Session {
     }
 
     fn apply_verdict(&mut self, verdict: gpp_core::Verdict, at: u64) -> Vec<Action> {
+        // Provider-final verdicts are polled per user, so every lane sees the
+        // whole rig's stream. A worker may only count a provider result for a
+        // share it actually submitted; otherwise each lane would count the
+        // same accepted share and the dashboard would multiply the total.
+        if verdict.stage == "provider"
+            && !self
+                .pending_records
+                .iter()
+                .any(|share_id| share_id == &verdict.share_id)
+            && !self.verdicts.contains_key(&verdict.share_id)
+        {
+            return Vec::new();
+        }
         if self
             .verdicts
             .get(&verdict.share_id)
@@ -2438,10 +2451,15 @@ mod tests {
             }),
             1_500,
         );
+        let submitted_share_id = session
+            .pending_records
+            .back()
+            .expect("candidate persisted")
+            .clone();
 
         session.on_client_event(
             Event::Verdict(gpp_core::Verdict {
-                share_id: gpp_core::new_uuid_v7(),
+                share_id: submitted_share_id,
                 status: "accepted".into(),
                 stage: "provider".into(),
                 final_: false,
