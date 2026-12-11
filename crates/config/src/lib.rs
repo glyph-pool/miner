@@ -264,7 +264,7 @@ pub fn config_help() -> String {
         "  --scorer <path>          Scorer shared-library path (default: bundled)",
         "  --device <mode>          cpu | gpu | auto (default: cpu; gpu fails closed)",
         "  --threads <n>            scoring threads (1-256; default: available CPUs - 1)",
-        "  --lane <n>               GPU lane index (0-31; default 0)",
+        "  --lane <n>               GPU index override (pool assigns lease lanes)",
         "  --rig <id>               Rig ID credential (or GLYPH_RIG_ID)",
         "  --accounting-mode <mode> solo | pplns (default: keep the pool's mode)",
         "  --channel <name>         stable | beta | nightly (default: stable)",

@@ -282,7 +282,10 @@ impl Session {
         let frame = wire::hello_frame(
             &wire::Hello {
                 rig_id: &config.rig_id,
-                lane: config.lane,
+                // The pool assigns the lease lane; the miner only claims a
+                // local GPU. An explicit lane is a local GPU override, not a
+                // protocol lane.
+                lane: None,
                 client_version: &config.client_version,
                 platform: &config.platform,
                 arch: &config.arch,

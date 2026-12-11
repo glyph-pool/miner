@@ -176,9 +176,11 @@ crates/glyph-miner   binary entrypoint
 
 One lease per GPU, never more than one lease for the same GPU.
 
-- **GPU rigs:** run one process per GPU with `--lane <gpu-index>`, e.g.
-  `glyph-miner --lane 0`, `glyph-miner --lane 1`. Each process pins
-  `CUDA_VISIBLE_DEVICES` to that index and holds exactly one identity lease.
-  Reusing the same lane replaces the session; it does not create a second lease
-  for the same GPU.
-- **CPU rigs:** one process, exactly one lease; do not use `--lane`.
+- **GPU rigs:** start one process per GPU with the same rig ID and no lane
+  argument. Each process claims one free local GPU with an OS lock, pins
+  `CUDA_VISIBLE_DEVICES`, and the pool assigns its lease lane automatically.
+  Starting more processes than GPUs fails with `gpu.busy` instead of sharing a
+  device.
+- **CPU rigs:** one process, exactly one lease.
+- `--lane` is only a local GPU-index override for unusual environments; it is
+  never sent to the pool and does not choose a lease lane.

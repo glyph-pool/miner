@@ -13,6 +13,7 @@ path = "src/main.rs"
 config = { path = "../config" }
 ctrlc = "3"
 directories.workspace = true
+fs2.workspace = true
 glyph-scorer = { path = "../glyph-scorer" }
 mining = { path = "../mining" }
 tokio.workspace = true

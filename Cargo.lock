@@ -103,7 +103,7 @@ dependencies = [
 
 [[package]]
 name = "config"
-version = "0.2.20"
+version = "0.2.21"
 dependencies = [
  "serde",
  "serde_json",
@@ -233,6 +233,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "fs2"
+version = "0.4.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9564fc758e15025b46aa6643b1b77d047d1a56a1aea6e01002ac0c7026876213"
+dependencies = [
+ "libc",
+ "winapi",
+]
+
+[[package]]
 name = "futures-channel"
 version = "0.3.34"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -335,11 +345,12 @@ dependencies = [
 
 [[package]]
 name = "glyph-miner"
-version = "0.2.20"
+version = "0.2.21"
 dependencies = [
  "config",
  "ctrlc",
  "directories",
+ "fs2",
  "glyph-scorer",
  "mining",
  "tokio",
@@ -349,7 +360,7 @@ dependencies = [
 
 [[package]]
 name = "glyph-scorer"
-version = "0.2.20"
+version = "0.2.21"
 dependencies = [
  "getrandom 0.3.4",
  "gpp-core",
@@ -358,7 +369,7 @@ dependencies = [
 
 [[package]]
 name = "gpp-client"
-version = "0.2.20"
+version = "0.2.21"
 dependencies = [
  "futures-util",
  "gpp-core",
@@ -369,7 +380,7 @@ dependencies = [
 
 [[package]]
 name = "gpp-core"
-version = "0.2.20"
+version = "0.2.21"
 dependencies = [
  "base64 0.22.1",
  "rmpv",
@@ -674,7 +685,7 @@ checksum = "4566d79b1fa17cb1520b5ec00f8d8865b2121b8e2e27a6ebbac504f45d86eb36"
 
 [[package]]
 name = "mining"
-version = "0.2.20"
+version = "0.2.21"
 dependencies = [
  "base64 0.22.1",
  "getrandom 0.3.4",
@@ -1481,7 +1492,7 @@ checksum = "b6f5e870be6c3b371b77fe0ee0bafb859fa4964b4404c27de1d380043c4dda20"
 
 [[package]]
 name = "ui"
-version = "0.2.20"
+version = "0.2.21"
 dependencies = [
  "anyhow",
  "glyph-scorer",
@@ -1513,7 +1524,7 @@ checksum = "8ecb6da28b8a351d773b68d5825ac39017e680750f980f3a1a85cd8dd28a47c1"
 
 [[package]]
 name = "update"
-version = "0.2.20"
+version = "0.2.21"
 dependencies = [
  "reqwest",
  "semver",
@@ -1689,6 +1700,28 @@ checksum = "7265c9301c16a8711c992c2d8da90ee77ef54b1ed51482d6dfeb00dc756b1297"
 dependencies = [
  "rustls-pki-types",
 ]
+
+[[package]]
+name = "winapi"
+version = "0.3.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5c839a674fcd7a98952e593242ea400abe93992746761e38641405d28b00f419"
+dependencies = [
+ "winapi-i686-pc-windows-gnu",
+ "winapi-x86_64-pc-windows-gnu",
+]
+
+[[package]]
+name = "winapi-i686-pc-windows-gnu"
+version = "0.4.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ac3b87c63620426dd9b991e5ce0329eff545bccbbb34f3be09ff6fb6ab51b7b6"
+
+[[package]]
+name = "winapi-x86_64-pc-windows-gnu"
+version = "0.4.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "712e227841d057c1ee1cd2fb22fa7e5a5461ae8e48fa2ca79ec42cfc1931183f"
 
 [[package]]
 name = "windows-link"

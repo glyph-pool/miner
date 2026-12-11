@@ -6,8 +6,9 @@ mod update_cli;
 
 use std::collections::HashMap;
 use std::env;
+use std::fs::{File, OpenOptions};
 use std::path::{Path, PathBuf};
-use std::process::ExitCode;
+use std::process::{Command, ExitCode};
 use std::time::Duration;
 
 use config::{Config, ConfigError};
@@ -96,7 +97,7 @@ fn run(args: &[String]) -> Result<i32, CliError> {
             .get("GLYPH_NO_TUI")
             .is_some_and(|value| matches!(value.as_str(), "1" | "true" | "yes"));
     let rig = resolve_rig(&mut loaded.config, args, &env, &home, no_tui)?;
-    pin_lane(&loaded.config);
+    let _gpu_lock = claim_gpu(&mut loaded.config, &env, &home)?;
     let handle = start_mining(&loaded.config, &env, &home, &rig.id);
     let _ = handle.commands.send(MiningCommand::Start);
 
@@ -206,21 +207,89 @@ fn persist_rig(storage: &Path, rig_id: &str) {
     }
 }
 
-/// One lease per GPU: each lane process sees exactly its own GPU, so CUDA and
-/// the miner never open a second lease for the same device.
-fn pin_lane(config: &Config) {
+/// Claims one local GPU automatically. The lease lane itself is assigned by the
+/// pool, not by this process. Holding the file lock until exit guarantees one
+/// miner process per GPU even when a rig is started several times.
+fn claim_gpu(
+    config: &mut Config,
+    env: &HashMap<String, String>,
+    home: &Path,
+) -> Result<Option<File>, CliError> {
     if config.device == "cpu" {
-        return;
+        return Ok(None);
     }
-    // A GPU process is exactly one lease, so it sees exactly one GPU. Multi-GPU
-    // rigs launch one process per lane; omitting --lane means lane 0, never a
-    // second lease over the same device.
-    let lane = config.lane.unwrap_or(0);
-    // The process is single-threaded here, before any CUDA call, and the
-    // variable is consumed by the CUDA runtime during library load.
-    unsafe {
-        std::env::set_var("CUDA_VISIBLE_DEVICES", lane.to_string());
+    if env
+        .get("CUDA_VISIBLE_DEVICES")
+        .is_some_and(|value| !value.trim().is_empty())
+    {
+        return Ok(None);
     }
+    let indices = if let Some(lane) = config.lane {
+        vec![lane]
+    } else {
+        discover_gpus()
+    };
+    if indices.is_empty() {
+        return Err(CliError::coded(
+            "gpu.unavailable",
+            "no GPU was found; install the NVIDIA driver or use --device cpu",
+        ));
+    }
+    let directory = home
+        .join(".local")
+        .join("state")
+        .join("glyph-pool")
+        .join("gpu-locks");
+    std::fs::create_dir_all(&directory)
+        .map_err(|error| CliError::plain(format!("cannot create GPU lock directory: {error}")))?;
+    for index in indices {
+        let path = directory.join(format!("gpu-{index}.lock"));
+        let file = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(&path)
+            .map_err(|error| CliError::plain(format!("cannot open GPU lock: {error}")))?;
+        match fs2::FileExt::try_lock_exclusive(&file) {
+            Ok(()) => {
+                // The CUDA runtime consumes this during library load, before
+                // any scoring worker starts.
+                unsafe {
+                    std::env::set_var("CUDA_VISIBLE_DEVICES", index.to_string());
+                }
+                // Local share state is per GPU, so a restart returns to the same
+                // totals even if the pool assigns a different lease lane.
+                config.lane = Some(index);
+                return Ok(Some(file));
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => continue,
+            Err(error) => {
+                return Err(CliError::plain(format!("cannot lock GPU {index}: {error}")));
+            }
+        }
+    }
+    Err(CliError::coded(
+        "gpu.busy",
+        "every visible GPU is already claimed by another glyph-miner process",
+    ))
+}
+
+fn discover_gpus() -> Vec<u32> {
+    let output = Command::new("nvidia-smi")
+        .args(["--query-gpu=index", "--format=csv,noheader"])
+        .output();
+    let Ok(output) = output else { return vec![0] };
+    if !output.status.success() {
+        return vec![0];
+    }
+    let mut indices: Vec<u32> = String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .filter_map(|line| line.trim().parse::<u32>().ok())
+        .collect();
+    indices.sort_unstable();
+    indices.dedup();
+    if indices.is_empty() { vec![0] } else { indices }
 }
 
 fn start_mining(
