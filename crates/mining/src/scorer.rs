@@ -479,10 +479,14 @@ fn score_gpu_range(
     last_progress: &mut Instant,
 ) -> ThreadResult {
     let mut result = ThreadResult::default();
-    // 1024 nonces need an 80 MiB host seed expansion and several CUDA waves;
-    // on a 2-core host that delays the first result past the job TTL. 256 is
-    // one resident wave on a 3090 and keeps attempts/shares flowing.
-    const BATCH: usize = 256;
+    // 1024 nonces need an 80 MiB host seed expansion and several CUDA waves.
+    // A small default keeps the first result and every subsequent share
+    // frequent on CPU-starved multi-GPU rigs; large rigs can raise it.
+    let batch = std::env::var("GLYPH_GPU_BATCH")
+        .ok()
+        .and_then(|value| value.parse::<usize>().ok())
+        .unwrap_or(64)
+        .clamp(1, 1024);
     if *numeric > end {
         return result;
     }
@@ -551,15 +555,15 @@ fn score_gpu_range(
             *numeric = start;
             *next_numeric = Some(start);
         }
-        let mut nonces = Vec::with_capacity(BATCH);
-        let mut attempts = Vec::with_capacity(BATCH);
+        let mut nonces = Vec::with_capacity(batch);
+        let mut attempts = Vec::with_capacity(batch);
         let mut cursor = *numeric;
         let mut cursor_next = *next_numeric;
         loop {
             let attempt = sample_attempt(sampler, task, cursor, random, craft);
             nonces.push(attempt.bytes);
             attempts.push(attempt);
-            if nonces.len() >= BATCH {
+            if nonces.len() >= batch {
                 cursor = cursor_next.unwrap_or(cursor);
                 break;
             }
