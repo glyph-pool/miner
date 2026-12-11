@@ -304,7 +304,6 @@ fn spawn_gpu_workers(
     _no_tui: bool,
 ) -> Result<Option<GpuWorkers>, CliError> {
     if config.device == "cpu"
-        || config.lane.is_some()
         || env.contains_key("GLYPH_SUPERVISED")
         || env.get("GLYPH_LANE").is_some_and(|value| !value.is_empty())
         || env
