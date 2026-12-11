@@ -119,6 +119,7 @@ fn run(args: &[String]) -> Result<i32, CliError> {
     }
     let rig = resolve_rig(&loaded.config, args, &env, &home)?;
     let _gpu_lock = claim_gpu(&mut loaded.config, &env, &home)?;
+    configure_gpu_batch(&loaded.config, &env);
     let _gpu_workers = spawn_gpu_workers(args, &loaded.config, &env, &home)?;
     let handle = start_mining(&loaded.config, &env, &home, &rig.id);
     let _ = handle.commands.send(MiningCommand::Start);
@@ -137,6 +138,35 @@ fn run(args: &[String]) -> Result<i32, CliError> {
     headless::run(handle).map(|()| 0).map_err(CliError::plain)
 }
 
+/// Pick a batch size from the GPU's compute capability unless the operator
+/// chose one. Ampere+ has enough issue bandwidth for the larger batch; Pascal
+/// cards on CPU-starved rigs need shorter batches to publish shares promptly.
+fn configure_gpu_batch(config: &Config, env: &HashMap<String, String>) {
+    if env.contains_key("GLYPH_GPU_BATCH") || !matches!(config.device.as_str(), "gpu" | "auto") {
+        return;
+    }
+    let Some(index) = config.lane else { return };
+    let output = Command::new("nvidia-smi")
+        .args([
+            "-i",
+            &index.to_string(),
+            "--query-gpu=compute_cap",
+            "--format=csv,noheader",
+        ])
+        .output();
+    let Ok(output) = output else { return };
+    let text = String::from_utf8_lossy(&output.stdout);
+    let Some((major, _minor)) = text.trim().split_once('.') else {
+        return;
+    };
+    let Ok(major) = major.parse::<u32>() else {
+        return;
+    };
+    let batch = if major >= 8 { 256 } else { 64 };
+    unsafe {
+        std::env::set_var("GLYPH_GPU_BATCH", batch.to_string());
+    }
+}
 /// The effective rig credential and where it came from. The value is never
 /// logged; only `masked` is safe to render.
 struct Rig {

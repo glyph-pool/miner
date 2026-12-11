@@ -485,7 +485,7 @@ fn score_gpu_range(
     let batch = std::env::var("GLYPH_GPU_BATCH")
         .ok()
         .and_then(|value| value.parse::<usize>().ok())
-        .unwrap_or(64)
+        .unwrap_or(256)
         .clamp(1, 1024);
     if *numeric > end {
         return result;
