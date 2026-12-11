@@ -253,7 +253,9 @@ fn start_mining(
         accounting_mode: config.accounting_mode.clone(),
         client_version: VERSION.to_owned(),
         cache_dir: Some(artifact_cache_dir(env, home)),
-        share_state_path: Some(mining::default_share_state_path()),
+        share_state_path: Some(mining::default_share_state_path_for_lane(
+            config.lane.unwrap_or(0),
+        )),
         log_path: Some(default_log_path(home)),
     })
 }

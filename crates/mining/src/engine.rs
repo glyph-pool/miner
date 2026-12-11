@@ -18,7 +18,7 @@ use crate::artifact::{TASK_WINDOW_WIDTH, TaskDescriptor, load_verified_task_arti
 use crate::hardware::HardwareSampler;
 use crate::nonce::parse_nonce_bound;
 use crate::scorer::{CandidateRejection, ScoredCandidate, ScorerEvent, ScorerTask, spawn_scorer};
-use crate::share_state::{PendingShareRecord, ShareStateStore};
+use crate::share_state::{PendingShareRecord, ShareStateStore, ShareTotals};
 use crate::view::{
     AnnRootView, AnnState, AnnView, ArtifactState, ArtifactView, CreditView, EpochView, ErrorView,
     JobView, LogLevel, MAX_VERDICTS, MiningRunState, MiningSnapshot, NonceRangeView, ScorerState,
@@ -172,6 +172,7 @@ pub(crate) struct Session {
     verdict_order: VecDeque<String>,
     pending_records: VecDeque<String>,
     store: Option<ShareStateStore>,
+    share_totals: ShareTotals,
     hashrate_baseline: Option<(u64, u64)>,
     hardware: HardwareSampler,
 }
@@ -206,6 +207,7 @@ impl Session {
             verdict_order: VecDeque::new(),
             pending_records: VecDeque::new(),
             store,
+            share_totals: ShareTotals::default(),
             hashrate_baseline: None,
             hardware: HardwareSampler::new(),
         };
@@ -233,6 +235,9 @@ impl Session {
             session
                 .pending_records
                 .extend(loaded.records.iter().map(|record| record.share_id.clone()));
+            session.share_totals = loaded.totals;
+            session.snapshot.shares.accepted = loaded.totals.accepted;
+            session.snapshot.shares.rejected = loaded.totals.rejected;
             session.snapshot.shares.queued = session.pending_records.len() as u64;
         }
         session
@@ -1250,16 +1255,16 @@ impl Session {
             }
         }
 
-        let (mut accepted, mut rejected, mut stale, mut provider_pending) = (0, 0, 0, 0);
+        let (mut _accepted, mut _rejected, mut stale, mut provider_pending) = (0, 0, 0, 0);
         for entry in self.verdicts.values() {
             if !entry.final_ {
                 if entry.status == "accepted" {
                     provider_pending += 1;
                 }
             } else if entry.status == "accepted" {
-                accepted += 1;
+                _accepted += 1;
             } else if entry.status == "rejected" {
-                rejected += 1;
+                _rejected += 1;
             } else {
                 stale += 1;
             }
@@ -1278,6 +1283,17 @@ impl Session {
             }
         }
 
+        if final_ {
+            if view.status == "accepted" {
+                self.share_totals.accepted = self.share_totals.accepted.saturating_add(1);
+            } else if view.status == "rejected" {
+                self.share_totals.rejected = self.share_totals.rejected.saturating_add(1);
+            }
+            if let Some(store) = &self.store {
+                let _ = store.update_totals(self.share_totals);
+            }
+        }
+
         let mut verdicts = self.snapshot.shares.verdicts.clone();
         verdicts.insert(0, view.clone());
         verdicts.truncate(MAX_VERDICTS);
@@ -1290,8 +1306,8 @@ impl Session {
             submitted: self.snapshot.shares.submitted,
             inflight,
             queued: self.pending_records.len() as u64,
-            accepted,
-            rejected,
+            accepted: self.share_totals.accepted,
+            rejected: self.share_totals.rejected,
             stale,
             provider_pending,
             duplicates: self.snapshot.shares.duplicates + u64::from(verdict.duplicate),
@@ -2328,6 +2344,26 @@ mod tests {
         );
         assert!(store.load().records.is_empty());
         assert_eq!(session.snapshot().shares.queued, 0);
+        let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn accepted_totals_survive_a_restart() {
+        use crate::share_state::{ShareStateStore, ShareTotals};
+        let directory =
+            std::env::temp_dir().join(format!("mining-session-totals-{}", std::process::id()));
+        let path = directory.join("pending-shares.json");
+        ShareStateStore::new(&path)
+            .update_totals(ShareTotals {
+                accepted: 17,
+                rejected: 4,
+            })
+            .unwrap();
+        let mut config = config();
+        config.share_state_path = Some(path.clone());
+        let session = Session::new(&config, 1_000);
+        assert_eq!(session.snapshot().shares.accepted, 17);
+        assert_eq!(session.snapshot().shares.rejected, 4);
         let _ = std::fs::remove_dir_all(&directory);
     }
 

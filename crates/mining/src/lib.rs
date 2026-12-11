@@ -20,7 +20,7 @@ pub mod view;
 
 pub use share_state::{
     DEFAULT_MAX_ENTRIES, PendingShareLoad, PendingShareRecord, ShareStateError, ShareStateStore,
-    default_share_state_path,
+    ShareTotals, default_share_state_path, default_share_state_path_for_lane,
 };
 pub use view::*;
 

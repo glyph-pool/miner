@@ -43,9 +43,19 @@ pub struct PendingShareRecord {
     pub parent_shift: u8,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ShareTotals {
+    #[serde(default)]
+    pub accepted: u64,
+    #[serde(default)]
+    pub rejected: u64,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PendingShareLoad {
     pub records: Vec<PendingShareRecord>,
+    pub totals: ShareTotals,
     /// True when the state file existed but was not readable as a v1 store.
     pub corrupt: bool,
 }
@@ -67,16 +77,25 @@ pub enum ShareStateError {
 struct FileDocument {
     v: u32,
     entries: Vec<PendingShareRecord>,
+    #[serde(default)]
+    totals: ShareTotals,
 }
 
 /// Default unresolved-share path: `$XDG_STATE_HOME/glyph-pool/pending-shares.json`
 /// or `$HOME/.local/state/glyph-pool/pending-shares.json`.
 pub fn default_share_state_path() -> PathBuf {
+    default_share_state_path_for_lane(0)
+}
+
+/// One state file per GPU lane. Lanes are independent leases; sharing one file
+/// would let concurrent processes overwrite each other's queue and totals.
+pub fn default_share_state_path_for_lane(lane: u32) -> PathBuf {
     let base = std::env::var_os("XDG_STATE_HOME")
         .map(PathBuf::from)
         .filter(|path| path.is_absolute())
         .unwrap_or_else(|| home_dir().join(".local").join("state"));
-    base.join("glyph-pool").join("pending-shares.json")
+    base.join("glyph-pool")
+        .join(format!("pending-shares-lane-{lane}.json"))
 }
 
 fn home_dir() -> PathBuf {
@@ -121,6 +140,7 @@ impl ShareStateStore {
             Err(_) => {
                 return PendingShareLoad {
                     records: Vec::new(),
+                    totals: ShareTotals::default(),
                     corrupt: true,
                 };
             }
@@ -130,6 +150,7 @@ impl ShareStateStore {
             Err(_) => {
                 return PendingShareLoad {
                     records: Vec::new(),
+                    totals: ShareTotals::default(),
                     corrupt: true,
                 };
             }
@@ -137,6 +158,7 @@ impl ShareStateStore {
         if document.v != QUEUE_FILE_VERSION || document.entries.len() > self.max_entries {
             return PendingShareLoad {
                 records: Vec::new(),
+                totals: ShareTotals::default(),
                 corrupt: true,
             };
         }
@@ -147,11 +169,13 @@ impl ShareStateStore {
         {
             return PendingShareLoad {
                 records: Vec::new(),
+                totals: ShareTotals::default(),
                 corrupt: true,
             };
         }
         PendingShareLoad {
             records: document.entries,
+            totals: document.totals,
             corrupt: false,
         }
     }
@@ -171,7 +195,7 @@ impl ShareStateStore {
             });
         }
         entries.push(record);
-        self.write(&entries)
+        self.write(&entries, current.totals)
     }
 
     pub fn remove(&self, share_id: &str) -> Result<(), ShareStateError> {
@@ -188,16 +212,26 @@ impl ShareStateStore {
             .into_iter()
             .filter(|entry| entry.share_id != share_id)
             .collect();
-        self.write(&entries)
+        self.write(&entries, current.totals)
     }
 
     /// Replace the whole queue atomically. Used when reconciling a batch of
     /// records; per-record removes rewrite the file each time and are O(n²).
     pub fn replace(&self, entries: &[PendingShareRecord]) -> Result<(), ShareStateError> {
-        self.write(entries)
+        let current = self.load();
+        self.write(entries, current.totals)
     }
 
-    fn write(&self, entries: &[PendingShareRecord]) -> Result<(), ShareStateError> {
+    pub fn update_totals(&self, totals: ShareTotals) -> Result<(), ShareStateError> {
+        let current = self.load();
+        self.write(&current.records, totals)
+    }
+
+    fn write(
+        &self,
+        entries: &[PendingShareRecord],
+        totals: ShareTotals,
+    ) -> Result<(), ShareStateError> {
         let directory = self
             .path
             .parent()
@@ -209,6 +243,7 @@ impl ShareStateStore {
         let body = serde_json::to_vec(&FileDocument {
             v: QUEUE_FILE_VERSION,
             entries: entries.to_vec(),
+            totals,
         })?;
         let temporary = temporary_path(&self.path);
         let result = write_private(&temporary, &body)
@@ -351,6 +386,35 @@ mod tests {
         store.put(first.clone()).unwrap();
         store.put(first.clone()).unwrap();
         assert_eq!(store.load().records.len(), 2);
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn totals_survive_queue_rewrites_and_reload() {
+        let directory =
+            std::env::temp_dir().join(format!("mining-share-totals-{}", std::process::id()));
+        let path = directory.join("pending-shares.json");
+        let store = ShareStateStore::with_max_entries(&path, 8);
+        let first = record(10);
+        store.put(first.clone()).unwrap();
+        store
+            .update_totals(ShareTotals {
+                accepted: 41,
+                rejected: 7,
+            })
+            .unwrap();
+        store.put(record(11)).unwrap();
+        store.remove(&first.share_id).unwrap();
+
+        let reloaded = ShareStateStore::new(&path).load();
+        assert!(!reloaded.corrupt);
+        assert_eq!(
+            reloaded.totals,
+            ShareTotals {
+                accepted: 41,
+                rejected: 7,
+            }
+        );
         let _ = fs::remove_dir_all(&directory);
     }
 
