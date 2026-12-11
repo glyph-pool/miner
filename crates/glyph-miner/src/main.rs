@@ -103,6 +103,8 @@ fn run(args: &[String]) -> Result<i32, CliError> {
         #[cfg(unix)]
         unsafe {
             std::env::set_var("CUDA_DEVICE_ORDER", "PCI_BUS_ID");
+            let cache = home.join(".cache").join("glyph-pool").join("scorer-pools");
+            std::env::set_var("GLYPH_SCORER_POOL_CACHE", cache);
         }
         // One GPU worker owns one batch thread. On a 2-core host, seven
         // workers each spawning the CPU default of threads would oversubscribe
