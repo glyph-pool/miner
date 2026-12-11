@@ -1429,7 +1429,10 @@ impl Session {
         match self.hashrate_baseline {
             None => {
                 self.hashrate_baseline = Some((attempts, at));
-                None
+                // Publish a zero sample immediately. Without it a worker still
+                // inside its first CUDA batch is invisible to the pool, and a
+                // 12-GPU rig shows only the few lanes that already finished.
+                self.hashrate_command(at, "0.0", 1_000, "running", None, None)
             }
             Some((baseline_attempts, baseline_at)) => {
                 let elapsed = at.saturating_sub(baseline_at);
@@ -1438,42 +1441,54 @@ impl Session {
                     if elapsed >= 1000 {
                         self.hashrate_baseline = Some((attempts, at));
                     }
-                    return None;
+                    return self.hashrate_command(at, "0.0", 1_000, "running", None, None);
                 }
                 let window_ms = elapsed.min(3_600_000);
                 let per_second = format!("{:.1}", delta as f64 / (elapsed as f64 / 1000.0));
                 self.hashrate_baseline = Some((attempts, at));
-                let devices = self.hardware.devices(self.device, &per_second);
-                self.snapshot.hashrate = Some(crate::view::HashrateView {
-                    sampled_at: at,
-                    window_ms,
-                    hashes_per_second: per_second.clone(),
-                    devices: devices
-                        .iter()
-                        .map(crate::view::HashrateDeviceView::from)
-                        .collect(),
-                });
-                self.touch(at);
-                Some(Command::Hashrate(Box::new(gpp_core::Hashrate {
-                    sampled_at: at,
-                    window_ms,
-                    hashes_per_second: per_second.clone(),
-                    devices,
-                    backend: Some(self.device.as_str().to_owned()),
-                    threads: Some(self.threads.min(256) as u16),
-                    job_id: self.snapshot.job.as_ref().map(|job| job.job_id.clone()),
-                    shares: Some(gpp_core::HashrateShares {
-                        submitted: self.snapshot.shares.submitted,
-                        accepted: self.snapshot.shares.accepted,
-                        rejected: self.snapshot.shares.rejected,
-                    }),
-                    state: Some("running".to_owned()),
-                    error_code: None,
-                    error_message: None,
-                    details: Some(self.miner_details(at)),
-                })))
+                self.hashrate_command(at, &per_second, window_ms, "running", None, None)
             }
         }
+    }
+
+    fn hashrate_command(
+        &mut self,
+        at: u64,
+        hashes_per_second: &str,
+        window_ms: u64,
+        state: &str,
+        error_code: Option<String>,
+        error_message: Option<String>,
+    ) -> Option<Command> {
+        let devices = self.hardware.devices(self.device, hashes_per_second);
+        self.snapshot.hashrate = Some(crate::view::HashrateView {
+            sampled_at: at,
+            window_ms,
+            hashes_per_second: hashes_per_second.to_owned(),
+            devices: devices
+                .iter()
+                .map(crate::view::HashrateDeviceView::from)
+                .collect(),
+        });
+        self.touch(at);
+        Some(Command::Hashrate(Box::new(gpp_core::Hashrate {
+            sampled_at: at,
+            window_ms,
+            hashes_per_second: hashes_per_second.to_owned(),
+            devices,
+            backend: Some(self.device.as_str().to_owned()),
+            threads: Some(self.threads.min(256) as u16),
+            job_id: self.snapshot.job.as_ref().map(|job| job.job_id.clone()),
+            shares: Some(gpp_core::HashrateShares {
+                submitted: self.snapshot.shares.submitted,
+                accepted: self.snapshot.shares.accepted,
+                rejected: self.snapshot.shares.rejected,
+            }),
+            state: Some(state.to_owned()),
+            error_code,
+            error_message,
+            details: Some(self.miner_details(at)),
+        })))
     }
 }
 
