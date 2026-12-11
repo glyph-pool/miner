@@ -5,7 +5,7 @@
 //! at the job's declared size. A cached file is re-verified on every read.
 
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use sha2::{Digest, Sha256};
 
@@ -285,12 +285,65 @@ async fn download(descriptor: &TaskDescriptor) -> Result<Vec<u8>, Error> {
 }
 
 /// Fetch, verify and return a task artifact. Cached bytes are re-hashed.
+struct CacheLock(PathBuf);
+
+impl Drop for CacheLock {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+/// Serializes artifact downloads between GPU workers sharing one cache. Without
+/// this, seven processes download and hash the same task concurrently on a
+/// two-core host, and most never finish before the job deadline.
+async fn acquire_cache_lock(path: &Path) -> Option<CacheLock> {
+    let lock = path.with_extension("lock");
+    let deadline = Instant::now() + Duration::from_secs(45);
+    loop {
+        if let Ok(mut file) = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&lock)
+        {
+            use std::io::Write;
+            let _ = write!(file, "{}", std::process::id());
+            return Some(CacheLock(lock));
+        }
+        if Instant::now() >= deadline {
+            // A crashed worker must not block the cache forever. The download
+            // timeout is 30 s, so a 45 s-old lock cannot belong to a live fetch.
+            let _ = std::fs::remove_file(&lock);
+            return std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&lock)
+                .ok()
+                .map(|_| CacheLock(lock));
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
 pub async fn load_verified_task_artifact(
     descriptor: &TaskDescriptor,
     cache_dir: Option<&Path>,
 ) -> Result<VerifiedArtifact, Error> {
     let cache_path: Option<PathBuf> =
         cache_dir.map(|directory| directory.join(hex(&descriptor.artifact_sha256)));
+    if let Some(path) = &cache_path
+        && let Some(bytes) = read_cached(path, descriptor)
+    {
+        return Ok(VerifiedArtifact {
+            bytes,
+            from_cache: true,
+        });
+    }
+
+    let _lock = match &cache_path {
+        Some(path) => acquire_cache_lock(path).await,
+        None => None,
+    };
+    // Another worker may have populated the cache while this one waited.
     if let Some(path) = &cache_path
         && let Some(bytes) = read_cached(path, descriptor)
     {
