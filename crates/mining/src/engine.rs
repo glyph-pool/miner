@@ -16,7 +16,6 @@ use tokio::sync::mpsc;
 use crate::MiningConfig;
 use crate::artifact::{TASK_WINDOW_WIDTH, TaskDescriptor, load_verified_task_artifact};
 use crate::hardware::HardwareSampler;
-use crate::nonce::parse_nonce_bound;
 use crate::scorer::{CandidateRejection, ScoredCandidate, ScorerEvent, ScorerTask, spawn_scorer};
 use crate::share_state::{PendingShareRecord, ShareStateStore, ShareTotals};
 use crate::view::{
@@ -107,7 +106,6 @@ struct ActiveJob {
     parent_shift: Option<u8>,
     parent_is_root: bool,
     pool_threshold: String,
-    nonce_max: Option<u64>,
     /// Provider mutation-budget rule (`job.nonce.min/max` = `kMin/kMax`). The
     /// numeric search window uses the same bounds, and every generated nonce
     /// keeps its `K` byte inside them.
@@ -141,7 +139,6 @@ impl ActiveJob {
             parent_shift,
             parent_is_root: root,
             pool_threshold: job.thresholds.pool.clone(),
-            nonce_max: job.nonce.max.parse().ok(),
             k_min,
             k_max,
             walk: job.walk.clone(),
@@ -603,7 +600,10 @@ impl Session {
             _ => None,
         };
         self.job_generation += 1;
-        self.next_nonce = parse_nonce_bound("min", &job.nonce.min).ok();
+        // job.nonce.min/max are the provider's mutation-budget (K) bounds, not
+        // a search range. The numeric hint is local and must sweep the full
+        // u64 space; otherwise a 1024-nonce GPU batch is clipped to 256.
+        self.next_nonce = Some(0);
         self.hashrate_baseline = None;
         self.worker_active = false;
 
@@ -810,10 +810,7 @@ impl Session {
             self.touch(at);
             return Vec::new();
         }
-        let nonce_ok = matches!(
-            (self.next_nonce, job.nonce_max),
-            (Some(min), Some(max)) if min <= max
-        );
+        let nonce_ok = self.next_nonce.is_some();
         if !nonce_ok {
             let error = plain_error(
                 "mining.nonce_range",
@@ -906,9 +903,7 @@ impl Session {
         let Some(next_nonce) = self.next_nonce else {
             return Vec::new();
         };
-        let Some(nonce_max) = job.nonce_max else {
-            return Vec::new();
-        };
+        let nonce_max = u64::MAX;
         let Ok(threshold) = job.pool_threshold.parse::<u64>() else {
             let error = plain_error(
                 "mining.threshold",
@@ -2255,10 +2250,10 @@ mod tests {
     }
 
     #[test]
-    fn invalid_nonce_range_is_a_typed_worker_error() {
+    fn search_hint_is_not_limited_by_k_bounds() {
         let mut session = ready_session();
         let mut job = job(10_000, Some(2), 5, 7);
-        job.nonce.max = "not-a-number".into();
+        job.nonce.max = "1".into();
         session.begin_job(&job, 1_200);
         let generation = session.job_generation();
         let actions = session.apply_artifact(
@@ -2266,12 +2261,8 @@ mod tests {
             1_300,
             Ok((artifact(3, TASK_WINDOW_WIDTH + 3), false)),
         );
-        assert!(actions.is_empty());
-        assert_eq!(session.snapshot().worker.state, MiningRunState::Error);
-        assert_eq!(
-            session.snapshot().worker.stop_reason.as_deref(),
-            Some("invalid job nonce range")
-        );
+        assert!(matches!(actions.as_slice(), [Action::StartWorker(_)]));
+        assert_eq!(session.snapshot().worker.state, MiningRunState::Starting);
     }
 
     #[test]

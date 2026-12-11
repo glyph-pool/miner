@@ -407,6 +407,10 @@ struct ScorerCraft<'a> {
 
 impl CounterCraft for ScorerCraft<'_> {
     fn craft(&mut self, arm: gpp_core::WalkArm, want: usize) -> Vec<u64> {
+        // The native ABI accepts at most 256 hits per call. Passing the GPU
+        // queue refill (8192) directly made every GPU craft call fail before it
+        // searched, so cut-walk jobs never received a crafted counter.
+        let want = want.min(256);
         if !self.scorer.supports_craft() || want == 0 {
             return Vec::new();
         }
@@ -704,7 +708,7 @@ fn score_range(
     let mut sampler = task
         .walk
         .as_ref()
-        .map(|walk| WalkSampler::new(walk, if gpu_batch { 8_192 } else { 64 }));
+        .map(|walk| WalkSampler::new(walk, if gpu_batch { 256 } else { 64 }));
     let craft_spec = task
         .walk
         .as_ref()

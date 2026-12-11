@@ -93,7 +93,17 @@ fn run(args: &[String]) -> Result<i32, CliError> {
     }
 
     let mut loaded = config::load(args, &env, home.clone()).map_err(CliError::from_config)?;
+    if env.contains_key("GLYPH_SUPERVISED") {
+        // Child workers must not inherit the parent's explicit GPU/lane pin.
+        loaded.config.lane = None;
+    }
     if matches!(loaded.config.device.as_str(), "gpu" | "auto") {
+        // nvidia-smi indexes GPUs in PCI order; CUDA defaults to FASTEST_FIRST,
+        // which makes CUDA_VISIBLE_DEVICES point at a different physical card.
+        #[cfg(unix)]
+        unsafe {
+            std::env::set_var("CUDA_DEVICE_ORDER", "PCI_BUS_ID");
+        }
         // One GPU worker owns one batch thread. On a 2-core host, seven
         // workers each spawning the CPU default of threads would oversubscribe
         // the machine and starve the CUDA submission path.
@@ -294,7 +304,9 @@ fn spawn_gpu_workers(
     _no_tui: bool,
 ) -> Result<Option<GpuWorkers>, CliError> {
     if config.device == "cpu"
+        || config.lane.is_some()
         || env.contains_key("GLYPH_SUPERVISED")
+        || env.get("GLYPH_LANE").is_some_and(|value| !value.is_empty())
         || env
             .get("CUDA_VISIBLE_DEVICES")
             .is_some_and(|value| !value.trim().is_empty())

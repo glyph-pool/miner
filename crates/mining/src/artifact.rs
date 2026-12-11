@@ -298,16 +298,26 @@ impl Drop for CacheLock {
 /// two-core host, and most never finish before the job deadline.
 async fn acquire_cache_lock(path: &Path) -> Option<CacheLock> {
     let lock = path.with_extension("lock");
+    if let Some(parent) = lock.parent() {
+        // The cache directory may not exist before the first successful
+        // download. Without this, every create_new fails with ENOENT and all
+        // GPU workers busy-wait 45 s as if another worker held the lock.
+        let _ = std::fs::create_dir_all(parent);
+    }
     let deadline = Instant::now() + Duration::from_secs(45);
     loop {
-        if let Ok(mut file) = std::fs::OpenOptions::new()
+        match std::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
             .open(&lock)
         {
-            use std::io::Write;
-            let _ = write!(file, "{}", std::process::id());
-            return Some(CacheLock(lock));
+            Ok(mut file) => {
+                use std::io::Write;
+                let _ = write!(file, "{}", std::process::id());
+                return Some(CacheLock(lock));
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(_) => return None,
         }
         if Instant::now() >= deadline {
             // A crashed worker must not block the cache forever. The download
