@@ -232,6 +232,7 @@ struct WorkerPool {
     args: Vec<String>,
     count: usize,
     stopping: bool,
+    next_spawn_at: std::time::Instant,
 }
 
 struct GpuWorkers(Arc<Mutex<WorkerPool>>);
@@ -316,6 +317,7 @@ fn spawn_gpu_workers(
         args: args.to_vec(),
         count,
         stopping: false,
+        next_spawn_at: std::time::Instant::now(),
     }));
     {
         let mut state = pool.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -352,14 +354,19 @@ fn spawn_gpu_workers(
                     }
                 }
                 state.children = alive;
-                while state.children.len() < state.count && !state.stopping {
+                if state.children.len() < state.count
+                    && std::time::Instant::now() >= state.next_spawn_at
+                {
                     let stderr = worker_stderr(&supervisor_home, state.children.len());
                     let mut command =
                         gpu_child_command(&state.exe, &state.args, stderr, state.children.len());
-                    match command.spawn() {
-                        Ok(child) => state.children.push(child),
-                        Err(_) => break,
+                    if let Ok(child) = command.spawn() {
+                        state.children.push(child);
                     }
+                    // Backoff prevents a crashing GPU or scorer from turning
+                    // into a fork storm that takes the whole rig down.
+                    state.next_spawn_at =
+                        std::time::Instant::now() + std::time::Duration::from_secs(30);
                 }
             }
         })
