@@ -1,7 +1,7 @@
 //! Mining supervisor: GPP client ownership, artifact pipeline, scorer thread,
 //! job deadlines, hashrate, candidate submission and snapshot publication.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc as std_mpsc};
@@ -167,6 +167,9 @@ pub(crate) struct Session {
     next_nonce: Option<u64>,
     verdicts: HashMap<String, VerdictView>,
     verdict_order: VecDeque<String>,
+    /// Every share ID this process submitted. Provider finals can arrive after
+    /// a job change has removed the pending record, but must still count here.
+    submitted_shares: HashSet<String>,
     pending_records: VecDeque<String>,
     store: Option<ShareStateStore>,
     share_totals: ShareTotals,
@@ -202,6 +205,7 @@ impl Session {
             next_nonce: None,
             verdicts: HashMap::new(),
             verdict_order: VecDeque::new(),
+            submitted_shares: HashSet::new(),
             pending_records: VecDeque::new(),
             store,
             share_totals: ShareTotals::default(),
@@ -1147,6 +1151,7 @@ impl Session {
                 return Vec::new();
             }
         }
+        self.submitted_shares.insert(share_id.clone());
         self.pending_records.push_back(share_id.clone());
         self.snapshot.shares.queued = self.pending_records.len() as u64;
 
@@ -1204,10 +1209,7 @@ impl Session {
         // share it actually submitted; otherwise each lane would count the
         // same accepted share and the dashboard would multiply the total.
         if verdict.stage == "provider"
-            && !self
-                .pending_records
-                .iter()
-                .any(|share_id| share_id == &verdict.share_id)
+            && !self.submitted_shares.contains(&verdict.share_id)
             && !self.verdicts.contains_key(&verdict.share_id)
         {
             return Vec::new();
