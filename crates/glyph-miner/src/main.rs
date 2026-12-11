@@ -9,6 +9,7 @@ use std::env;
 use std::fs::{File, OpenOptions};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitCode, Stdio};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use config::{Config, ConfigError};
@@ -112,7 +113,7 @@ fn run(args: &[String]) -> Result<i32, CliError> {
             .is_some_and(|value| matches!(value.as_str(), "1" | "true" | "yes"));
     let rig = resolve_rig(&mut loaded.config, args, &env, &home, no_tui)?;
     let _gpu_lock = claim_gpu(&mut loaded.config, &env, &home)?;
-    let _gpu_workers = spawn_gpu_workers(args, &loaded.config, &env, no_tui)?;
+    let _gpu_workers = spawn_gpu_workers(args, &loaded.config, &env, &home, no_tui)?;
     let handle = start_mining(&loaded.config, &env, &home, &rig.id);
     let _ = handle.commands.send(MiningCommand::Start);
 
@@ -223,15 +224,61 @@ fn persist_rig(storage: &Path, rig_id: &str) {
 }
 
 /// Child workers started automatically for the rest of the rig's GPUs. They are
-/// headless and die with the parent; the parent keeps the TUI for its own GPU.
-struct GpuWorkers(Vec<Child>);
+/// headless, supervised, and die with the parent; the parent keeps the TUI for
+/// its own GPU.
+struct WorkerPool {
+    children: Vec<Child>,
+    exe: std::path::PathBuf,
+    args: Vec<String>,
+    count: usize,
+    stopping: bool,
+}
+
+struct GpuWorkers(Arc<Mutex<WorkerPool>>);
 
 impl Drop for GpuWorkers {
     fn drop(&mut self) {
-        for child in &mut self.0 {
+        let mut pool = self
+            .0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        pool.stopping = true;
+        for child in &mut pool.children {
             let _ = child.kill();
             let _ = child.wait();
         }
+    }
+}
+
+fn gpu_child_command(
+    exe: &std::path::Path,
+    args: &[String],
+    stderr: std::process::Stdio,
+) -> Command {
+    let mut command = Command::new(exe);
+    command
+        .args(args)
+        .env("GLYPH_SUPERVISED", "1")
+        // The parent has already pinned its own GPU. Children must start
+        // unpinned so each claims a different free GPU instead of all
+        // inheriting the parent's CUDA_VISIBLE_DEVICES.
+        .env_remove("CUDA_VISIBLE_DEVICES")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(stderr);
+    if !args.iter().any(|arg| arg == "--no-tui") {
+        command.arg("--no-tui");
+    }
+    command
+}
+
+fn worker_stderr(home: &Path, slot: usize) -> Stdio {
+    let directory = home.join(".local").join("state").join("glyph-pool");
+    let _ = std::fs::create_dir_all(&directory);
+    let path = directory.join(format!("gpu-worker-{slot}.log"));
+    match OpenOptions::new().create(true).append(true).open(path) {
+        Ok(file) => Stdio::from(file),
+        Err(_) => Stdio::null(),
     }
 }
 
@@ -239,7 +286,8 @@ fn spawn_gpu_workers(
     args: &[String],
     config: &Config,
     env: &HashMap<String, String>,
-    no_tui: bool,
+    home: &Path,
+    _no_tui: bool,
 ) -> Result<Option<GpuWorkers>, CliError> {
     if config.device == "cpu"
         || env.contains_key("GLYPH_SUPERVISED")
@@ -258,29 +306,60 @@ fn spawn_gpu_workers(
     }
     let exe = std::env::current_exe()
         .map_err(|error| CliError::plain(format!("cannot locate glyph-miner: {error}")))?;
-    let mut children = Vec::with_capacity(gpus.len() - 1);
-    for _ in 1..gpus.len() {
-        let mut command = Command::new(&exe);
-        command
-            .args(args)
-            .env("GLYPH_SUPERVISED", "1")
-            // The parent has already pinned its own GPU. Children must start
-            // unpinned so each claims a different free GPU instead of all
-            // inheriting the parent's CUDA_VISIBLE_DEVICES.
-            .env_remove("CUDA_VISIBLE_DEVICES")
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
-        if !no_tui && !args.iter().any(|arg| arg == "--no-tui") {
-            command.arg("--no-tui");
+    let count = gpus.len() - 1;
+    let pool = Arc::new(Mutex::new(WorkerPool {
+        children: Vec::with_capacity(count),
+        exe,
+        args: args.to_vec(),
+        count,
+        stopping: false,
+    }));
+    {
+        let mut state = pool.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        for _ in 0..count {
+            let stderr = worker_stderr(home, state.children.len());
+            let mut command = gpu_child_command(&state.exe, &state.args, stderr);
+            let child = command
+                .spawn()
+                .map_err(|error| CliError::plain(format!("cannot start GPU worker: {error}")))?;
+            state.children.push(child);
+            drop(state);
+            std::thread::sleep(std::time::Duration::from_millis(1_500));
+            state = pool.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         }
-        let child = command
-            .spawn()
-            .map_err(|error| CliError::plain(format!("cannot start GPU worker: {error}")))?;
-        children.push(child);
-        std::thread::sleep(std::time::Duration::from_millis(1_500));
     }
-    Ok(Some(GpuWorkers(children)))
+    let supervisor = Arc::clone(&pool);
+    let supervisor_home = home.to_path_buf();
+    std::thread::Builder::new()
+        .name("gpu-worker-supervisor".into())
+        .spawn(move || {
+            loop {
+                std::thread::sleep(std::time::Duration::from_secs(5));
+                let mut state = supervisor
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                if state.stopping {
+                    return;
+                }
+                let mut alive = Vec::with_capacity(state.children.len());
+                for mut child in state.children.drain(..) {
+                    if child.try_wait().ok().flatten().is_none() {
+                        alive.push(child);
+                    }
+                }
+                state.children = alive;
+                while state.children.len() < state.count && !state.stopping {
+                    let stderr = worker_stderr(&supervisor_home, state.children.len());
+                    let mut command = gpu_child_command(&state.exe, &state.args, stderr);
+                    match command.spawn() {
+                        Ok(child) => state.children.push(child),
+                        Err(_) => break,
+                    }
+                }
+            }
+        })
+        .expect("cannot spawn the GPU worker supervisor");
+    Ok(Some(GpuWorkers(pool)))
 }
 
 /// Claims one local GPU automatically. The lease lane itself is assigned by the
