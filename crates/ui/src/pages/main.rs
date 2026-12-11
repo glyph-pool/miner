@@ -686,9 +686,13 @@ fn summary_lines(theme: &Theme, state: &UiState, width: u16, now: u64) -> Vec<Ve
         rate_text(worker.attempts_per_second),
         Tone::Normal,
     ));
-    pairs.push(("attempts", format_count(worker.attempts), Tone::Normal));
-    pairs.push(("candidates", format_count(worker.candidates), Tone::Normal));
-    pairs.push(("best", best, Tone::Normal));
+    pairs.push(("job attempts", format_count(worker.attempts), Tone::Normal));
+    pairs.push((
+        "job candidates",
+        format_count(worker.candidates),
+        Tone::Normal,
+    ));
+    pairs.push(("job best", best, Tone::Normal));
     pairs.push((
         "errors",
         state.errors.len().to_string(),
