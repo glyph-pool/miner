@@ -83,9 +83,20 @@ pub enum Event {
     Credit(gpp_core::Credit),
     Verdict(gpp_core::Verdict),
     Stats(gpp_core::Stats),
-    Latency { rtt_ms: f64, offset_ms: f64 },
+    Latency {
+        rtt_ms: f64,
+        offset_ms: f64,
+    },
     Error(Error),
-    Closed { retryable: bool },
+    /// A queued share was discarded locally because its job rotated or its
+    /// deadline passed. The supervisor must release its durable pending record.
+    ShareDropped {
+        share_id: String,
+        reason: String,
+    },
+    Closed {
+        retryable: bool,
+    },
 }
 
 /// Session lifecycle. `Ready` requires an active job; `Unassigned` means the

@@ -87,16 +87,17 @@ impl Outbox {
         Some(entry)
     }
 
-    fn drop_where(&mut self, predicate: impl Fn(&OutboxEntry) -> bool) {
+    fn drop_where(&mut self, predicate: impl Fn(&OutboxEntry) -> bool) -> Vec<String> {
         let dropped: Vec<String> = self
             .entries
             .values()
             .filter(|entry| predicate(entry))
             .map(|entry| entry.share_id.clone())
             .collect();
-        for share_id in dropped {
-            self.remove_share(&share_id);
+        for share_id in &dropped {
+            self.remove_share(share_id);
         }
+        dropped
     }
 
     fn requeue_unsent(&mut self) {
@@ -497,8 +498,12 @@ impl Session {
         {
             if !retryable {
                 // A non-retryable per-share rejection releases the in-flight
-                // slot; a later final verdict still updates session counters.
+                // slot and the supervisor's durable pending record.
                 self.outbox.remove_share(&share_id);
+                self.events.push(Event::ShareDropped {
+                    share_id,
+                    reason: code.clone(),
+                });
             } else {
                 if let Some(entry) = self.outbox.entries.get_mut(&share_id) {
                     entry.sent = false;
@@ -759,6 +764,11 @@ impl Session {
     // ---- share outbox ------------------------------------------------------
 
     fn flush(&mut self, now_ms: u64) {
+        if let Some(at) = self.flush_at_ms
+            && now_ms < at
+        {
+            return;
+        }
         if self.state != ConnectionState::Ready {
             return;
         }
@@ -774,9 +784,19 @@ impl Session {
         else {
             return;
         };
-        self.outbox.drop_where(|entry| entry.job_id != job_id);
+        for share_id in self.outbox.drop_where(|entry| entry.job_id != job_id) {
+            self.events.push(Event::ShareDropped {
+                share_id,
+                reason: "job_changed".to_owned(),
+            });
+        }
         if now_ms > deadline.saturating_add(self.share_deadline_grace_ms) {
-            self.outbox.drop_where(|entry| entry.job_id == job_id);
+            for share_id in self.outbox.drop_where(|entry| entry.job_id == job_id) {
+                self.events.push(Event::ShareDropped {
+                    share_id,
+                    reason: "deadline".to_owned(),
+                });
+            }
             return;
         }
         while self.outbox.inflight() < self.max_inflight {

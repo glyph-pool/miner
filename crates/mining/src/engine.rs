@@ -449,6 +449,29 @@ impl Session {
                 self.touch(at);
                 Vec::new()
             }
+            Event::ShareDropped { share_id, reason } => {
+                let position = self
+                    .pending_records
+                    .iter()
+                    .position(|candidate| candidate == &share_id);
+                if let Some(position) = position {
+                    self.pending_records.remove(position);
+                    if let Some(store) = &self.store {
+                        let _ = store.remove(share_id.as_str());
+                    }
+                    self.snapshot.shares.inflight = self.snapshot.shares.inflight.saturating_sub(1);
+                    self.snapshot.shares.stale += 1;
+                    self.snapshot.shares.queued = self.pending_records.len() as u64;
+                    self.snapshot.shares.last_drop_reason = Some(reason.clone());
+                    self.snapshot.push_log(
+                        at,
+                        LogLevel::Warn,
+                        format!("share {share_id} dropped locally · {reason}"),
+                    );
+                    self.touch(at);
+                }
+                Vec::new()
+            }
             Event::Closed { retryable } => {
                 self.snapshot.connection = ConnectionState::Closed;
                 self.snapshot.reconnecting = retryable;
@@ -2228,6 +2251,48 @@ mod tests {
         );
         assert!(store.load().records.is_empty());
         assert_eq!(session.snapshot().shares.queued, 0);
+        let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn a_locally_dropped_share_releases_its_durable_record() {
+        use crate::share_state::ShareStateStore;
+        let directory =
+            std::env::temp_dir().join(format!("mining-session-drop-{}", std::process::id()));
+        let path = directory.join("pending-shares.json");
+        let mut config = config();
+        config.share_state_path = Some(path.clone());
+        let mut session = Session::new(&config, 1_000);
+        session.start(1_000);
+        session.on_client_event(Event::State(ConnectionState::Ready), 1_000);
+        let job = job(10_000, Some(2), 5, 7);
+        start_job(&mut session, &job, 1_200);
+        session.on_worker_event(
+            ScorerEvent::Candidate(ScoredCandidate {
+                job_id: job.job_id.clone(),
+                nonce: "42".into(),
+                solution: [7u8; 32],
+                score: 3,
+                shift: 3,
+                ranking: "9".into(),
+                parent_error: 8,
+                parent_shift: 2,
+            }),
+            1_500,
+        );
+        let store = ShareStateStore::new(&path);
+        let share_id = store.load().records[0].share_id.clone();
+        session.on_client_event(
+            Event::ShareDropped {
+                share_id,
+                reason: "job_changed".into(),
+            },
+            1_600,
+        );
+        assert!(store.load().records.is_empty());
+        assert_eq!(session.snapshot().shares.queued, 0);
+        assert_eq!(session.snapshot().shares.inflight, 0);
+        assert_eq!(session.snapshot().shares.stale, 1);
         let _ = std::fs::remove_dir_all(&directory);
     }
 
