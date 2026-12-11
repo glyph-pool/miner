@@ -254,11 +254,14 @@ fn gpu_child_command(
     exe: &std::path::Path,
     args: &[String],
     stderr: std::process::Stdio,
+    slot: usize,
 ) -> Command {
     let mut command = Command::new(exe);
     command
         .args(args)
         .env("GLYPH_SUPERVISED", "1")
+        // Namespace child state files away from the parent's GPU-index file.
+        .env("GLYPH_WORKER_SLOT", (10_000 + slot).to_string())
         // The parent has already pinned its own GPU. Children must start
         // unpinned so each claims a different free GPU instead of all
         // inheriting the parent's CUDA_VISIBLE_DEVICES.
@@ -318,7 +321,8 @@ fn spawn_gpu_workers(
         let mut state = pool.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         for _ in 0..count {
             let stderr = worker_stderr(home, state.children.len());
-            let mut command = gpu_child_command(&state.exe, &state.args, stderr);
+            let mut command =
+                gpu_child_command(&state.exe, &state.args, stderr, state.children.len());
             let child = command
                 .spawn()
                 .map_err(|error| CliError::plain(format!("cannot start GPU worker: {error}")))?;
@@ -350,7 +354,8 @@ fn spawn_gpu_workers(
                 state.children = alive;
                 while state.children.len() < state.count && !state.stopping {
                     let stderr = worker_stderr(&supervisor_home, state.children.len());
-                    let mut command = gpu_child_command(&state.exe, &state.args, stderr);
+                    let mut command =
+                        gpu_child_command(&state.exe, &state.args, stderr, state.children.len());
                     match command.spawn() {
                         Ok(child) => state.children.push(child),
                         Err(_) => break,
@@ -478,7 +483,10 @@ fn start_mining(
         client_version: VERSION.to_owned(),
         cache_dir: Some(artifact_cache_dir(env, home)),
         share_state_path: Some(mining::default_share_state_path_for_lane(
-            config.lane.unwrap_or(0),
+            env.get("GLYPH_WORKER_SLOT")
+                .and_then(|value| value.parse::<u32>().ok())
+                .or(config.lane)
+                .unwrap_or(0),
         )),
         log_path: Some(default_log_path(home)),
     })
