@@ -96,6 +96,7 @@ fn run(args: &[String]) -> Result<i32, CliError> {
             .get("GLYPH_NO_TUI")
             .is_some_and(|value| matches!(value.as_str(), "1" | "true" | "yes"));
     let rig = resolve_rig(&mut loaded.config, args, &env, &home, no_tui)?;
+    pin_lane(&loaded.config);
     let handle = start_mining(&loaded.config, &env, &home, &rig.id);
     let _ = handle.commands.send(MiningCommand::Start);
 
@@ -202,6 +203,23 @@ fn persist_rig(storage: &Path, rig_id: &str) {
             "glyph-miner: {} {}; keeping the rig ID in memory only",
             error.code, error.message
         );
+    }
+}
+
+/// One lease per GPU: each lane process sees exactly its own GPU, so CUDA and
+/// the miner never open a second lease for the same device.
+fn pin_lane(config: &Config) {
+    if config.device == "cpu" {
+        return;
+    }
+    // A GPU process is exactly one lease, so it sees exactly one GPU. Multi-GPU
+    // rigs launch one process per lane; omitting --lane means lane 0, never a
+    // second lease over the same device.
+    let lane = config.lane.unwrap_or(0);
+    // The process is single-threaded here, before any CUDA call, and the
+    // variable is consumed by the CUDA runtime during library load.
+    unsafe {
+        std::env::set_var("CUDA_VISIBLE_DEVICES", lane.to_string());
     }
 }
 

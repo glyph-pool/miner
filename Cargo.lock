@@ -103,7 +103,7 @@ dependencies = [
 
 [[package]]
 name = "config"
-version = "0.2.18"
+version = "0.2.19"
 dependencies = [
  "serde",
  "serde_json",
@@ -335,7 +335,7 @@ dependencies = [
 
 [[package]]
 name = "glyph-miner"
-version = "0.2.18"
+version = "0.2.19"
 dependencies = [
  "config",
  "ctrlc",
@@ -349,7 +349,7 @@ dependencies = [
 
 [[package]]
 name = "glyph-scorer"
-version = "0.2.18"
+version = "0.2.19"
 dependencies = [
  "getrandom 0.3.4",
  "gpp-core",
@@ -358,7 +358,7 @@ dependencies = [
 
 [[package]]
 name = "gpp-client"
-version = "0.2.18"
+version = "0.2.19"
 dependencies = [
  "futures-util",
  "gpp-core",
@@ -369,7 +369,7 @@ dependencies = [
 
 [[package]]
 name = "gpp-core"
-version = "0.2.18"
+version = "0.2.19"
 dependencies = [
  "base64 0.22.1",
  "rmpv",
@@ -674,7 +674,7 @@ checksum = "4566d79b1fa17cb1520b5ec00f8d8865b2121b8e2e27a6ebbac504f45d86eb36"
 
 [[package]]
 name = "mining"
-version = "0.2.18"
+version = "0.2.19"
 dependencies = [
  "base64 0.22.1",
  "getrandom 0.3.4",
@@ -1481,7 +1481,7 @@ checksum = "b6f5e870be6c3b371b77fe0ee0bafb859fa4964b4404c27de1d380043c4dda20"
 
 [[package]]
 name = "ui"
-version = "0.2.18"
+version = "0.2.19"
 dependencies = [
  "anyhow",
  "glyph-scorer",
@@ -1513,7 +1513,7 @@ checksum = "8ecb6da28b8a351d773b68d5825ac39017e680750f980f3a1a85cd8dd28a47c1"
 
 [[package]]
 name = "update"
-version = "0.2.18"
+version = "0.2.19"
 dependencies = [
  "reqwest",
  "semver",
