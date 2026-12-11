@@ -229,6 +229,9 @@ fn spawn_gpu_workers(
 ) -> Result<Option<GpuWorkers>, CliError> {
     if config.device == "cpu"
         || env.get("GLYPH_SUPERVISED").is_some()
+        || env
+            .get("CUDA_VISIBLE_DEVICES")
+            .is_some_and(|value| !value.trim().is_empty())
         || args
             .iter()
             .any(|arg| arg == "--lane" || arg.starts_with("--lane="))
