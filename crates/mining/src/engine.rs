@@ -173,6 +173,9 @@ pub(crate) struct Session {
     pending_records: VecDeque<String>,
     store: Option<ShareStateStore>,
     share_totals: ShareTotals,
+    /// Last measured rate. Job rotation briefly stops the worker; keep showing
+    /// the last real measurement instead of flickering the dashboard to zero.
+    last_rate: Option<String>,
     hashrate_baseline: Option<(u64, u64)>,
     hardware: HardwareSampler,
 }
@@ -209,6 +212,7 @@ impl Session {
             pending_records: VecDeque::new(),
             store,
             share_totals: ShareTotals::default(),
+            last_rate: None,
             hashrate_baseline: None,
             hardware: HardwareSampler::new(),
         };
@@ -1410,11 +1414,19 @@ impl Session {
                 ),
                 None => ("idle", None, None),
             };
-            let devices = self.hardware.devices(self.device, "0.0");
+            let display_rate = if matches!(
+                self.snapshot.worker.state,
+                MiningRunState::Idle | MiningRunState::Starting | MiningRunState::Stopped
+            ) {
+                self.last_rate.as_deref().unwrap_or("0.0").to_owned()
+            } else {
+                "0.0".to_owned()
+            };
+            let devices = self.hardware.devices(self.device, &display_rate);
             self.snapshot.hashrate = Some(crate::view::HashrateView {
                 sampled_at: at,
                 window_ms: 1_000,
-                hashes_per_second: "0.0".to_owned(),
+                hashes_per_second: display_rate.clone(),
                 devices: devices
                     .iter()
                     .map(crate::view::HashrateDeviceView::from)
@@ -1424,7 +1436,7 @@ impl Session {
             return Some(Command::Hashrate(Box::new(gpp_core::Hashrate {
                 sampled_at: at,
                 window_ms: 1_000,
-                hashes_per_second: "0.0".to_owned(),
+                hashes_per_second: display_rate,
                 devices,
                 backend: Some(self.device.as_str().to_owned()),
                 threads: Some(self.threads.min(256) as u16),
@@ -1447,7 +1459,8 @@ impl Session {
                 // Publish a zero sample immediately. Without it a worker still
                 // inside its first CUDA batch is invisible to the pool, and a
                 // 12-GPU rig shows only the few lanes that already finished.
-                self.hashrate_command(at, "0.0", 1_000, "running", None, None)
+                let rate = self.last_rate.clone().unwrap_or_else(|| "0.0".to_owned());
+                self.hashrate_command(at, &rate, 1_000, "running", None, None)
             }
             Some((baseline_attempts, baseline_at)) => {
                 let elapsed = at.saturating_sub(baseline_at);
@@ -1456,11 +1469,13 @@ impl Session {
                     if elapsed >= 1000 {
                         self.hashrate_baseline = Some((attempts, at));
                     }
-                    return self.hashrate_command(at, "0.0", 1_000, "running", None, None);
+                    let rate = self.last_rate.clone().unwrap_or_else(|| "0.0".to_owned());
+                    return self.hashrate_command(at, &rate, 1_000, "running", None, None);
                 }
                 let window_ms = elapsed.min(3_600_000);
                 let per_second = format!("{:.1}", delta as f64 / (elapsed as f64 / 1000.0));
                 self.hashrate_baseline = Some((attempts, at));
+                self.last_rate = Some(per_second.clone());
                 self.hashrate_command(at, &per_second, window_ms, "running", None, None)
             }
         }
