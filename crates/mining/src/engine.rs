@@ -344,6 +344,66 @@ impl Session {
         vec![Action::SetMode(mode)]
     }
 
+    /// Replay durable shares for the active job after a process restart or a
+    /// fresh client. The client outbox is idempotent by share id, so a second
+    /// replay on reconnect is safe. Records for another job or from an older
+    /// format are released as stale instead of sitting in the queue forever.
+    pub(crate) fn resubmit_pending(&mut self, job: &gpp_core::Job, at: u64) -> Vec<Action> {
+        let Some(store) = &self.store else {
+            return Vec::new();
+        };
+        let loaded = store.load();
+        let mut actions = Vec::new();
+        for record in loaded.records {
+            if record.job_id != job.job_id || record.score.is_empty() {
+                let _ = store.remove(record.share_id.as_str());
+                if let Some(position) = self
+                    .pending_records
+                    .iter()
+                    .position(|candidate| candidate == &record.share_id)
+                {
+                    self.pending_records.remove(position);
+                    self.snapshot.shares.stale += 1;
+                    self.snapshot.shares.last_drop_reason = Some("unrecoverable".to_owned());
+                    self.snapshot.push_log(
+                        at,
+                        LogLevel::Warn,
+                        format!("pending share {} dropped · unrecoverable", record.share_id),
+                    );
+                }
+                continue;
+            }
+            let Ok(solution) = base64::engine::general_purpose::STANDARD.decode(&record.solution)
+            else {
+                let _ = store.remove(record.share_id.as_str());
+                continue;
+            };
+            let Ok(mut solution) = <[u8; 32]>::try_from(solution.as_slice()) else {
+                let _ = store.remove(record.share_id.as_str());
+                continue;
+            };
+            // The GPP share body is the full 32-byte solution.
+            let _ = &mut solution;
+            actions.push(Action::Client(Command::SubmitShare {
+                share_id: record.share_id,
+                message_id: record.message_id,
+                share: gpp_core::Share {
+                    job_id: record.job_id,
+                    solution,
+                    nonce: record.nonce,
+                    score: record.score,
+                    shift: record.shift,
+                    ranking: record.ranking,
+                    parent_error: record.parent_error.to_string(),
+                    parent_shift: record.parent_shift,
+                },
+            }));
+        }
+        self.snapshot.shares.queued = self.pending_records.len() as u64;
+        self.touch(at);
+        actions
+    }
+
     pub(crate) fn on_client_respawn(&mut self, at: u64) {
         self.client_ready = false;
         self.snapshot.connection = ConnectionState::Connecting;
@@ -1063,6 +1123,11 @@ impl Session {
                 solution: base64::engine::general_purpose::STANDARD.encode(candidate.solution),
                 ts: at,
                 attempts: 0,
+                score: candidate.score.to_string(),
+                shift: candidate.shift,
+                ranking: candidate.ranking.clone(),
+                parent_error: candidate.parent_error,
+                parent_shift: candidate.parent_shift,
             };
             if let Err(error) = store.put(record) {
                 self.push_error(plain_error(
@@ -1626,6 +1691,8 @@ impl Engine {
         let descriptor = TaskDescriptor::from(&job.task);
         let actions = self.session.begin_job(&job, at);
         self.apply_actions(actions);
+        let replay = self.session.resubmit_pending(&job, at);
+        self.apply_actions(replay);
         let generation = self.session.job_generation();
         let cache_dir = self.config.cache_dir.clone();
         let sender = self.artifact_tx.clone();

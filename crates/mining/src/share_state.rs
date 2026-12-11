@@ -29,6 +29,18 @@ pub struct PendingShareRecord {
     /// Envelope timestamp (unix ms) used for the first send.
     pub ts: u64,
     pub attempts: u64,
+    /// Full share body needed to resubmit after a process restart. Older
+    /// records omit these fields and are discarded as unrecoverable.
+    #[serde(default)]
+    pub score: String,
+    #[serde(default)]
+    pub shift: u8,
+    #[serde(default)]
+    pub ranking: String,
+    #[serde(default)]
+    pub parent_error: u32,
+    #[serde(default)]
+    pub parent_shift: u8,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -302,6 +314,11 @@ mod tests {
             solution: base64::Engine::encode(&base64::engine::general_purpose::STANDARD, [7u8; 32]),
             ts: 1_700_000_000_000,
             attempts: 0,
+            score: "3".into(),
+            shift: 3,
+            ranking: "9".into(),
+            parent_error: 8,
+            parent_shift: 2,
         }
     }
 

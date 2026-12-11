@@ -580,12 +580,9 @@ impl Session {
             ));
         }
         if self.outbox.entries.contains_key(share_id) {
-            return Err(wire::error(
-                "protocol.invalid_payload",
-                "share id is already queued",
-                Category::Protocol,
-                false,
-            ));
+            // A replay of the same durable share is idempotent: the entry is
+            // already queued or in flight.
+            return Ok(());
         }
         let Some(job) = &self.job else {
             return Err(wire::error(
