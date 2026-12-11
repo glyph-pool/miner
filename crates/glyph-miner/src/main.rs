@@ -112,8 +112,28 @@ fn run(args: &[String]) -> Result<i32, CliError> {
             .get("GLYPH_NO_TUI")
             .is_some_and(|value| matches!(value.as_str(), "1" | "true" | "yes"));
     let rig = resolve_rig(&mut loaded.config, args, &env, &home, no_tui)?;
-    let _gpu_lock = claim_gpu(&mut loaded.config, &env, &home)?;
-    let _gpu_workers = spawn_gpu_workers(args, &loaded.config, &env, &home, no_tui)?;
+    // A multi-GPU rig with very few CPU threads cannot run one control process
+    // per GPU: the scoring loops starve each other and the host becomes
+    // unresponsive. In that case one miner process drives the CUDA batch across
+    // every visible GPU instead. Set GLYPH_GPU_MODE=multi to force fan-out.
+    let single_gpu = loaded.config.device == "gpu"
+        && std::thread::available_parallelism()
+            .map(|threads| threads.get() <= 4)
+            .unwrap_or(true)
+        && env
+            .get("GLYPH_GPU_MODE")
+            .map(|mode| mode != "multi")
+            .unwrap_or(true);
+    let _gpu_lock = if single_gpu {
+        None
+    } else {
+        claim_gpu(&mut loaded.config, &env, &home)?
+    };
+    let _gpu_workers = if single_gpu {
+        None
+    } else {
+        spawn_gpu_workers(args, &loaded.config, &env, &home, no_tui)?
+    };
     let handle = start_mining(&loaded.config, &env, &home, &rig.id);
     let _ = handle.commands.send(MiningCommand::Start);
 
