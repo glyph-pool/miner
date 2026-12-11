@@ -348,7 +348,7 @@ fn run_scorer(task: ScorerTask, stop: Arc<AtomicBool>, sender: mpsc::Sender<Scor
     let threads = if matches!(task.device, Device::Gpu | Device::Auto) && scorer.supports_batch() {
         1
     } else {
-        task.threads.clamp(1, 64)
+        task.threads.clamp(1, 256)
     };
     let started = Instant::now();
     let scorer = Arc::new(scorer);
@@ -735,7 +735,7 @@ fn score_range(
         task,
         spec: craft_spec,
         threads: if gpu_batch {
-            u32::try_from(task.threads.clamp(1, 64)).unwrap_or(1)
+            u32::try_from(task.threads.clamp(1, 256)).unwrap_or(1)
         } else {
             1
         },
