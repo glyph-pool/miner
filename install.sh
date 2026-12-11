@@ -47,7 +47,7 @@ Pinned rollback:
   install.sh --rollback
 
 Advanced:
-  GLYPH_MINER_RELEASES_BASE_URL  Release base URL (default GitHub Releases)
+  GLYPH_MINER_RELEASES_BASE_URL  Release base URL (default https://miner.pool.glyphq.org)
   GLYPH_SCORER_LIB               Runtime-only library override (not used by install)
 EOF
 }
