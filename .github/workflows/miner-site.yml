@@ -1,0 +1,40 @@
+name: Deploy miner site
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "install.sh"
+      - "install.ps1"
+      - "site/**"
+      - ".github/workflows/miner-site.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deploy-miner-site
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    name: cloudflare
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.x
+      - name: Stage installer assets
+        run: |
+          mkdir -p site/public
+          cp install.sh site/public/install.sh
+          cp install.ps1 site/public/install.ps1
+          chmod 0644 site/public/install.sh site/public/install.ps1
+      - name: Deploy worker
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: bunx wrangler@4 deploy --config site/wrangler.toml

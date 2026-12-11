@@ -26,3 +26,7 @@ coverage/
 # Rust
 /target/
 /vendor/
+
+# Staged installer assets for the miner site worker
+/site/public/install.sh
+/site/public/install.ps1

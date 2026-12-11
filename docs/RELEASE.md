@@ -81,11 +81,11 @@ changing the contract. A workflow-generated manifest is:
   "scorerAbi": 2,
   "assets": {
     "linux-x64": {
-      "url": "https://github.com/glyph-pool/miner/releases/download/v0.2.10/glyph-miner-linux-x64",
+      "url": "https://miner.pool.glyphq.org/download/v0.2.10/glyph-miner-linux-x64",
       "sha256": "<64 hex>",
       "size": 12345678,
       "scorer": {
-        "url": "https://github.com/glyph-pool/miner/releases/download/v0.2.10/libglyph_scorer-linux-x64.so",
+        "url": "https://miner.pool.glyphq.org/download/v0.2.10/libglyph_scorer-linux-x64.so",
         "sha256": "<64 hex>",
         "size": 456789,
         "version": "0.1.4",
@@ -94,11 +94,11 @@ changing the contract. A workflow-generated manifest is:
       }
     },
     "windows-x64": {
-      "url": "https://github.com/glyph-pool/miner/releases/download/v0.2.10/glyph-miner-windows-x64.exe",
+      "url": "https://miner.pool.glyphq.org/download/v0.2.10/glyph-miner-windows-x64.exe",
       "sha256": "<64 hex>",
       "size": 12345678,
       "scorer": {
-        "url": "https://github.com/glyph-pool/miner/releases/download/v0.2.10/libglyph_scorer-windows-x64.dll",
+        "url": "https://miner.pool.glyphq.org/download/v0.2.10/libglyph_scorer-windows-x64.dll",
         "sha256": "<64 hex>",
         "size": 456789,
         "version": "0.1.4",
@@ -126,7 +126,7 @@ Among matching releases the client selects the highest semantic version.
 
 The manifest URL is `GLYPH_MINER_MANIFEST_URL` when set. Otherwise the client resolves
 against `GLYPH_MINER_RELEASES_BASE_URL` (default
-`https://github.com/glyph-pool/miner/releases`):
+`https://miner.pool.glyphq.org`):
 
 ```text
 stable   <base>/latest/download/manifest.json
@@ -205,7 +205,7 @@ sh install.sh --no-sudo          # accepted; sudo is never used
 `install.ps1` installs into `%LOCALAPPDATA%\GlyphPool` by default:
 
 ```powershell
-irm https://raw.githubusercontent.com/glyph-pool/miner/main/install.ps1 | iex
+irm https://miner.pool.glyphq.org/install.ps1 | iex
 .\install.ps1 -Channel beta -Version 0.2.10
 .\install.ps1 -Prefix C:\Tools\Glyph
 .\install.ps1 -NoPath

@@ -43,7 +43,7 @@ It never invokes `sudo`.
 Linux:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/glyph-pool/miner/main/install.sh | sh
+curl -fsSL https://miner.pool.glyphq.org/install.sh | sh
 sh install.sh --channel beta
 sh install.sh --version 0.2.10
 sh install.sh --prefix /opt/glyph/bin
@@ -54,7 +54,7 @@ sh install.sh --rollback
 Windows PowerShell:
 
 ```powershell
-irm https://raw.githubusercontent.com/glyph-pool/miner/main/install.ps1 | iex
+irm https://miner.pool.glyphq.org/install.ps1 | iex
 .\install.ps1 -Channel beta -Version 0.2.10
 ```
 

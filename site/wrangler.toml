@@ -1,0 +1,11 @@
+name = "glyph-pool-miner-site"
+main = "src/index.ts"
+compatibility_date = "2026-12-11"
+
+[assets]
+directory = "./public"
+binding = "ASSETS"
+
+[[routes]]
+pattern = "miner.pool.glyphq.org"
+custom_domain = true

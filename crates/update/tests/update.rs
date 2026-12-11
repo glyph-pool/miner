@@ -254,7 +254,7 @@ fn refuses_rollback_when_only_one_backup_exists() {
 fn resolves_secure_manifest_urls_and_rejects_insecure_overrides() {
     assert_eq!(
         resolve_manifest_url(&HashMap::new(), Channel::Stable).unwrap(),
-        "https://github.com/glyph-pool/miner/releases/latest/download/manifest.json"
+        "https://miner.pool.glyphq.org/latest/download/manifest.json"
     );
     assert_eq!(
         resolve_manifest_url(

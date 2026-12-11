@@ -288,7 +288,7 @@ jobs:
 
           sha() { sha256sum "$1" | cut -d ' ' -f1; }
           size() { wc -c < "$1" | tr -d ' '; }
-          BASE="https://github.com/${REPOSITORY}/releases/download/${TAG}"
+          BASE="https://miner.pool.glyphq.org/download/${TAG}"
 
           jq -n \
             --arg version "$VERSION" \

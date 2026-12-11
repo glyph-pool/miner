@@ -29,8 +29,7 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
-$repo = "glyph-pool/miner"
-$base = "https://github.com/$repo/releases"
+$base = "https://miner.pool.glyphq.org"
 
 if ($Version) {
   $Version = $Version -replace "^v", ""

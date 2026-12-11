@@ -17,7 +17,7 @@ use crate::platform::{PlatformAsset, platform_asset, platform_key, scorer_librar
 use crate::semver::{compare_semver, parse_semver};
 use crate::{SCORER_ABI_VERSION, UpdateError};
 
-pub const DEFAULT_RELEASES_BASE: &str = "https://github.com/glyph-pool/miner/releases";
+pub const DEFAULT_RELEASES_BASE: &str = "https://miner.pool.glyphq.org";
 const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(60);
 const MANIFEST_TIMEOUT: Duration = Duration::from_secs(15);
 

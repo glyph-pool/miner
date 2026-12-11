@@ -11,7 +11,7 @@ PREFIX="${PREFIX:-}"
 PREFIX_SET=0
 DRY_RUN=0
 ROLLBACK=0
-BASE_URL="${GLYPH_MINER_RELEASES_BASE_URL:-https://github.com/glyph-pool/miner/releases}"
+BASE_URL="${GLYPH_MINER_RELEASES_BASE_URL:-https://miner.pool.glyphq.org}"
 
 usage() {
   cat <<'EOF'
