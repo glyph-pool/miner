@@ -1843,8 +1843,13 @@ pub(crate) fn run(
     snapshots: std_mpsc::SyncSender<MiningSnapshot>,
 ) {
     let sink = SnapshotSink::new(snapshots);
+    let worker_threads = if matches!(config.device, Device::Gpu | Device::Auto) {
+        1
+    } else {
+        2
+    };
     let runtime = match tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(2)
+        .worker_threads(worker_threads)
         .enable_all()
         .build()
     {

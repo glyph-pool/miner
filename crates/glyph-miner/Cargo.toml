@@ -15,6 +15,7 @@ ctrlc = "3"
 directories.workspace = true
 fs2.workspace = true
 glyph-scorer = { path = "../glyph-scorer" }
+libc.workspace = true
 mining = { path = "../mining" }
 tokio.workspace = true
 ui = { path = "../ui" }

@@ -17,7 +17,7 @@ use gpp_core::HashrateDevice;
 
 const NVIDIA_SMI_TIMEOUT: Duration = Duration::from_millis(1_500);
 const NVIDIA_SMI_FAILURE_BACKOFF: Duration = Duration::from_secs(5);
-const NVIDIA_SMI_SUCCESS_CACHE: Duration = Duration::from_secs(1);
+const NVIDIA_SMI_SUCCESS_CACHE: Duration = Duration::from_secs(15);
 const MAX_GPUS: usize = 15;
 
 /// Hardware sampler shared by the hashrate tick and the display snapshot.

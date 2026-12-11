@@ -92,6 +92,20 @@ fn run(args: &[String]) -> Result<i32, CliError> {
     }
 
     let mut loaded = config::load(args, &env, home.clone()).map_err(CliError::from_config)?;
+    if matches!(loaded.config.device.as_str(), "gpu" | "auto") {
+        // One GPU worker owns one batch thread. On a 2-core host, seven
+        // workers each spawning the CPU default of threads would oversubscribe
+        // the machine and starve the CUDA submission path.
+        loaded.config.threads = 1;
+        if env.contains_key("GLYPH_SUPERVISED") {
+            // The parent owns the TUI and the command path. Keep headless GPU
+            // workers below it so a full batch never makes the rig unresponsive.
+            #[cfg(unix)]
+            unsafe {
+                libc::setpriority(libc::PRIO_PROCESS, 0, 10);
+            }
+        }
+    }
     let no_tui = args.iter().any(|argument| argument == "--no-tui")
         || env
             .get("GLYPH_NO_TUI")
@@ -228,7 +242,7 @@ fn spawn_gpu_workers(
     no_tui: bool,
 ) -> Result<Option<GpuWorkers>, CliError> {
     if config.device == "cpu"
-        || env.get("GLYPH_SUPERVISED").is_some()
+        || env.contains_key("GLYPH_SUPERVISED")
         || env
             .get("CUDA_VISIBLE_DEVICES")
             .is_some_and(|value| !value.trim().is_empty())
@@ -264,6 +278,7 @@ fn spawn_gpu_workers(
             .spawn()
             .map_err(|error| CliError::plain(format!("cannot start GPU worker: {error}")))?;
         children.push(child);
+        std::thread::sleep(std::time::Duration::from_millis(1_500));
     }
     Ok(Some(GpuWorkers(children)))
 }
