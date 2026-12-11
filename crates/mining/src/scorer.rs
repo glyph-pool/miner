@@ -494,9 +494,15 @@ fn score_gpu_range(
     // re-rating is only needed for depth jobs.
     let (parent_error, parent_shift) = if task.parent_is_root {
         (PARENT_RATING_UNAVAILABLE, task.parent_shift)
+    } else if let Ok((error, shift)) = scorer.parent_rating(
+        &task.targets,
+        u32::from(task.shift_limit),
+        &task.parent_ann,
+        u32::from(task.parent_shift),
+    ) {
+        (error, shift)
     } else {
-        // Any canonical nonce re-rates the same unmutated parent; do not spend
-        // a craft search on this probe.
+        // Older scorer libraries have no parent kernel; keep the CPU fallback.
         let probe = generate_nonce(*numeric, task.k_min, task.k_max, random);
         input.nonce = probe.bytes;
         let parent = match scorer.score(input) {

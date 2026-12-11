@@ -137,6 +137,18 @@ type ScoreBatchActiveFn = unsafe extern "C" fn(
     *mut c_char,
     usize,
 ) -> i32;
+type ParentRatingFn = unsafe extern "C" fn(
+    *const u8,
+    usize,
+    u32,
+    *const u8,
+    usize,
+    u32,
+    *mut u32,
+    *mut u32,
+    *mut c_char,
+    usize,
+) -> i32;
 type ScoreFn = unsafe extern "C" fn(
     *const u8,
     usize,
@@ -255,6 +267,7 @@ pub struct Scorer {
     score_with_parent: Option<ScoreWithParentFn>,
     score_only: Option<ScoreFn>,
     score_batch: Option<ScoreBatchActiveFn>,
+    parent_rating: Option<ParentRatingFn>,
     ann_shape: Option<AnnShapeFn>,
     probe: Option<ProbeFn>,
     craft: Option<CraftFn>,
@@ -331,6 +344,12 @@ impl Scorer {
         let score_batch = unsafe {
             library
                 .get::<ScoreBatchActiveFn>(b"glyph_scorer_score_batch_active\0")
+                .ok()
+                .map(|symbol| *symbol)
+        };
+        let parent_rating = unsafe {
+            library
+                .get::<ParentRatingFn>(b"glyph_scorer_parent_rating_active ")
                 .ok()
                 .map(|symbol| *symbol)
         };
@@ -457,6 +476,7 @@ impl Scorer {
             score_with_parent,
             score_only,
             score_batch,
+            parent_rating,
             ann_shape,
             probe,
             craft,
@@ -650,6 +670,50 @@ impl Scorer {
 
     /// Scores a batch of ant nonces. Parent ratings are supplied by the
     /// caller because the batch kernel returns child ratings only.
+    /// Rate the unmutated parent on this task's frames. Implemented by a
+    /// single-block CUDA kernel; avoids a full CPU walk in every GPU worker.
+    pub fn parent_rating(
+        &self,
+        targets: &[u8],
+        shift_limit: u32,
+        parent_ann: &[u8],
+        parent_shift: u32,
+    ) -> Result<(u32, u8), Error> {
+        let Some(parent_rating) = self.parent_rating else {
+            return Err(Error::scorer(
+                "scorer.parent_rating_unavailable",
+                "the scorer library does not export glyph_scorer_parent_rating_active",
+            ));
+        };
+        let mut error_buffer = [0 as c_char; 512];
+        let mut out_error = 0u32;
+        let mut out_shift = 0u32;
+        // SAFETY: slices are valid for the call and output pointers are local.
+        let status = unsafe {
+            parent_rating(
+                targets.as_ptr(),
+                targets.len(),
+                shift_limit,
+                parent_ann.as_ptr(),
+                parent_ann.len(),
+                parent_shift,
+                &mut out_error,
+                &mut out_shift,
+                error_buffer.as_mut_ptr(),
+                error_buffer.len(),
+            )
+        };
+        if status != 0 {
+            return Err(Error::scorer(
+                "scorer.parent_rating",
+                status_message(&error_buffer, "glyph_scorer_parent_rating_active", status),
+            ));
+        }
+        let shift = u8::try_from(out_shift)
+            .map_err(|_| Error::scorer("scorer.invalid_shift", "parent shift is out of range"))?;
+        Ok((out_error, shift))
+    }
+
     pub fn score_batch(
         &self,
         input: &ScoreInput,
