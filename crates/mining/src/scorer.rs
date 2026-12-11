@@ -422,7 +422,11 @@ impl CounterCraft for ScorerCraft<'_> {
             spec: &self.spec,
             salt: walk.salt,
             want: u32::try_from(want).unwrap_or(u32::MAX),
-            max_tries: 50_000_000,
+            max_tries: if self.threads == 1 {
+                2_000_000
+            } else {
+                50_000_000
+            },
             threads: self.threads.max(1),
             deadline_ms: self.deadline_ms,
         };
@@ -700,7 +704,7 @@ fn score_range(
     let mut sampler = task
         .walk
         .as_ref()
-        .map(|walk| WalkSampler::new(walk, if gpu_batch { 1024 } else { 64 }));
+        .map(|walk| WalkSampler::new(walk, if gpu_batch { 8_192 } else { 64 }));
     let craft_spec = task
         .walk
         .as_ref()
@@ -718,7 +722,10 @@ fn score_range(
         } else {
             1
         },
-        deadline_ms: if gpu_batch { 3_000 } else { 500 },
+        // A GPU worker must never spend seconds crafting on a 2-core host;
+        // the engine side owns deep craft search, miners only need a cheap
+        // counter supply to keep the CUDA queue fed.
+        deadline_ms: if gpu_batch { 100 } else { 500 },
     };
 
     if gpu_batch {
