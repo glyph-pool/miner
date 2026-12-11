@@ -250,6 +250,10 @@ fn spawn_gpu_workers(
         command
             .args(args)
             .env("GLYPH_SUPERVISED", "1")
+            // The parent has already pinned its own GPU. Children must start
+            // unpinned so each claims a different free GPU instead of all
+            // inheriting the parent's CUDA_VISIBLE_DEVICES.
+            .env_remove("CUDA_VISIBLE_DEVICES")
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
