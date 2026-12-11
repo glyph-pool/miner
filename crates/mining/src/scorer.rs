@@ -479,7 +479,10 @@ fn score_gpu_range(
     last_progress: &mut Instant,
 ) -> ThreadResult {
     let mut result = ThreadResult::default();
-    const BATCH: usize = 1024;
+    // 1024 nonces need an 80 MiB host seed expansion and several CUDA waves;
+    // on a 2-core host that delays the first result past the job TTL. 256 is
+    // one resident wave on a 3090 and keeps attempts/shares flowing.
+    const BATCH: usize = 256;
     if *numeric > end {
         return result;
     }
