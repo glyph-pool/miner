@@ -35,7 +35,7 @@ fn current_arch() -> String {
 
 /// Resolves the channel manifest URL, honoring `GLYPH_MINER_MANIFEST_URL` and
 /// `GLYPH_MINER_RELEASES_BASE_URL`. The default base points at GitHub Releases,
-/// which is also the fallback when no hosted manifest is configured.
+/// which is also the fallback when no hosted manifest is configured. The default host is the branded miner.pool.glyphq.org proxy.
 pub fn resolve_manifest_url(
     env: &HashMap<String, String>,
     channel: Channel,
