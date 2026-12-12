@@ -13,7 +13,8 @@ use glyph_scorer::{CraftRequest, Device, ScoreInput, Scorer};
 use tokio::sync::mpsc;
 
 use crate::nonce::{
-    CounterCraft, NONCE_LEN, OsRandom, WalkSampler, cut_spec, generate_nonce, next_numeric_nonce,
+    CounterCraft, NONCE_LEN, OsRandom, RandomSource, WalkSampler, cut_spec, default_walk,
+    generate_nonce, next_numeric_nonce,
 };
 use crate::view::BestView;
 
@@ -684,10 +685,22 @@ fn score_range(
     let mut next_numeric = next_numeric_nonce(numeric, start, end);
     let mut random = OsRandom;
     let gpu_batch = scorer.supports_batch() && matches!(task.device, Device::Gpu | Device::Auto);
-    let mut sampler = task
-        .walk
-        .as_ref()
-        .map(|walk| WalkSampler::new(walk, if gpu_batch { 256 } else { 64 }));
+    // A provider job without a walk hint is the legacy numeric sampler, which
+    // almost never reaches an advanced frame. Give every job a walk shape so
+    // the GPU explores L=10 walks; an explicit provider hint still wins.
+    let mut salt_bytes = [0u8; NONCE_LEN];
+    random.fill(&mut salt_bytes);
+    let fallback_walk = default_walk(
+        task.k_min,
+        task.k_max,
+        u64::from_le_bytes(
+            salt_bytes[..8]
+                .try_into()
+                .expect("nonce length is at least eight bytes"),
+        ),
+    );
+    let walk = task.walk.as_ref().unwrap_or(&fallback_walk);
+    let mut sampler = Some(WalkSampler::new(walk, if gpu_batch { 256 } else { 64 }));
     let craft_spec = task
         .walk
         .as_ref()

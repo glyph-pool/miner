@@ -145,6 +145,38 @@ pub fn generate_walk_nonce(hint: u64, counter: u64, salt: u64, arm: WalkArm) -> 
     }
 }
 
+/// Default walk recipe when a provider job carries no `walk` hint.
+///
+/// The legacy numeric-nonce sampler draws a fresh random nonce per attempt and
+/// rarely reaches an advanced frame. A walk fixes `L` (10) and samples a
+/// bounded mutation budget, which is the search shape Qubic's BPP-9000 walk
+/// expects. The salt is per job, so lanes never repeat each other's solutions.
+pub fn default_walk(k_min: u8, k_max: u8, salt: u64) -> Walk {
+    let mut budgets = vec![k_min];
+    for candidate in [4u8, 8, 16] {
+        let budget = candidate.clamp(k_min, k_max);
+        if !budgets.contains(&budget) {
+            budgets.push(budget);
+        }
+    }
+    if !budgets.contains(&k_max) {
+        budgets.push(k_max);
+    }
+    Walk {
+        arms: budgets
+            .into_iter()
+            .map(|k| WalkArm {
+                l: 10,
+                k,
+                weight: 1,
+            })
+            .collect(),
+        salt,
+        cut: None,
+        cut_steps: None,
+    }
+}
+
 /// The craft spec the native scorer uses for a root cut walk.
 pub fn cut_spec(slots: &[u32], cut_steps: u32) -> String {
     let mut spec = format!("cut:{cut_steps}:");
@@ -464,6 +496,20 @@ mod tests {
             cut,
             cut_steps,
         }
+    }
+
+    #[test]
+    fn default_walk_stays_inside_the_provider_budget() {
+        let walk = default_walk(4, 12, 7);
+        assert_eq!(walk.salt, 7);
+        assert!(walk.cut.is_none());
+        assert!(!walk.arms.is_empty());
+        for arm in &walk.arms {
+            assert_eq!(arm.l, 10);
+            assert!((4..=12).contains(&arm.k));
+            assert!(arm.weight > 0);
+        }
+        assert!(walk.arms.iter().any(|arm| arm.k == 12));
     }
 
     #[test]
