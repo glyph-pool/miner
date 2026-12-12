@@ -85,10 +85,13 @@ fn root_children_need_no_parent_rating() {
 }
 
 #[test]
-fn parent_rating_is_ranking_not_validity() {
-    // The provider floor is the acceptance rule. Parent data must not turn a
-    // floor-valid candidate into a rejection.
-    assert_eq!(gate(rating(0, 3, None, Some(2)), false), Ok(()));
+fn parent_rating_must_be_present_for_depth_shares() {
+    // The provider floor is the acceptance rule, but an unrated parent makes
+    // the provider return unscorable, so it fails closed.
+    assert_eq!(
+        gate(rating(0, 3, None, Some(2)), false),
+        Err(CandidateRejection::ParentRatingUnavailable)
+    );
     assert_eq!(gate(rating(9999, 4, Some(0), Some(2)), false), Ok(()));
     assert_eq!(gate(rating(0, 1, Some(9), Some(2)), false), Ok(()));
     assert_eq!(gate(rating(10, 2, Some(9), Some(2)), false), Ok(()));
