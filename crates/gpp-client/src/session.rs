@@ -678,14 +678,7 @@ impl Session {
             ));
         }
 
-        let bytes = wire::share_frame(
-            share_id,
-            message_id,
-            &job.job_id,
-            &share.nonce,
-            &share.solution,
-            now_ms,
-        )?;
+        let bytes = wire::share_frame(share_id, message_id, &share, now_ms)?;
         self.outbox.insert(OutboxEntry {
             share_id: share_id.to_owned(),
             message_id: message_id.to_owned(),
@@ -1261,6 +1254,24 @@ mod tests {
         assert_eq!(session.drain_outgoing().len(), 1);
         assert_eq!(session.inflight(), 1);
         assert_eq!(session.queued_share_ids().len(), 0);
+    }
+
+    #[test]
+    fn share_frame_carries_the_parent_proof() {
+        let mut session = ready_session(8);
+        session.drain_outgoing();
+        let mut share = share("01ARZ3NDEKTSV4RRFFQ69G5FAW");
+        share.parent_error = "1000000000001".to_string();
+        share.parent_shift = 4;
+
+        submit_share(&mut session, share, 1_000).unwrap();
+        let frames = session.drain_outgoing();
+        assert_eq!(frames.len(), 1);
+        let envelope = gpp_core::decode_envelope(&frames[0]).unwrap();
+        assert_eq!(envelope.kind, "share");
+        let payload: gpp_core::SharePayload = decode_payload(&envelope.payload).unwrap();
+        assert_eq!(payload.parent_error.as_deref(), Some("1000000000001"));
+        assert_eq!(payload.parent_shift, Some(4));
     }
 
     #[test]

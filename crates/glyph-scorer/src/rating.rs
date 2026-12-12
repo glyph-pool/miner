@@ -63,13 +63,20 @@ pub fn evaluate_candidate(input: &CandidateGateInput) -> Result<(), CandidateRej
         return Err(CandidateRejection::ScoreBelowFloor);
     }
     if !input.parent_is_root {
-        let (Some(parent_error), Some(_parent_shift)) =
+        let (Some(parent_error), Some(parent_shift)) =
             (input.rating.parent_error, input.rating.parent_shift)
         else {
             return Err(CandidateRejection::ParentRatingUnavailable);
         };
         if parent_error == PARENT_RATING_UNAVAILABLE {
             return Err(CandidateRejection::ParentRatingUnavailable);
+        }
+        // The provider accepts a child only when it strictly improves the
+        // parent re-rated on this task: higher shift, or equal shift and a
+        // lower error. Rejecting here avoids sending a share the pool must
+        // score and discard.
+        if shift < parent_shift || (shift == parent_shift && score >= parent_error) {
+            return Err(CandidateRejection::ParentNotBeaten);
         }
     }
     let _ = input.job_parent_shift;

@@ -138,16 +138,16 @@ pub(crate) fn pong_frame(
 pub(crate) fn share_frame(
     share_id: &str,
     message_id: &str,
-    job_id: &str,
-    nonce: &str,
-    solution: &[u8; 32],
+    share: &gpp_core::Share,
     ts: u64,
 ) -> Result<Vec<u8>, Error> {
     let payload = object(vec![
         ("shareId", string(share_id)),
-        ("jobId", string(job_id)),
-        ("nonce", string(nonce)),
-        ("solution", binary(solution.to_vec())),
+        ("jobId", string(share.job_id.clone())),
+        ("nonce", string(share.nonce.clone())),
+        ("solution", binary(share.solution.to_vec())),
+        ("parentError", string(share.parent_error.clone())),
+        ("parentShift", Value::from(u64::from(share.parent_shift))),
     ]);
     envelope("share", message_id, ts, payload)
 }

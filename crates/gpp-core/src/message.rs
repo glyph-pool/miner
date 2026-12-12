@@ -869,6 +869,21 @@ pub struct SharePayload {
     pub solution: [u8; 32],
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hashrate: Option<ShareHashrate>,
+    /// The job parent re-rated by the miner on the child's task data. Advisory
+    /// only: the pool may use the pair to reject a share before scoring, but it
+    /// always re-scores an admitted share. Absent for legacy miners.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "validate::option_decimal"
+    )]
+    pub parent_error: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "validate::option_shift"
+    )]
+    pub parent_shift: Option<u8>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1923,5 +1938,40 @@ mod tests {
         let mut details = serde_json::to_value(miner_details()).unwrap();
         details["rttMs"] = serde_json::json!(42.5);
         assert!(serde_json::from_value::<MinerDetails>(details).is_err());
+    }
+
+    fn share_payload(extra: Vec<(&str, Value)>) -> Value {
+        let mut entries = vec![
+            ("shareId", text("0192f3a4-5b6c-7d8e-9f01-23456789abcd")),
+            ("jobId", text("01KC1C98W00000000000000006")),
+            ("nonce", text("123456789")),
+            ("solution", Value::Binary(vec![0x55; 32])),
+        ];
+        entries.extend(extra);
+        object(entries)
+    }
+
+    #[test]
+    fn share_parent_proof_is_optional_and_bounded() {
+        let legacy = decode_payload::<SharePayload>(&share_payload(Vec::new())).unwrap();
+        assert_eq!(legacy.parent_error, None);
+        assert_eq!(legacy.parent_shift, None);
+
+        let proof = decode_payload::<SharePayload>(&share_payload(vec![
+            ("parentError", text("1000000000001")),
+            ("parentShift", number(4)),
+        ]))
+        .unwrap();
+        assert_eq!(proof.parent_error.as_deref(), Some("1000000000001"));
+        assert_eq!(proof.parent_shift, Some(4));
+
+        assert!(
+            decode_payload::<SharePayload>(&share_payload(vec![("parentShift", number(169),)]))
+                .is_err()
+        );
+        assert!(
+            decode_payload::<SharePayload>(&share_payload(vec![("parentError", text("01"),)]))
+                .is_err()
+        );
     }
 }

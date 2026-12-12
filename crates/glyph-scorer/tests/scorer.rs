@@ -93,8 +93,15 @@ fn parent_rating_must_be_present_for_depth_shares() {
         Err(CandidateRejection::ParentRatingUnavailable)
     );
     assert_eq!(gate(rating(9999, 4, Some(0), Some(2)), false), Ok(()));
-    assert_eq!(gate(rating(0, 1, Some(9), Some(2)), false), Ok(()));
-    assert_eq!(gate(rating(10, 2, Some(9), Some(2)), false), Ok(()));
+    assert_eq!(
+        gate(rating(0, 1, Some(9), Some(2)), false),
+        Err(CandidateRejection::ParentNotBeaten)
+    );
+    assert_eq!(
+        gate(rating(9, 2, Some(9), Some(2)), false),
+        Err(CandidateRejection::ParentNotBeaten)
+    );
+    assert_eq!(gate(rating(8, 2, Some(9), Some(2)), false), Ok(()));
 }
 
 #[test]
