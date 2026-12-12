@@ -21,7 +21,6 @@ pub enum CandidateRejection {
     ShiftAboveLimit,
     ScoreBelowFloor,
     ParentRatingUnavailable,
-    ParentShiftMismatch,
     ParentNotBeaten,
 }
 
@@ -31,7 +30,6 @@ impl CandidateRejection {
             CandidateRejection::ShiftAboveLimit => "shift_above_limit",
             CandidateRejection::ScoreBelowFloor => "score_below_floor",
             CandidateRejection::ParentRatingUnavailable => "parent_rating_unavailable",
-            CandidateRejection::ParentShiftMismatch => "parent_shift_mismatch",
             CandidateRejection::ParentNotBeaten => "parent_not_beaten",
         }
     }
@@ -75,9 +73,7 @@ pub fn evaluate_candidate(input: &CandidateGateInput) -> Result<(), CandidateRej
     if parent_error == PARENT_RATING_UNAVAILABLE {
         return Err(CandidateRejection::ParentRatingUnavailable);
     }
-    if parent_shift != input.job_parent_shift {
-        return Err(CandidateRejection::ParentShiftMismatch);
-    }
+    let _ = input.job_parent_shift;
     if shift != parent_shift {
         return if shift > parent_shift {
             Ok(())

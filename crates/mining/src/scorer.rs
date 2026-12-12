@@ -112,7 +112,6 @@ pub enum CandidateRejection {
     ShiftAboveLimit,
     ScoreBelowFloor,
     ParentRatingUnavailable,
-    ParentShiftMismatch,
     ParentNotBeaten,
 }
 
@@ -123,7 +122,6 @@ impl CandidateRejection {
             CandidateRejection::ShiftAboveLimit => "shift_above_limit",
             CandidateRejection::ScoreBelowFloor => "score_below_floor",
             CandidateRejection::ParentRatingUnavailable => "parent_rating_unavailable",
-            CandidateRejection::ParentShiftMismatch => "parent_shift_mismatch",
             CandidateRejection::ParentNotBeaten => "parent_not_beaten",
         }
     }
@@ -203,9 +201,10 @@ pub fn evaluate_candidate(
     if parent_error == PARENT_RATING_UNAVAILABLE {
         return Err(CandidateRejection::ParentRatingUnavailable);
     }
-    if parent_shift != job_parent_shift {
-        return Err(CandidateRejection::ParentShiftMismatch);
-    }
+    // `parent_shift` is the parent's rating after replaying on this task; it
+    // may legitimately be greater than the shift recorded on the job. The job
+    // shift seeds the replay, it is not an equality contract.
+    let _ = job_parent_shift;
     if shift != parent_shift {
         return if shift > parent_shift {
             Ok(())
@@ -529,19 +528,6 @@ fn score_gpu_range(
                 return result;
             }
         };
-        if parent.parent_shift != task.parent_shift {
-            let _ = send_important(
-                sender,
-                ScorerEvent::Fatal {
-                    code: "scorer.parent_shift_mismatch".into(),
-                    message: format!(
-                        "the scorer re-rated the parent at shift {}, expected {}",
-                        parent.parent_shift, task.parent_shift
-                    ),
-                },
-            );
-            return result;
-        }
         (parent.parent_error, parent.parent_shift)
     };
 
@@ -609,19 +595,6 @@ fn score_gpu_range(
                 task.parent_is_root,
                 task.parent_shift,
             ) {
-                Err(CandidateRejection::ParentShiftMismatch) => {
-                    let _ = send_important(
-                        sender,
-                        ScorerEvent::Fatal {
-                            code: "scorer.parent_shift_mismatch".into(),
-                            message: format!(
-                                "the scorer returned parent shift {}, expected {}",
-                                rating.parent_shift, task.parent_shift
-                            ),
-                        },
-                    );
-                    return result;
-                }
                 Err(rejection) => counters.reject(rejection),
                 Ok(()) => {
                     let beats = best.as_ref().is_none_or(|current| {
@@ -801,19 +774,6 @@ fn score_range(
             task.parent_is_root,
             task.parent_shift,
         ) {
-            Err(CandidateRejection::ParentShiftMismatch) => {
-                let _ = send_important(
-                    sender,
-                    ScorerEvent::Fatal {
-                        code: "scorer.parent_shift_mismatch".into(),
-                        message: format!(
-                            "the scorer returned parent shift {}, expected {}",
-                            rating.parent_shift, task.parent_shift
-                        ),
-                    },
-                );
-                break;
-            }
             Err(rejection) => counters.reject(rejection),
             Ok(()) => {
                 let beats = best.as_ref().is_none_or(|current| {
@@ -923,9 +883,11 @@ mod tests {
             ),
             Err(CandidateRejection::ParentRatingUnavailable)
         );
+        // A parent that advanced on the child's task is compared at its
+        // re-rated shift; the job's starting shift is not an equality bound.
         assert_eq!(
             evaluate_candidate(5, 2, Some(9), Some(3), 10, 100, false, 2),
-            Err(CandidateRejection::ParentShiftMismatch)
+            Err(CandidateRejection::ParentNotBeaten)
         );
     }
 

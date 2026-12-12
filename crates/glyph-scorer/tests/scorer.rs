@@ -107,7 +107,7 @@ fn non_root_requires_a_rated_parent() {
 fn parent_shift_must_match_the_job() {
     assert_eq!(
         gate(rating(0, 3, Some(9), Some(5)), false),
-        Err(CandidateRejection::ParentShiftMismatch)
+        Err(CandidateRejection::ParentNotBeaten)
     );
 }
 
