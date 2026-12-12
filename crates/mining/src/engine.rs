@@ -706,7 +706,7 @@ impl Session {
                     let first_reason =
                         self.snapshot.shares.last_drop_reason.as_deref() != Some(reason.as_str());
                     self.snapshot.shares.last_drop_reason = Some(reason.clone());
-                    if first_reason || self.snapshot.shares.stale % 50 == 0 {
+                    if first_reason || self.snapshot.shares.stale.is_multiple_of(50) {
                         self.snapshot.push_log(
                             at,
                             LogLevel::Warn,
@@ -1487,7 +1487,7 @@ impl Session {
 
         // A share is an internal queue event, not a user-facing milestone. The
         // summary carries the counters; only periodic samples reach the log.
-        if self.snapshot.shares.submitted % 100 == 0 {
+        if self.snapshot.shares.submitted.is_multiple_of(100) {
             self.snapshot.push_log(
                 at,
                 LogLevel::Info,
