@@ -17,6 +17,7 @@ pub struct CandidateRating {
 
 /// Why a candidate failed the local depth gate.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)]
 pub enum CandidateRejection {
     ShiftAboveLimit,
     ScoreBelowFloor,

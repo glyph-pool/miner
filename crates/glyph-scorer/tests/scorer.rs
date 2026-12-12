@@ -3,10 +3,10 @@ use std::path::PathBuf;
 
 use glyph_scorer::{
     CandidateGateInput, CandidateRating, CandidateRejection, Device, FixedEntropy,
-    NONCE_ALGORITHM_BPP9000, NONCE_MODE_WIRING, NonceEntropy, PARENT_RATING_UNAVAILABLE,
-    SCORER_BACKEND_ALL, SCORER_BACKEND_CPU, SCORER_BACKEND_GPU, Scorer, ScorerLibrarySearch,
-    candidate_beats_best, evaluate_candidate, generate_nonce, next_numeric_nonce,
-    scorer_cache_library_path, scorer_library_candidates, scorer_library_file_name,
+    NONCE_ALGORITHM_BPP9000, NONCE_MODE_WIRING, NonceEntropy, SCORER_BACKEND_ALL,
+    SCORER_BACKEND_CPU, SCORER_BACKEND_GPU, Scorer, ScorerLibrarySearch, candidate_beats_best,
+    evaluate_candidate, generate_nonce, next_numeric_nonce, scorer_cache_library_path,
+    scorer_library_candidates, scorer_library_file_name,
 };
 
 fn rating(
