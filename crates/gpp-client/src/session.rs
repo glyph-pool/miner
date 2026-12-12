@@ -13,6 +13,9 @@ use rmpv::Value;
 use crate::{ClientConfig, ConnectionState, Event, wire};
 
 pub(crate) const QUEUE_LIMIT: usize = 4096;
+/// Jobs the client still accepts shares for: the newest job (active) plus the
+/// successor it is preparing. A third job retires the oldest immediately.
+const ACCEPTED_JOB_LIMIT: usize = 2;
 const HANDSHAKE_TIMEOUT_MS: u64 = 10_000;
 const DEFAULT_HEARTBEAT_INTERVAL_MS: u64 = 15_000;
 const DEFAULT_HEARTBEAT_TIMEOUT_MS: u64 = 45_000;
@@ -48,6 +51,9 @@ struct OutboxEntry {
     share_id: String,
     message_id: String,
     job_id: String,
+    /// Job deadline carried with the frame so old-job retries stop on their own
+    /// deadline even after the job leaves the accepted set.
+    deadline: u64,
     bytes: Vec<u8>,
     sent: bool,
     attempts: u32,
@@ -150,7 +156,9 @@ pub(crate) struct Session {
     last_ping_ms: u64,
     epoch_no: Option<u64>,
     epoch_phase: Option<String>,
-    job: Option<JobMeta>,
+    /// Accepted jobs, oldest first; the last entry is the active job. Shares
+    /// stay acceptable for every entry until it is cancelled or expires.
+    jobs: VecDeque<JobMeta>,
     outbox: Outbox,
     events: Vec<Event>,
     outgoing: Vec<Vec<u8>>,
@@ -182,7 +190,7 @@ impl Session {
             last_ping_ms: 0,
             epoch_no: None,
             epoch_phase: None,
-            job: None,
+            jobs: VecDeque::new(),
             outbox: Outbox::default(),
             events: Vec::new(),
             outgoing: Vec::new(),
@@ -351,15 +359,23 @@ impl Session {
         if self.session_id.is_none() {
             return Err(violation("epoch arrived before welcome"));
         }
-        if let Some(stale_job_id) = self
-            .job
-            .as_ref()
+        let stale: Vec<String> = self
+            .jobs
+            .iter()
             .filter(|job| job.epoch != epoch.epoch)
             .map(|job| job.job_id.clone())
-        {
-            self.job = None;
+            .collect();
+        for job_id in &stale {
+            self.jobs.retain(|job| &job.job_id != job_id);
+            for share_id in self.outbox.drop_where(|entry| &entry.job_id == job_id) {
+                self.events.push(Event::ShareDropped {
+                    share_id,
+                    reason: "job_changed".to_owned(),
+                });
+            }
+        }
+        if !stale.is_empty() && self.jobs.is_empty() && self.state == ConnectionState::Ready {
             self.set_state(ConnectionState::Unassigned);
-            self.outbox.drop_where(|entry| entry.job_id == stale_job_id);
         }
         self.epoch_no = Some(epoch.epoch);
         self.epoch_phase = Some(epoch.phase.clone());
@@ -376,15 +392,16 @@ impl Session {
         {
             return Err(violation("job epoch does not match the current epoch"));
         }
-        let same_job = self
-            .job
-            .as_ref()
-            .is_some_and(|meta| meta.job_id == job.job_id);
-        if same_job {
-            let unchanged = self.job.as_ref().is_some_and(|meta| meta.raw == raw);
-            if !unchanged {
-                return Err(violation("job fields changed under the same jobId"));
+        let same_job = match self.jobs.iter().find(|meta| meta.job_id == job.job_id) {
+            Some(meta) => {
+                if meta.raw != raw {
+                    return Err(violation("job fields changed under the same jobId"));
+                }
+                true
             }
+            None => false,
+        };
+        if same_job {
             if self.state != ConnectionState::Ready {
                 self.set_state(ConnectionState::Ready);
                 self.flush(now_ms);
@@ -392,9 +409,23 @@ impl Session {
             }
             return Ok(());
         }
-        let job_id = job.job_id.clone();
-        self.outbox.drop_where(|entry| entry.job_id != job_id);
-        self.job = Some(JobMeta {
+        // Keep the accepted set bounded (active + successor). Retiring the
+        // oldest job is the miner's mirror of the pool expiring an overlapped
+        // grace slot, so only that job's queued shares are dropped.
+        if self.jobs.len() >= ACCEPTED_JOB_LIMIT
+            && let Some(retired) = self.jobs.pop_front()
+        {
+            for share_id in self
+                .outbox
+                .drop_where(|entry| entry.job_id == retired.job_id)
+            {
+                self.events.push(Event::ShareDropped {
+                    share_id,
+                    reason: "job_changed".to_owned(),
+                });
+            }
+        }
+        self.jobs.push_back(JobMeta {
             job_id: job.job_id.clone(),
             epoch: job.epoch,
             deadline: job.deadline,
@@ -407,16 +438,23 @@ impl Session {
     }
 
     pub(crate) fn on_job_cancel(&mut self, cancel: JobCancel) {
-        if self
-            .job
-            .as_ref()
-            .is_some_and(|meta| meta.job_id == cancel.job_id)
+        let was_active = self
+            .jobs
+            .back()
+            .is_some_and(|job| job.job_id == cancel.job_id);
+        self.jobs.retain(|job| job.job_id != cancel.job_id);
+        for share_id in self
+            .outbox
+            .drop_where(|entry| entry.job_id == cancel.job_id)
         {
-            self.job = None;
+            self.events.push(Event::ShareDropped {
+                share_id,
+                reason: "job_cancelled".to_owned(),
+            });
+        }
+        if was_active && self.jobs.is_empty() {
             self.set_state(ConnectionState::Unassigned);
         }
-        let job_id = cancel.job_id.clone();
-        self.outbox.drop_where(|entry| entry.job_id == job_id);
         self.events.push(Event::JobCancel(cancel));
     }
 
@@ -587,15 +625,7 @@ impl Session {
             // already queued or in flight.
             return Ok(());
         }
-        let Some(job) = &self.job else {
-            return Err(wire::error(
-                "pool.no_job",
-                "no active GPP/1 job",
-                Category::Pool,
-                false,
-            ));
-        };
-        if self.state != ConnectionState::Ready {
+        if self.state != ConnectionState::Ready || self.jobs.is_empty() {
             return Err(wire::error(
                 "pool.no_job",
                 "no active GPP/1 job",
@@ -613,6 +643,14 @@ impl Session {
                 false,
             ));
         }
+        let Some(job) = self.jobs.iter().find(|job| job.job_id == share.job_id) else {
+            return Err(wire::error(
+                "pool.stale_job",
+                "the solution belongs to a job that is not active",
+                Category::Pool,
+                false,
+            ));
+        };
         if let Some(epoch) = self.epoch_no
             && job.epoch != epoch
         {
@@ -627,14 +665,6 @@ impl Session {
             return Err(wire::error(
                 "pool.deadline_passed",
                 "the job deadline has passed",
-                Category::Pool,
-                false,
-            ));
-        }
-        if share.job_id != job.job_id {
-            return Err(wire::error(
-                "pool.stale_job",
-                "the solution belongs to a job that is not active",
                 Category::Pool,
                 false,
             ));
@@ -660,6 +690,7 @@ impl Session {
             share_id: share_id.to_owned(),
             message_id: message_id.to_owned(),
             job_id: job.job_id.clone(),
+            deadline: job.deadline,
             bytes,
             sent: false,
             attempts: 0,
@@ -730,7 +761,10 @@ impl Session {
                 false,
             ));
         }
-        if self.state == ConnectionState::Ready || self.state == ConnectionState::Unassigned {
+        if matches!(
+            self.state,
+            ConnectionState::Ready | ConnectionState::Unassigned
+        ) {
             if now_ms.saturating_sub(self.last_inbound_ms) > self.heartbeat_timeout_ms {
                 return Some(failure(
                     wire::error(
@@ -752,6 +786,7 @@ impl Session {
                     .retain(|_, sent_at| now_ms.saturating_sub(*sent_at) <= stale_after);
             }
         }
+        self.expire_jobs(now_ms);
         if let Some(flush_at) = self.flush_at_ms
             && now_ms >= flush_at
         {
@@ -762,6 +797,33 @@ impl Session {
     }
 
     // ---- share outbox ------------------------------------------------------
+
+    /// Drops accepted jobs whose deadline (plus the pool's grace) has passed,
+    /// along with their queued shares.
+    fn expire_jobs(&mut self, now_ms: u64) {
+        let grace = self.share_deadline_grace_ms;
+        let expired: Vec<String> = self
+            .jobs
+            .iter()
+            .filter(|job| now_ms > job.deadline.saturating_add(grace))
+            .map(|job| job.job_id.clone())
+            .collect();
+        if expired.is_empty() {
+            return;
+        }
+        for job_id in expired {
+            self.jobs.retain(|job| job.job_id != job_id);
+            for share_id in self.outbox.drop_where(|entry| entry.job_id == job_id) {
+                self.events.push(Event::ShareDropped {
+                    share_id,
+                    reason: "deadline".to_owned(),
+                });
+            }
+        }
+        if self.jobs.is_empty() && self.state == ConnectionState::Ready {
+            self.set_state(ConnectionState::Unassigned);
+        }
+    }
 
     fn flush(&mut self, now_ms: u64) {
         if let Some(at) = self.flush_at_ms
@@ -777,26 +839,32 @@ impl Session {
         {
             return;
         }
-        let Some((job_id, deadline)) = self
-            .job
-            .as_ref()
-            .map(|job| (job.job_id.clone(), job.deadline))
-        else {
-            return;
-        };
-        for share_id in self.outbox.drop_where(|entry| entry.job_id != job_id) {
+        self.expire_jobs(now_ms);
+        // Each frame retries until its own job deadline even if the job left
+        // the accepted set in the meantime.
+        let grace = self.share_deadline_grace_ms;
+        for share_id in self
+            .outbox
+            .drop_where(|entry| now_ms > entry.deadline.saturating_add(grace))
+        {
+            self.events.push(Event::ShareDropped {
+                share_id,
+                reason: "deadline".to_owned(),
+            });
+        }
+        // A share stays retryable while its job is accepted. The oldest job
+        // leaves the bounded set only when a third job arrives; cancel and
+        // deadline already removed their own entries above/elsewhere.
+        for share_id in self
+            .outbox
+            .drop_where(|entry| !self.jobs.iter().any(|job| job.job_id == entry.job_id))
+        {
             self.events.push(Event::ShareDropped {
                 share_id,
                 reason: "job_changed".to_owned(),
             });
         }
-        if now_ms > deadline.saturating_add(self.share_deadline_grace_ms) {
-            for share_id in self.outbox.drop_where(|entry| entry.job_id == job_id) {
-                self.events.push(Event::ShareDropped {
-                    share_id,
-                    reason: "deadline".to_owned(),
-                });
-            }
+        if self.state != ConnectionState::Ready {
             return;
         }
         while self.outbox.inflight() < self.max_inflight {
@@ -1010,6 +1078,13 @@ mod tests {
             ("stage", wire::string("pool")),
             ("final", Value::from(true)),
             ("duplicate", Value::from(false)),
+        ])
+    }
+
+    fn job_cancel_value(job_id: &str) -> Value {
+        wire::object(vec![
+            ("jobId", wire::string(job_id)),
+            ("reason", wire::string("replaced")),
         ])
     }
 
@@ -1239,7 +1314,65 @@ mod tests {
     }
 
     #[test]
-    fn job_replacement_drops_other_job_shares() {
+    fn job_replacement_keeps_old_job_shares() {
+        let mut session = ready_session(8);
+        submit_share(&mut session, share("01ARZ3NDEKTSV4RRFFQ69G5FAW"), 1_000).unwrap();
+        assert_eq!(session.outbox_len(), 1);
+        let next_id = "01ARZ3NDEKTSV4RRFFQ69G5FAX";
+        session
+            .on_job(
+                job(next_id, 5, 60_000, 3),
+                job_value(next_id, 5, 60_000, 3),
+                1_000,
+            )
+            .unwrap();
+        assert_eq!(session.outbox_len(), 1, "the old job's share is retried");
+        assert!(
+            session
+                .drain_events()
+                .iter()
+                .all(|event| !matches!(event, Event::ShareDropped { .. }))
+        );
+
+        // The old job is still accepted until the pool cancels it or its
+        // deadline passes, so a late candidate from the old worker submits.
+        submit_share(&mut session, share("01ARZ3NDEKTSV4RRFFQ69G5FAW"), 1_100).unwrap();
+        assert_eq!(session.outbox_len(), 2);
+    }
+
+    #[test]
+    fn a_third_job_retires_the_oldest_jobs_shares() {
+        let mut session = ready_session(8);
+        submit_share(&mut session, share("01ARZ3NDEKTSV4RRFFQ69G5FAW"), 1_000).unwrap();
+        let second = "01ARZ3NDEKTSV4RRFFQ69G5FAX";
+        let third = "01ARZ3NDEKTSV4RRFFQ69G5FAY";
+        session
+            .on_job(
+                job(second, 5, 60_000, 4),
+                job_value(second, 5, 60_000, 4),
+                1_000,
+            )
+            .unwrap();
+        session
+            .on_job(
+                job(third, 5, 60_000, 5),
+                job_value(third, 5, 60_000, 5),
+                1_000,
+            )
+            .unwrap();
+        assert_eq!(session.outbox_len(), 0);
+        assert!(session.drain_events().iter().any(|event| matches!(
+            event,
+            Event::ShareDropped { reason, .. } if reason == "job_changed"
+        )));
+        let error =
+            submit_share(&mut session, share("01ARZ3NDEKTSV4RRFFQ69G5FAW"), 1_100).unwrap_err();
+        assert_eq!(error.code, "pool.stale_job");
+        submit_share(&mut session, share(second), 1_100).unwrap();
+    }
+
+    #[test]
+    fn job_cancel_drops_only_that_jobs_shares() {
         let mut session = ready_session(8);
         submit_share(&mut session, share("01ARZ3NDEKTSV4RRFFQ69G5FAW"), 1_000).unwrap();
         let next_id = "01ARZ3NDEKTSV4RRFFQ69G5FAX";
@@ -1250,7 +1383,56 @@ mod tests {
                 1_000,
             )
             .unwrap();
+        submit_share(&mut session, share(next_id), 1_000).unwrap();
+        assert_eq!(session.outbox_len(), 2);
+        session.on_job_cancel(
+            decode_payload::<JobCancel>(&job_cancel_value("01ARZ3NDEKTSV4RRFFQ69G5FAW")).unwrap(),
+        );
+        assert_eq!(session.outbox_len(), 1);
+        assert_eq!(session.state(), ConnectionState::Ready);
+        let error =
+            submit_share(&mut session, share("01ARZ3NDEKTSV4RRFFQ69G5FAW"), 1_100).unwrap_err();
+        assert_eq!(error.code, "pool.stale_job");
+    }
+
+    #[test]
+    fn job_cancel_of_the_active_job_reaches_unassigned() {
+        let mut session = ready_session(8);
+        session.on_job_cancel(
+            decode_payload::<JobCancel>(&job_cancel_value("01ARZ3NDEKTSV4RRFFQ69G5FAW")).unwrap(),
+        );
+        assert_eq!(session.state(), ConnectionState::Unassigned);
+    }
+
+    #[test]
+    fn job_deadline_expiry_drops_the_accepted_job() {
+        let mut session = Session::new(Vec::new());
+        session.begin_connect(1_000);
+        session.on_open(&config(), 1_000).unwrap();
+        session
+            .on_welcome(
+                decode_payload::<Welcome>(&welcome_value_with_grace("1.0.0", &[], 8, 0)).unwrap(),
+                1_000,
+            )
+            .unwrap();
+        let job_id = "01ARZ3NDEKTSV4RRFFQ69G5FAW";
+        session
+            .on_job(
+                job(job_id, 5, 2_000, 3),
+                job_value(job_id, 5, 2_000, 3),
+                1_000,
+            )
+            .unwrap();
+        submit_share(&mut session, share(job_id), 1_000).unwrap();
+        assert_eq!(session.outbox_len(), 1);
+        session.drain_events();
+        assert!(session.tick(3_000).is_none());
         assert_eq!(session.outbox_len(), 0);
+        assert_eq!(session.state(), ConnectionState::Unassigned);
+        assert!(session.drain_events().iter().any(|event| matches!(
+            event,
+            Event::ShareDropped { reason, .. } if reason == "deadline"
+        )));
     }
 
     #[test]

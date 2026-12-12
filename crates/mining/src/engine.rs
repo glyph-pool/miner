@@ -99,13 +99,25 @@ pub(crate) struct ArtifactResult {
 struct ActiveJob {
     job_id: String,
     epoch: u64,
+    issued_at: u64,
     deadline: u64,
-    seed: [u8; 32],
+    algorithm_id: String,
+    algorithm_version: String,
+    anchor_tick: u64,
     anchor_digest: [u8; 32],
+    seed: [u8; 32],
+    parent_tick: u64,
+    parent_index: u32,
+    parent_score: String,
     parent_ann: Vec<u8>,
     parent_shift: Option<u8>,
     parent_is_root: bool,
     pool_threshold: String,
+    network_threshold: String,
+    artifact_url: String,
+    artifact_size: u64,
+    nonce_min: String,
+    nonce_max: String,
     /// Provider mutation-budget rule (`job.nonce.min/max` = `kMin/kMax`). The
     /// numeric search window uses the same bounds, and every generated nonce
     /// keeps its `K` byte inside them.
@@ -132,18 +144,73 @@ impl ActiveJob {
         Self {
             job_id: job.job_id.clone(),
             epoch: job.epoch,
+            issued_at: job.issued_at,
             deadline: job.deadline,
-            seed: job.seed,
+            algorithm_id: job.algorithm.id.clone(),
+            algorithm_version: job.algorithm.version.clone(),
+            anchor_tick: job.anchor.tick,
             anchor_digest: job.anchor.digest,
+            seed: job.seed,
+            parent_tick: job.parent.tick,
+            parent_index: job.parent.index,
+            parent_score: job.parent.score.clone(),
             parent_ann: job.parent.ann.clone(),
             parent_shift,
             parent_is_root: root,
             pool_threshold: job.thresholds.pool.clone(),
+            network_threshold: job.thresholds.network.clone(),
+            artifact_url: job.task.artifact_url.clone(),
+            artifact_size: job.task.size_bytes,
+            nonce_min: job.nonce.min.clone(),
+            nonce_max: job.nonce.max.clone(),
             k_min,
             k_max,
             walk: job.walk.clone(),
             task: None,
             shift_limit: None,
+        }
+    }
+
+    fn view(&self) -> JobView {
+        JobView {
+            job_id: self.job_id.clone(),
+            algorithm_id: self.algorithm_id.clone(),
+            algorithm_version: self.algorithm_version.clone(),
+            epoch: self.epoch,
+            issued_at: self.issued_at,
+            deadline: self.deadline,
+            parent_tick: self.parent_tick,
+            parent_index: self.parent_index,
+            parent_score: self.parent_score.clone(),
+            parent_ann_bytes: self.parent_ann.len(),
+            parent_shift: self.parent_shift,
+            anchor_tick: self.anchor_tick,
+            artifact_url: self.artifact_url.clone(),
+            artifact_size: self.artifact_size,
+            thresholds: ThresholdsView {
+                pool: self.pool_threshold.clone(),
+                network: self.network_threshold.clone(),
+            },
+            nonce_range: NonceRangeView {
+                min: self.nonce_min.clone(),
+                max: self.nonce_max.clone(),
+            },
+        }
+    }
+
+    fn ann_view(&self) -> AnnView {
+        AnnView {
+            state: AnnState::Ready,
+            tree: None,
+            root: Some(AnnRootView {
+                id: format!("{}:{}", self.parent_tick, self.parent_index),
+                parent_id: None,
+                depth: 0,
+                score: self.parent_score.clone(),
+                shift: self.parent_shift,
+            }),
+            ann_bytes: self.parent_ann.len(),
+            preview: Some(std::sync::Arc::new(self.parent_ann.clone())),
         }
     }
 }
@@ -162,7 +229,16 @@ pub(crate) struct Session {
     client_available: bool,
     client_ready: bool,
     job: Option<ActiveJob>,
+    /// Successor issued by the pool while the active job still mines. It only
+    /// replaces `job` once its artifact is verified (warm switch).
+    next_job: Option<ActiveJob>,
     job_generation: u64,
+    next_artifact_generation: u64,
+    /// Monotonic artifact-generation source; `job_generation` and
+    /// `next_artifact_generation` are never equal.
+    generation_seq: u64,
+    /// Generation of the fetch scheduled by the last `begin_job` call.
+    last_fetch_generation: u64,
     worker_active: bool,
     next_nonce: Option<u64>,
     verdicts: HashMap<String, VerdictView>,
@@ -203,7 +279,11 @@ impl Session {
             client_available: rig_configured,
             client_ready: false,
             job: None,
+            next_job: None,
             job_generation: 0,
+            next_artifact_generation: 0,
+            generation_seq: 0,
+            last_fetch_generation: 0,
             worker_active: false,
             next_nonce: None,
             verdicts: HashMap::new(),
@@ -252,8 +332,27 @@ impl Session {
         &self.snapshot
     }
 
+    #[cfg(test)]
     pub(crate) fn job_generation(&self) -> u64 {
         self.job_generation
+    }
+
+    /// Generation of the artifact fetch started by the last `begin_job`.
+    pub(crate) fn last_fetch_generation(&self) -> u64 {
+        self.last_fetch_generation
+    }
+
+    fn next_generation(&mut self) -> u64 {
+        self.generation_seq = self.generation_seq.saturating_add(1);
+        self.generation_seq
+    }
+
+    fn accepts_job(&self, job_id: &str) -> bool {
+        self.job.as_ref().is_some_and(|job| job.job_id == job_id)
+            || self
+                .next_job
+                .as_ref()
+                .is_some_and(|job| job.job_id == job_id)
     }
 
     fn touch(&mut self, at: u64) {
@@ -356,11 +455,12 @@ impl Session {
         vec![Action::SetMode(mode)]
     }
 
-    /// Replay durable shares for the active job after a process restart or a
-    /// fresh client. The client outbox is idempotent by share id, so a second
-    /// replay on reconnect is safe. Records for another job or from an older
-    /// format are released as stale instead of sitting in the queue forever.
-    pub(crate) fn resubmit_pending(&mut self, job: &gpp_core::Job, at: u64) -> Vec<Action> {
+    /// Replay durable shares for every job the engine still accepts (active and
+    /// successor) after a process restart or a fresh client. The client outbox
+    /// is idempotent by share id, so a second replay on reconnect is safe.
+    /// Records for a job the engine no longer accepts, or from an older format,
+    /// are released as stale instead of sitting in the queue forever.
+    pub(crate) fn resubmit_pending(&mut self, at: u64) -> Vec<Action> {
         let Some(store) = &self.store else {
             return Vec::new();
         };
@@ -368,7 +468,7 @@ impl Session {
         let mut actions = Vec::new();
         let mut kept = Vec::with_capacity(loaded.records.len());
         for record in loaded.records {
-            let drop_reason = if record.job_id != job.job_id {
+            let drop_reason = if !self.accepts_job(&record.job_id) {
                 Some("job_changed")
             } else if record.score.is_empty() {
                 Some("unrecoverable")
@@ -422,6 +522,8 @@ impl Session {
     }
 
     pub(crate) fn on_client_respawn(&mut self, at: u64) {
+        self.next_job = None;
+        self.next_artifact_generation = 0;
         self.client_ready = false;
         self.snapshot.connection = ConnectionState::Connecting;
         self.snapshot.session_id = None;
@@ -434,6 +536,8 @@ impl Session {
     }
 
     pub(crate) fn on_client_closed(&mut self, at: u64) {
+        self.next_job = None;
+        self.next_artifact_generation = 0;
         self.client_ready = false;
         self.snapshot.connection = ConnectionState::Closed;
         self.snapshot.reconnecting = false;
@@ -484,17 +588,41 @@ impl Session {
                     .is_some_and(|job| job.epoch != epoch.epoch)
                 {
                     actions.extend(self.clear_job("epoch_changed", at));
+                } else if self
+                    .next_job
+                    .as_ref()
+                    .is_some_and(|job| job.epoch != epoch.epoch)
+                {
+                    self.next_job = None;
+                    self.next_artifact_generation = 0;
                 }
                 self.touch(at);
                 actions
             }
             Event::JobCancel(cancel) => {
-                let matches = self
+                let active = self
                     .job
                     .as_ref()
                     .is_some_and(|job| job.job_id == cancel.job_id);
-                if matches {
+                let successor = self
+                    .next_job
+                    .as_ref()
+                    .is_some_and(|job| job.job_id == cancel.job_id);
+                if active {
                     self.clear_job("job_cancelled", at)
+                } else if successor {
+                    self.next_job = None;
+                    self.next_artifact_generation = 0;
+                    self.snapshot.push_log(
+                        at,
+                        LogLevel::Info,
+                        format!(
+                            "successor {} cancelled · the active job keeps mining",
+                            cancel.job_id
+                        ),
+                    );
+                    self.touch(at);
+                    Vec::new()
                 } else {
                     Vec::new()
                 }
@@ -607,7 +735,44 @@ impl Session {
             None if root => Some(0),
             _ => None,
         };
-        self.job_generation += 1;
+        let generation = self.next_generation();
+        self.last_fetch_generation = generation;
+
+        if self
+            .job
+            .as_ref()
+            .is_some_and(|active| active.job_id != job.job_id)
+        {
+            // Warm path: the active worker keeps mining while the successor's
+            // artifact is fetched and verified.
+            if self
+                .next_job
+                .as_ref()
+                .is_some_and(|next| next.job_id == job.job_id)
+            {
+                // Redelivery of the successor already being prepared.
+                self.last_fetch_generation = self.next_artifact_generation;
+                return Vec::new();
+            }
+            self.next_job = Some(ActiveJob::from_job(job, parent_shift));
+            self.next_artifact_generation = generation;
+            self.snapshot.push_log(
+                at,
+                LogLevel::Info,
+                format!(
+                    "job {} queued · epoch {} · active job keeps mining until the artifact verifies",
+                    job.job_id, job.epoch
+                ),
+            );
+            self.touch(at);
+            return Vec::new();
+        }
+
+        // Cold path: no active job (first job, or a replay of the active job
+        // after a reconnect). Install now and fetch the artifact.
+        self.next_job = None;
+        self.next_artifact_generation = 0;
+        self.job_generation = generation;
         // job.nonce.min/max are the provider's mutation-budget (K) bounds, not
         // a search range. The numeric hint is local and must sweep the full
         // u64 space; otherwise a 1024-nonce GPU batch is clipped to 256.
@@ -615,31 +780,10 @@ impl Session {
         self.hashrate_baseline = None;
         self.worker_active = false;
 
-        let job_view = JobView {
-            job_id: job.job_id.clone(),
-            algorithm_id: job.algorithm.id.clone(),
-            algorithm_version: job.algorithm.version.clone(),
-            epoch: job.epoch,
-            issued_at: job.issued_at,
-            deadline: job.deadline,
-            parent_tick: job.parent.tick,
-            parent_index: job.parent.index,
-            parent_score: job.parent.score.clone(),
-            parent_ann_bytes: job.parent.ann.len(),
-            parent_shift,
-            anchor_tick: job.anchor.tick,
-            artifact_url: job.task.artifact_url.clone(),
-            artifact_size: job.task.size_bytes,
-            thresholds: ThresholdsView {
-                pool: job.thresholds.pool.clone(),
-                network: job.thresholds.network.clone(),
-            },
-            nonce_range: NonceRangeView {
-                min: job.nonce.min.clone(),
-                max: job.nonce.max.clone(),
-            },
-        };
-        self.job = Some(ActiveJob::from_job(job, parent_shift));
+        let active = ActiveJob::from_job(job, parent_shift);
+        let job_view = active.view();
+        let ann_view = active.ann_view();
+        self.job = Some(active);
         self.snapshot.push_log(
             at,
             LogLevel::Info,
@@ -662,19 +806,7 @@ impl Session {
         self.snapshot.shares.inflight = 0;
         self.snapshot.shares.queued = self.pending_records.len() as u64;
         self.snapshot.shares.queue_full = false;
-        self.snapshot.ann = AnnView {
-            state: AnnState::Ready,
-            tree: None,
-            root: Some(AnnRootView {
-                id: format!("{}:{}", job.parent.tick, job.parent.index),
-                parent_id: None,
-                depth: 0,
-                score: job.parent.score.clone(),
-                shift: parent_shift,
-            }),
-            ann_bytes: job.parent.ann.len(),
-            preview: Some(std::sync::Arc::new(job.parent.ann.clone())),
-        };
+        self.snapshot.ann = ann_view;
         self.touch(at);
         vec![Action::StopWorker]
     }
@@ -686,6 +818,11 @@ impl Session {
         result: Result<(gpp_core::TaskArtifact, bool), ArtifactFailure>,
     ) -> Vec<Action> {
         if generation != self.job_generation {
+            if self.next_job.is_some() && generation == self.next_artifact_generation {
+                return self.apply_successor_artifact(generation, at, result);
+            }
+            // A stale successor generation (replaced or cancelled) is
+            // discarded without touching the active job.
             return Vec::new();
         }
         let (artifact, from_cache) = match result {
@@ -838,10 +975,104 @@ impl Session {
         self.retry_scorer(at)
     }
 
+    /// Applies a verified successor artifact: stop the active worker, install
+    /// the successor and start its worker (warm switch). A failure or a stale
+    /// generation discards only the successor; the active job keeps mining.
+    fn apply_successor_artifact(
+        &mut self,
+        generation: u64,
+        at: u64,
+        result: Result<(gpp_core::TaskArtifact, bool), ArtifactFailure>,
+    ) -> Vec<Action> {
+        let Some(mut next) = self.next_job.take() else {
+            return Vec::new();
+        };
+        self.next_artifact_generation = 0;
+        if self.job.is_none() {
+            // The active job disappeared (cancel/epoch) while the successor
+            // artifact was in flight; there is nothing to switch from.
+            self.touch(at);
+            return Vec::new();
+        }
+        let (artifact, from_cache) = match result {
+            Ok(value) => value,
+            Err(failure) => {
+                let view = failure.view(at);
+                self.snapshot.push_log(
+                    at,
+                    LogLevel::Warn,
+                    format!(
+                        "successor {} discarded · {} · {}",
+                        next.job_id, failure.code, failure.message
+                    ),
+                );
+                self.push_error(view);
+                self.touch(at);
+                return Vec::new();
+            }
+        };
+        if let Some(error) = successor_artifact_problem(&next, &artifact, at) {
+            self.snapshot.push_log(
+                at,
+                LogLevel::Warn,
+                format!(
+                    "successor {} discarded · {} · {}",
+                    next.job_id, error.code, error.message
+                ),
+            );
+            self.push_error(error);
+            self.touch(at);
+            return Vec::new();
+        }
+        let shift_limit = artifact.shift_limit;
+        let targets_length = artifact.targets.len();
+        next.task = Some(artifact);
+        next.shift_limit = Some(shift_limit);
+        let job_view = next.view();
+        let ann_view = next.ann_view();
+        let job_id = next.job_id.clone();
+        self.job = Some(next);
+        self.job_generation = generation;
+        self.next_nonce = Some(0);
+        self.worker_active = false;
+        self.hashrate_baseline = None;
+        self.snapshot.push_log(
+            at,
+            LogLevel::Info,
+            format!(
+                "warm switch · job {job_id} · {targets_length} targets · shift limit {shift_limit}"
+            ),
+        );
+        self.snapshot.job = Some(job_view);
+        self.snapshot.artifact = ArtifactView {
+            state: ArtifactState::Verified,
+            from_cache,
+            targets_length: Some(targets_length),
+            shift_limit: Some(shift_limit),
+            public_key_available: true,
+            error: None,
+        };
+        self.snapshot.ann = ann_view;
+        self.snapshot.scorer = ScorerView::empty(self.device);
+        self.snapshot.scorer.library_path = self
+            .library_paths
+            .first()
+            .map(|path| path.display().to_string());
+        self.snapshot.worker = WorkerView::empty();
+        self.snapshot.shares.queued = self.pending_records.len() as u64;
+        self.snapshot.shares.queue_full = false;
+        self.touch(at);
+        let mut actions = vec![Action::StopWorker];
+        actions.extend(self.retry_scorer(at));
+        actions
+    }
+
     fn drop_unusable_job(&mut self, error: ErrorView, from_cache: bool, at: u64) -> Vec<Action> {
         self.push_error(error.clone());
         self.job = None;
-        self.job_generation += 1;
+        self.next_job = None;
+        self.next_artifact_generation = 0;
+        self.job_generation = self.next_generation();
         self.next_nonce = None;
         self.worker_active = false;
         self.snapshot.job = None;
@@ -864,7 +1095,9 @@ impl Session {
 
     pub(crate) fn clear_job(&mut self, reason: &str, at: u64) -> Vec<Action> {
         self.job = None;
-        self.job_generation += 1;
+        self.next_job = None;
+        self.next_artifact_generation = 0;
+        self.job_generation = self.next_generation();
         self.next_nonce = None;
         self.worker_active = false;
         self.hashrate_baseline = None;
@@ -1106,17 +1339,30 @@ impl Session {
         if self.stopped || !self.started || self.paused || !self.client_ready {
             return Vec::new();
         }
-        let Some(job) = self.job.as_ref() else {
-            return Vec::new();
-        };
-        let job_id = job.job_id.clone();
-        if candidate.job_id != job_id {
+        // The GPU walks one job at a time, but a batch can finish while the
+        // pool is preparing the successor. Accept candidates for the active job
+        // and for a successor already issued by the pool.
+        let job = self
+            .job
+            .as_ref()
+            .filter(|job| job.job_id == candidate.job_id)
+            .or_else(|| {
+                self.next_job
+                    .as_ref()
+                    .filter(|job| job.job_id == candidate.job_id)
+            });
+        let Some(job) = job else {
             // The candidate was walked against another job's artifact and
             // anchor. Submitting it under the active job id would make the
             // pool re-score the solution against the wrong task and reject it.
             self.drop_candidate("stale_job", at);
             return Vec::new();
+        };
+        if job.deadline <= at {
+            self.drop_candidate("deadline", at);
+            return Vec::new();
         }
+        let job_id = job.job_id.clone();
         let share = gpp_core::Share {
             job_id: job_id.clone(),
             solution: candidate.solution,
@@ -1522,6 +1768,57 @@ impl Session {
     }
 }
 
+/// Validation applied to a successor artifact before it may trigger the warm
+/// switch. Any failure discards the successor and leaves the active job alone.
+fn successor_artifact_problem(
+    job: &ActiveJob,
+    artifact: &gpp_core::TaskArtifact,
+    at: u64,
+) -> Option<ErrorView> {
+    let shift_limit = artifact.shift_limit;
+    if artifact.targets.len() != TASK_WINDOW_WIDTH + shift_limit as usize {
+        return Some(plain_error(
+            "artifact.targets_length",
+            format!(
+                "the task carries {} targets but shift limit {} requires {}",
+                artifact.targets.len(),
+                shift_limit,
+                TASK_WINDOW_WIDTH + shift_limit as usize
+            ),
+            at,
+        ));
+    }
+    if artifact.mining_seed.is_none() {
+        return Some(plain_error(
+            "artifact.missing_seed",
+            "the task artifact did not include the epoch mining seed (spectrumDigest)",
+            at,
+        ));
+    }
+    let Some(parent_shift) = job.parent_shift else {
+        return Some(plain_error(
+            "mining.parent_shift",
+            "the job parent shift is missing or invalid (root shift is 0; non-root jobs must send parent.shift)",
+            at,
+        ));
+    };
+    if parent_shift > shift_limit {
+        return Some(plain_error(
+            "mining.parent_shift",
+            format!("the parent shift {parent_shift} exceeds the task shift limit {shift_limit}"),
+            at,
+        ));
+    }
+    if job.deadline <= at {
+        return Some(plain_error(
+            "mining.deadline_passed",
+            "the successor job deadline passed before its artifact verified",
+            at,
+        ));
+    }
+    None
+}
+
 fn rate(attempts: u64, elapsed_ms: u64) -> Option<f64> {
     if elapsed_ms == 0 {
         return None;
@@ -1755,9 +2052,9 @@ impl Engine {
         let descriptor = TaskDescriptor::from(&job.task);
         let actions = self.session.begin_job(&job, at);
         self.apply_actions(actions);
-        let replay = self.session.resubmit_pending(&job, at);
+        let replay = self.session.resubmit_pending(at);
         self.apply_actions(replay);
-        let generation = self.session.job_generation();
+        let generation = self.session.last_fetch_generation();
         let cache_dir = self.config.cache_dir.clone();
         let sender = self.artifact_tx.clone();
         tokio::spawn(async move {
@@ -2000,8 +2297,12 @@ mod tests {
     }
 
     fn start_job(session: &mut Session, job: &gpp_core::Job, at: u64) {
-        session.begin_job(job, at);
-        let generation = session.job_generation();
+        let actions = session.begin_job(job, at);
+        assert!(
+            matches!(actions.as_slice(), [Action::StopWorker]),
+            "a cold job install stops the (idle) worker"
+        );
+        let generation = session.last_fetch_generation();
         let actions = session.apply_artifact(
             generation,
             at + 10,
@@ -2011,6 +2312,41 @@ mod tests {
             matches!(actions.as_slice(), [Action::StartWorker(_)]),
             "artifact should start the worker"
         );
+    }
+
+    /// Issues a successor without verifying its artifact, as the pool does.
+    fn prepare_next(session: &mut Session, job: &gpp_core::Job, at: u64) -> u64 {
+        let actions = session.begin_job(job, at);
+        assert!(
+            actions.is_empty(),
+            "a successor must not stop the active worker"
+        );
+        session.last_fetch_generation()
+    }
+
+    fn worker_ready() -> ScorerEvent {
+        ScorerEvent::Ready {
+            version: "1".into(),
+            library_path: "/tmp/lib.so".into(),
+            abi_version: 1,
+            backend: "cpu".into(),
+            feature_mask: Some(1),
+            device: Device::Cpu,
+            capabilities: Some(1),
+        }
+    }
+
+    fn candidate(job_id: &str) -> ScoredCandidate {
+        ScoredCandidate {
+            job_id: job_id.to_string(),
+            nonce: "42".into(),
+            solution: [7u8; 32],
+            score: 3,
+            shift: 3,
+            ranking: "9".into(),
+            parent_error: 8,
+            parent_shift: 2,
+        }
     }
 
     #[test]
@@ -2105,26 +2441,112 @@ mod tests {
     }
 
     #[test]
-    fn candidate_from_a_replaced_job_is_not_submitted() {
+    fn successor_artifact_switches_warm() {
+        let mut session = ready_session();
+        let first = job(10_000, Some(2), 5, 7);
+        start_job(&mut session, &first, 1_200);
+        session.on_worker_event(worker_ready(), 1_250);
+        session.snapshot.capabilities = vec![HASHRATE_CAPABILITY.to_string()];
+        assert!(session.on_hashrate_tick(1_300).is_some());
+        assert!(session.snapshot().hashrate.is_some());
+        assert_eq!(session.snapshot().worker.state, MiningRunState::Running);
+
+        let second = job(20_000, Some(3), 6, 7);
+        let actions = session.begin_job(&second, 1_400);
+        assert!(
+            actions.is_empty(),
+            "a successor must not stop the active worker"
+        );
+        assert_eq!(
+            session
+                .snapshot()
+                .job
+                .as_ref()
+                .map(|job| job.job_id.as_str()),
+            Some(first.job_id.as_str())
+        );
+        assert_eq!(session.snapshot().worker.state, MiningRunState::Running);
+        assert_eq!(session.snapshot().artifact.state, ArtifactState::Verified);
+
+        let generation = session.last_fetch_generation();
+        let actions = session.apply_artifact(
+            generation,
+            1_500,
+            Ok((artifact(4, TASK_WINDOW_WIDTH + 4), true)),
+        );
+        assert!(
+            matches!(
+                actions.as_slice(),
+                [Action::StopWorker, Action::StartWorker(_)]
+            ),
+            "the verified successor stops the old worker and starts its own"
+        );
+        assert_eq!(
+            session
+                .snapshot()
+                .job
+                .as_ref()
+                .map(|job| job.job_id.as_str()),
+            Some(second.job_id.as_str())
+        );
+        assert_eq!(session.snapshot().artifact.state, ArtifactState::Verified);
+        assert!(session.snapshot().artifact.from_cache);
+        assert_eq!(session.snapshot().worker.state, MiningRunState::Starting);
+        assert!(
+            session.snapshot().hashrate.is_some(),
+            "the last hashrate/device state survives the switch"
+        );
+        assert_eq!(session.snapshot().device, Device::Cpu);
+    }
+
+    #[test]
+    fn old_job_candidate_still_submits_while_the_successor_is_prepared() {
         let mut session = ready_session();
         let first = job(10_000, Some(2), 5, 7);
         start_job(&mut session, &first, 1_200);
         let second = job(10_000, Some(2), 6, 7);
-        start_job(&mut session, &second, 1_300);
+        prepare_next(&mut session, &second, 1_300);
 
-        let actions = session.on_worker_event(
-            ScorerEvent::Candidate(ScoredCandidate {
-                job_id: first.job_id.clone(),
-                nonce: "42".into(),
-                solution: [7u8; 32],
-                score: 3,
-                shift: 3,
-                ranking: "9".into(),
-                parent_error: 8,
-                parent_shift: 2,
-            }),
+        let actions =
+            session.on_worker_event(ScorerEvent::Candidate(candidate(&first.job_id)), 1_400);
+        match actions.as_slice() {
+            [Action::Client(Command::SubmitShare { share, .. })] => {
+                assert_eq!(share.job_id, first.job_id);
+            }
+            _ => panic!("the old job's candidate must submit"),
+        }
+
+        let actions =
+            session.on_worker_event(ScorerEvent::Candidate(candidate(&second.job_id)), 1_450);
+        match actions.as_slice() {
+            [Action::Client(Command::SubmitShare { share, .. })] => {
+                assert_eq!(share.job_id, second.job_id);
+            }
+            _ => panic!("the prepared successor's candidate must submit"),
+        }
+        assert_eq!(session.snapshot().shares.submitted, 2);
+        assert_eq!(session.snapshot().shares.inflight, 2);
+    }
+
+    #[test]
+    fn retired_job_candidate_is_not_submitted() {
+        let mut session = ready_session();
+        let first = job(10_000, Some(2), 5, 7);
+        start_job(&mut session, &first, 1_200);
+        let second = job(10_000, Some(2), 6, 7);
+        let generation = prepare_next(&mut session, &second, 1_300);
+        let actions = session.apply_artifact(
+            generation,
             1_400,
+            Ok((artifact(3, TASK_WINDOW_WIDTH + 3), false)),
         );
+        assert!(matches!(
+            actions.as_slice(),
+            [Action::StopWorker, Action::StartWorker(_)]
+        ));
+
+        let actions =
+            session.on_worker_event(ScorerEvent::Candidate(candidate(&first.job_id)), 1_500);
         assert!(
             actions.is_empty(),
             "a stale candidate must never be relabelled with the active job"
@@ -2135,6 +2557,114 @@ mod tests {
         assert_eq!(
             session.snapshot().shares.last_drop_reason.as_deref(),
             Some("stale_job")
+        );
+    }
+
+    #[test]
+    fn stale_successor_artifact_is_discarded() {
+        let mut session = ready_session();
+        let first = job(10_000, Some(2), 5, 7);
+        start_job(&mut session, &first, 1_200);
+        let second = job(10_000, Some(2), 6, 7);
+        let stale = prepare_next(&mut session, &second, 1_300);
+        let third = job(10_000, Some(2), 7, 7);
+        let fresh = prepare_next(&mut session, &third, 1_350);
+        assert_ne!(stale, fresh);
+
+        let actions = session.apply_artifact(
+            stale,
+            1_400,
+            Ok((artifact(3, TASK_WINDOW_WIDTH + 3), false)),
+        );
+        assert!(actions.is_empty(), "a replaced successor must be discarded");
+        assert_eq!(
+            session
+                .snapshot()
+                .job
+                .as_ref()
+                .map(|job| job.job_id.as_str()),
+            Some(first.job_id.as_str())
+        );
+        assert_eq!(
+            session.next_job.as_ref().map(|job| job.job_id.as_str()),
+            Some(third.job_id.as_str())
+        );
+
+        let actions = session.apply_artifact(
+            fresh,
+            1_450,
+            Ok((artifact(3, TASK_WINDOW_WIDTH + 3), false)),
+        );
+        assert!(matches!(
+            actions.as_slice(),
+            [Action::StopWorker, Action::StartWorker(_)]
+        ));
+        assert_eq!(
+            session
+                .snapshot()
+                .job
+                .as_ref()
+                .map(|job| job.job_id.as_str()),
+            Some(third.job_id.as_str())
+        );
+    }
+
+    #[test]
+    fn job_cancel_stops_the_active_and_prepared_jobs() {
+        let mut session = ready_session();
+        let first = job(10_000, Some(2), 5, 7);
+        start_job(&mut session, &first, 1_200);
+        let second = job(10_000, Some(2), 6, 7);
+        prepare_next(&mut session, &second, 1_300);
+
+        // Cancelling only the successor leaves the active job mining.
+        let actions = session.on_client_event(
+            Event::JobCancel(gpp_core::JobCancel {
+                job_id: second.job_id.clone(),
+                reason: "replaced".into(),
+                replacement_job_id: None,
+            }),
+            1_400,
+        );
+        assert!(actions.is_empty());
+        assert!(session.next_job.is_none());
+        assert_eq!(
+            session
+                .snapshot()
+                .job
+                .as_ref()
+                .map(|job| job.job_id.as_str()),
+            Some(first.job_id.as_str())
+        );
+
+        let third = job(10_000, Some(2), 7, 7);
+        prepare_next(&mut session, &third, 1_450);
+        let actions = session.on_client_event(
+            Event::JobCancel(gpp_core::JobCancel {
+                job_id: first.job_id.clone(),
+                reason: "replaced".into(),
+                replacement_job_id: Some(third.job_id),
+            }),
+            1_500,
+        );
+        assert!(matches!(actions.as_slice(), [Action::StopWorker]));
+        assert!(session.snapshot().job.is_none());
+        assert!(session.next_job.is_none());
+    }
+
+    #[test]
+    fn candidate_after_the_job_deadline_is_not_submitted() {
+        let mut session = ready_session();
+        let active = job(1_500, Some(2), 5, 7);
+        start_job(&mut session, &active, 1_200);
+        let actions =
+            session.on_worker_event(ScorerEvent::Candidate(candidate(&active.job_id)), 1_600);
+        assert!(actions.is_empty());
+        assert_eq!(session.snapshot().shares.submitted, 0);
+        assert_eq!(session.snapshot().shares.dropped, 1);
+        assert_eq!(
+            session.snapshot().shares.last_drop_reason.as_deref(),
+            Some("deadline")
         );
     }
 
@@ -2385,6 +2915,54 @@ mod tests {
         );
         assert!(store.load().records.is_empty());
         assert_eq!(session.snapshot().shares.queued, 0);
+        let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn resubmit_retains_old_job_records_while_the_successor_is_prepared() {
+        use crate::share_state::ShareStateStore;
+        let directory =
+            std::env::temp_dir().join(format!("mining-session-resubmit-{}", std::process::id()));
+        let path = directory.join("pending-shares.json");
+        let mut config = config();
+        config.share_state_path = Some(path.clone());
+        let mut session = Session::new(&config, 1_000);
+        session.start(1_000);
+        session.on_client_event(Event::State(ConnectionState::Ready), 1_000);
+        let first = job(10_000, Some(2), 5, 7);
+        start_job(&mut session, &first, 1_200);
+        session.on_worker_event(ScorerEvent::Candidate(candidate(&first.job_id)), 1_500);
+        let store = ShareStateStore::new(&path);
+        assert_eq!(store.load().records.len(), 1);
+
+        let second = job(10_000, Some(2), 6, 8);
+        prepare_next(&mut session, &second, 1_600);
+        let replay = session.resubmit_pending(1_600);
+        assert!(matches!(
+            replay.as_slice(),
+            [Action::Client(Command::SubmitShare { share, .. })] if share.job_id == first.job_id
+        ));
+        assert_eq!(
+            store.load().records.len(),
+            1,
+            "the old job is still accepted"
+        );
+
+        session.on_client_event(
+            Event::JobCancel(gpp_core::JobCancel {
+                job_id: first.job_id.clone(),
+                reason: "replaced".into(),
+                replacement_job_id: Some(second.job_id),
+            }),
+            1_700,
+        );
+        let replay = session.resubmit_pending(1_700);
+        assert!(replay.is_empty());
+        assert!(store.load().records.is_empty());
+        assert_eq!(
+            session.snapshot().shares.last_drop_reason.as_deref(),
+            Some("job_changed")
+        );
         let _ = std::fs::remove_dir_all(&directory);
     }
 
