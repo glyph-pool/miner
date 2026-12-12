@@ -61,31 +61,15 @@ pub fn evaluate_candidate(input: &CandidateGateInput) -> Result<(), CandidateRej
     if !(shift > 0 || u64::from(score) <= input.threshold) {
         return Err(CandidateRejection::ScoreBelowFloor);
     }
-    if input.parent_is_root {
-        return Ok(());
-    }
-
-    let (Some(parent_error), Some(parent_shift)) =
-        (input.rating.parent_error, input.rating.parent_shift)
-    else {
-        return Err(CandidateRejection::ParentRatingUnavailable);
-    };
-    if parent_error == PARENT_RATING_UNAVAILABLE {
-        return Err(CandidateRejection::ParentRatingUnavailable);
-    }
-    let _ = input.job_parent_shift;
-    if shift != parent_shift {
-        return if shift > parent_shift {
-            Ok(())
-        } else {
-            Err(CandidateRejection::ParentNotBeaten)
-        };
-    }
-    if score < parent_error {
-        Ok(())
-    } else {
-        Err(CandidateRejection::ParentNotBeaten)
-    }
+    // Provider acceptance is the frame-0 floor plus the shift limit. Parent
+    // comparison is tree ranking, not validity.
+    let _ = (
+        input.rating.parent_error,
+        input.rating.parent_shift,
+        input.parent_is_root,
+        input.job_parent_shift,
+    );
+    Ok(())
 }
 
 /// Best local candidate: higher shift, then lower error. A tie keeps the first

@@ -232,6 +232,13 @@ pub(crate) struct Session {
     /// Successor issued by the pool while the active job still mines. It only
     /// replaces `job` once its artifact is verified (warm switch).
     next_job: Option<ActiveJob>,
+    /// The job replaced by the last warm switch. A GPU batch can still be
+    /// walking it, so its candidates are accepted until its deadline, matching
+    /// the pool's old-job grace window. At most one retired job is kept; a new
+    /// switch or an explicit cancellation supersedes it.
+    retired_job: Option<ActiveJob>,
+    /// Monotonic timestamp of the last candidate submitted to the pool.
+    last_share_at: u64,
     job_generation: u64,
     next_artifact_generation: u64,
     /// Monotonic artifact-generation source; `job_generation` and
@@ -280,6 +287,8 @@ impl Session {
             client_ready: false,
             job: None,
             next_job: None,
+            retired_job: None,
+            last_share_at: 0,
             job_generation: 0,
             next_artifact_generation: 0,
             generation_seq: 0,
@@ -523,6 +532,7 @@ impl Session {
 
     pub(crate) fn on_client_respawn(&mut self, at: u64) {
         self.next_job = None;
+        self.retired_job = None;
         self.next_artifact_generation = 0;
         self.client_ready = false;
         self.snapshot.connection = ConnectionState::Connecting;
@@ -537,6 +547,7 @@ impl Session {
 
     pub(crate) fn on_client_closed(&mut self, at: u64) {
         self.next_job = None;
+        self.retired_job = None;
         self.next_artifact_generation = 0;
         self.client_ready = false;
         self.snapshot.connection = ConnectionState::Closed;
@@ -608,8 +619,24 @@ impl Session {
                     .next_job
                     .as_ref()
                     .is_some_and(|job| job.job_id == cancel.job_id);
+                let retired = self
+                    .retired_job
+                    .as_ref()
+                    .is_some_and(|job| job.job_id == cancel.job_id);
                 if active {
                     self.clear_job("job_cancelled", at)
+                } else if retired {
+                    self.retired_job = None;
+                    self.snapshot.push_log(
+                        at,
+                        LogLevel::Info,
+                        format!(
+                            "retired job {} cancelled · its candidates stop submitting",
+                            cancel.job_id
+                        ),
+                    );
+                    self.touch(at);
+                    Vec::new()
                 } else if successor {
                     self.next_job = None;
                     self.next_artifact_generation = 0;
@@ -771,6 +798,7 @@ impl Session {
         // Cold path: no active job (first job, or a replay of the active job
         // after a reconnect). Install now and fetch the artifact.
         self.next_job = None;
+        self.retired_job = None;
         self.next_artifact_generation = 0;
         self.job_generation = generation;
         // job.nonce.min/max are the provider's mutation-budget (K) bounds, not
@@ -1031,6 +1059,9 @@ impl Session {
         let job_view = next.view();
         let ann_view = next.ann_view();
         let job_id = next.job_id.clone();
+        // Retire the job being replaced instead of discarding it: its batch may
+        // still be in flight and may submit until its deadline.
+        self.retired_job = self.job.take().filter(|job| job.deadline > at);
         self.job = Some(next);
         self.job_generation = generation;
         self.next_nonce = Some(0);
@@ -1071,6 +1102,7 @@ impl Session {
         self.push_error(error.clone());
         self.job = None;
         self.next_job = None;
+        self.retired_job = None;
         self.next_artifact_generation = 0;
         self.job_generation = self.next_generation();
         self.next_nonce = None;
@@ -1096,6 +1128,7 @@ impl Session {
     pub(crate) fn clear_job(&mut self, reason: &str, at: u64) -> Vec<Action> {
         self.job = None;
         self.next_job = None;
+        self.retired_job = None;
         self.next_artifact_generation = 0;
         self.job_generation = self.next_generation();
         self.next_nonce = None;
@@ -1340,14 +1373,20 @@ impl Session {
             return Vec::new();
         }
         // The GPU walks one job at a time, but a batch can finish while the
-        // pool is preparing the successor. Accept candidates for the active job
-        // and for a successor already issued by the pool.
+        // pool is preparing the successor, or after a warm switch left it
+        // walking the retired job. Accept the active job, a successor already
+        // issued by the pool, and the retired job until its deadline.
         let job = self
             .job
             .as_ref()
             .filter(|job| job.job_id == candidate.job_id)
             .or_else(|| {
                 self.next_job
+                    .as_ref()
+                    .filter(|job| job.job_id == candidate.job_id)
+            })
+            .or_else(|| {
+                self.retired_job
                     .as_ref()
                     .filter(|job| job.job_id == candidate.job_id)
             });
@@ -1358,10 +1397,37 @@ impl Session {
             self.drop_candidate("stale_job", at);
             return Vec::new();
         };
+        let share_interval_ms = std::env::var("GLYPH_SHARE_INTERVAL_MS")
+            .ok()
+            .and_then(|value| value.parse::<u64>().ok())
+            .unwrap_or(0);
+        if share_interval_ms > 0 {
+            if self.last_share_at == 0 {
+                // Stagger the first share across workers so a fleet restart does
+                // not submit every lane at the same instant.
+                let jitter =
+                    (u64::from(std::process::id()) * 2_654_435_761) % share_interval_ms;
+                self.last_share_at =
+                    at.saturating_sub(share_interval_ms).saturating_add(jitter);
+            }
+            if at.saturating_sub(self.last_share_at) < share_interval_ms {
+                self.drop_candidate("rate_limited", at);
+                return Vec::new();
+            }
+        }
         if job.deadline <= at {
+            // The grace window closed; stop retaining the retired job.
+            if self
+                .retired_job
+                .as_ref()
+                .is_some_and(|job| job.deadline <= at)
+            {
+                self.retired_job = None;
+            }
             self.drop_candidate("deadline", at);
             return Vec::new();
         }
+        self.last_share_at = at;
         let job_id = job.job_id.clone();
         let share = gpp_core::Share {
             job_id: job_id.clone(),
@@ -1593,6 +1659,13 @@ impl Session {
     }
 
     pub(crate) fn on_deadline(&mut self, at: u64) -> Vec<Action> {
+        if self
+            .retired_job
+            .as_ref()
+            .is_some_and(|job| job.deadline <= at)
+        {
+            self.retired_job = None;
+        }
         let expired = self.job.as_ref().is_some_and(|job| job.deadline <= at);
         if !expired {
             return Vec::new();
@@ -2529,7 +2602,7 @@ mod tests {
     }
 
     #[test]
-    fn retired_job_candidate_is_not_submitted() {
+    fn retired_job_candidate_submits_until_its_deadline() {
         let mut session = ready_session();
         let first = job(10_000, Some(2), 5, 7);
         start_job(&mut session, &first, 1_200);
@@ -2544,19 +2617,34 @@ mod tests {
             actions.as_slice(),
             [Action::StopWorker, Action::StartWorker(_)]
         ));
+        assert_eq!(
+            session.retired_job.as_ref().map(|job| job.job_id.as_str()),
+            Some(first.job_id.as_str())
+        );
 
+        // The old job's GPU batch was still in flight across the warm switch;
+        // it must submit under the old job id while the grace window is open.
         let actions =
             session.on_worker_event(ScorerEvent::Candidate(candidate(&first.job_id)), 1_500);
-        assert!(
-            actions.is_empty(),
-            "a stale candidate must never be relabelled with the active job"
-        );
-        assert_eq!(session.snapshot().shares.submitted, 0);
-        assert_eq!(session.snapshot().shares.inflight, 0);
-        assert_eq!(session.snapshot().shares.dropped, 1);
+        match actions.as_slice() {
+            [Action::Client(Command::SubmitShare { share, .. })] => {
+                assert_eq!(share.job_id, first.job_id);
+            }
+            _ => panic!("the retired job's candidate must submit during grace"),
+        }
+        assert_eq!(session.snapshot().shares.submitted, 1);
+        assert_eq!(session.snapshot().shares.inflight, 1);
+        assert_eq!(session.snapshot().shares.dropped, 0);
+
+        // After the retired job's deadline the candidate is dropped and the
+        // slot is cleared.
+        let actions =
+            session.on_worker_event(ScorerEvent::Candidate(candidate(&first.job_id)), 10_001);
+        assert!(actions.is_empty());
+        assert!(session.retired_job.is_none());
         assert_eq!(
             session.snapshot().shares.last_drop_reason.as_deref(),
-            Some("stale_job")
+            Some("deadline")
         );
     }
 

@@ -192,31 +192,11 @@ pub fn evaluate_candidate(
     if !(shift > 0 || u64::from(score) <= threshold) {
         return Err(CandidateRejection::ScoreBelowFloor);
     }
-    if parent_is_root {
-        return Ok(());
-    }
-    let (Some(parent_error), Some(parent_shift)) = (parent_error, parent_shift) else {
-        return Err(CandidateRejection::ParentRatingUnavailable);
-    };
-    if parent_error == PARENT_RATING_UNAVAILABLE {
-        return Err(CandidateRejection::ParentRatingUnavailable);
-    }
-    // `parent_shift` is the parent's rating after replaying on this task; it
-    // may legitimately be greater than the shift recorded on the job. The job
-    // shift seeds the replay, it is not an equality contract.
-    let _ = job_parent_shift;
-    if shift != parent_shift {
-        return if shift > parent_shift {
-            Ok(())
-        } else {
-            Err(CandidateRejection::ParentNotBeaten)
-        };
-    }
-    if score < parent_error {
-        Ok(())
-    } else {
-        Err(CandidateRejection::ParentNotBeaten)
-    }
+    // Provider acceptance is the frame-0 floor plus the shift limit. Parent
+    // comparison is tree ranking, not validity; enforcing it here discarded
+    // solutions the provider accepts.
+    let _ = (parent_error, parent_shift, parent_is_root, job_parent_shift);
+    Ok(())
 }
 
 /// Higher shift, then lower error. A tie keeps the first candidate.
@@ -865,10 +845,11 @@ mod tests {
     }
 
     #[test]
-    fn gate_fails_closed_on_missing_or_mismatched_parent() {
+    fn gate_accepts_floor_valid_candidates_without_parent_data() {
+        // Parent data is ranking input, not a validity condition.
         assert_eq!(
             evaluate_candidate(5, 2, None, None, 10, 100, false, 2),
-            Err(CandidateRejection::ParentRatingUnavailable)
+            Ok(())
         );
         assert_eq!(
             evaluate_candidate(
@@ -881,35 +862,10 @@ mod tests {
                 false,
                 2
             ),
-            Err(CandidateRejection::ParentRatingUnavailable)
-        );
-        // A parent that advanced on the child's task is compared at its
-        // re-rated shift; the job's starting shift is not an equality bound.
-        assert_eq!(
-            evaluate_candidate(5, 2, Some(9), Some(3), 10, 100, false, 2),
-            Err(CandidateRejection::ParentNotBeaten)
-        );
-    }
-
-    #[test]
-    fn gate_requires_strictly_beating_the_parent() {
-        // Deeper shift wins regardless of error.
-        assert_eq!(
-            evaluate_candidate(90, 3, Some(5), Some(2), 10, 100, false, 2),
             Ok(())
         );
-        // Shallower shift never wins.
         assert_eq!(
-            evaluate_candidate(1, 1, Some(5), Some(2), 10, 100, false, 2),
-            Err(CandidateRejection::ParentNotBeaten)
-        );
-        // Same shift needs a strictly lower error.
-        assert_eq!(
-            evaluate_candidate(5, 2, Some(5), Some(2), 10, 100, false, 2),
-            Err(CandidateRejection::ParentNotBeaten)
-        );
-        assert_eq!(
-            evaluate_candidate(4, 2, Some(5), Some(2), 10, 100, false, 2),
+            evaluate_candidate(5, 2, Some(9), Some(3), 10, 100, false, 2),
             Ok(())
         );
     }

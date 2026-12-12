@@ -85,51 +85,13 @@ fn root_children_need_no_parent_rating() {
 }
 
 #[test]
-fn non_root_requires_a_rated_parent() {
-    assert_eq!(
-        gate(rating(0, 3, None, Some(2)), false),
-        Err(CandidateRejection::ParentRatingUnavailable)
-    );
-    assert_eq!(
-        gate(rating(0, 3, Some(1), None), false),
-        Err(CandidateRejection::ParentRatingUnavailable)
-    );
-    assert_eq!(
-        gate(
-            rating(0, 3, Some(PARENT_RATING_UNAVAILABLE), Some(2)),
-            false
-        ),
-        Err(CandidateRejection::ParentRatingUnavailable)
-    );
-}
-
-#[test]
-fn parent_shift_must_match_the_job() {
-    assert_eq!(
-        gate(rating(0, 3, Some(9), Some(5)), false),
-        Err(CandidateRejection::ParentNotBeaten)
-    );
-}
-
-#[test]
-fn candidate_must_strictly_beat_the_parent() {
-    // Higher shift wins without looking at the error count.
+fn parent_rating_is_ranking_not_validity() {
+    // The provider floor is the acceptance rule. Parent data must not turn a
+    // floor-valid candidate into a rejection.
+    assert_eq!(gate(rating(0, 3, None, Some(2)), false), Ok(()));
     assert_eq!(gate(rating(9999, 4, Some(0), Some(2)), false), Ok(()));
-    // Lower shift loses.
-    assert_eq!(
-        gate(rating(0, 1, Some(9), Some(2)), false),
-        Err(CandidateRejection::ParentNotBeaten)
-    );
-    // Equal shift needs a strictly lower error count.
-    assert_eq!(gate(rating(8, 2, Some(9), Some(2)), false), Ok(()));
-    assert_eq!(
-        gate(rating(9, 2, Some(9), Some(2)), false),
-        Err(CandidateRejection::ParentNotBeaten)
-    );
-    assert_eq!(
-        gate(rating(10, 2, Some(9), Some(2)), false),
-        Err(CandidateRejection::ParentNotBeaten)
-    );
+    assert_eq!(gate(rating(0, 1, Some(9), Some(2)), false), Ok(()));
+    assert_eq!(gate(rating(10, 2, Some(9), Some(2)), false), Ok(()));
 }
 
 #[test]
