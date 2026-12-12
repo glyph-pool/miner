@@ -1405,10 +1405,8 @@ impl Session {
             if self.last_share_at == 0 {
                 // Stagger the first share across workers so a fleet restart does
                 // not submit every lane at the same instant.
-                let jitter =
-                    (u64::from(std::process::id()) * 2_654_435_761) % share_interval_ms;
-                self.last_share_at =
-                    at.saturating_sub(share_interval_ms).saturating_add(jitter);
+                let jitter = (u64::from(std::process::id()) * 2_654_435_761) % share_interval_ms;
+                self.last_share_at = at.saturating_sub(share_interval_ms).saturating_add(jitter);
             }
             if at.saturating_sub(self.last_share_at) < share_interval_ms {
                 self.drop_candidate("rate_limited", at);
