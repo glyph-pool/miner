@@ -478,6 +478,11 @@ impl Session {
         let mut kept = Vec::with_capacity(loaded.records.len());
         let mut dropped_count = 0u64;
         let mut last_drop_reason: Option<&'static str> = None;
+        // A persisted outbox from a long run can be thousands of shares. The
+        // client inflight window is 64; replaying more overflows it and turns
+        // every share into a stale drop. Replay a bounded batch and summarize
+        // the rest instead of flooding the queue.
+        const REPLAY_LIMIT: usize = 32;
         for record in loaded.records {
             let drop_reason = if !self.accepts_job(&record.job_id) {
                 Some("job_changed")
@@ -507,6 +512,11 @@ impl Session {
             let Ok(solution) = <[u8; 32]>::try_from(solution.as_slice()) else {
                 continue;
             };
+            if actions.len() >= REPLAY_LIMIT {
+                dropped_count += 1;
+                last_drop_reason = Some("queue_overflow");
+                continue;
+            }
             actions.push(Action::Client(Command::SubmitShare {
                 share_id: record.share_id.clone(),
                 message_id: record.message_id.clone(),
@@ -706,7 +716,7 @@ impl Session {
                     let first_reason =
                         self.snapshot.shares.last_drop_reason.as_deref() != Some(reason.as_str());
                     self.snapshot.shares.last_drop_reason = Some(reason.clone());
-                    if first_reason || self.snapshot.shares.stale.is_multiple_of(50) {
+                    if first_reason || self.snapshot.shares.stale.is_multiple_of(1000) {
                         self.snapshot.push_log(
                             at,
                             LogLevel::Warn,

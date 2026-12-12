@@ -192,12 +192,11 @@ fn emit_changes(
 }
 
 fn shares_changed(old: &mining::SharesView, new: &mining::SharesView) -> bool {
+    // Queue movement and stale drops are summarized elsewhere; they must not
+    // print a counter line per share.
     old.accepted != new.accepted
         || old.rejected != new.rejected
-        || old.stale != new.stale
         || old.provider_pending != new.provider_pending
-        || old.duplicates != new.duplicates
-        || old.dropped != new.dropped
 }
 
 fn print_summary(snapshot: &MiningSnapshot) {
