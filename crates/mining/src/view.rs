@@ -496,6 +496,15 @@ impl MiningSnapshot {
     /// Push an error onto the bounded error ring, newest first, and mirror it
     /// into the operator log.
     pub fn push_error(&mut self, error: ErrorView) {
+        // A failing submission retries the same condition; keep the first
+        // occurrence rather than flooding the headless log with duplicates.
+        if self
+            .errors
+            .first()
+            .is_some_and(|last| last.code == error.code && last.message == error.message)
+        {
+            return;
+        }
         self.logs.insert(
             0,
             LogEntry {

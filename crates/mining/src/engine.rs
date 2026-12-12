@@ -476,6 +476,8 @@ impl Session {
         let loaded = store.load();
         let mut actions = Vec::new();
         let mut kept = Vec::with_capacity(loaded.records.len());
+        let mut dropped_count = 0u64;
+        let mut last_drop_reason: Option<&'static str> = None;
         for record in loaded.records {
             let drop_reason = if !self.accepts_job(&record.job_id) {
                 Some("job_changed")
@@ -493,11 +495,8 @@ impl Session {
                     self.pending_records.remove(position);
                     self.snapshot.shares.stale += 1;
                     self.snapshot.shares.last_drop_reason = Some(reason.to_owned());
-                    self.snapshot.push_log(
-                        at,
-                        LogLevel::Warn,
-                        format!("pending share {} dropped · {}", record.share_id, reason),
-                    );
+                    dropped_count += 1;
+                    last_drop_reason = Some(reason);
                 }
                 continue;
             }
@@ -526,6 +525,16 @@ impl Session {
         }
         let _ = store.replace(&kept);
         self.snapshot.shares.queued = self.pending_records.len() as u64;
+        if dropped_count > 0 {
+            self.snapshot.push_log(
+                at,
+                LogLevel::Warn,
+                format!(
+                    "{dropped_count} pending shares dropped · {}",
+                    last_drop_reason.unwrap_or("unrecoverable")
+                ),
+            );
+        }
         self.touch(at);
         actions
     }
@@ -694,12 +703,19 @@ impl Session {
                     self.snapshot.shares.inflight = self.snapshot.shares.inflight.saturating_sub(1);
                     self.snapshot.shares.stale += 1;
                     self.snapshot.shares.queued = self.pending_records.len() as u64;
+                    let first_reason =
+                        self.snapshot.shares.last_drop_reason.as_deref() != Some(reason.as_str());
                     self.snapshot.shares.last_drop_reason = Some(reason.clone());
-                    self.snapshot.push_log(
-                        at,
-                        LogLevel::Warn,
-                        format!("share {share_id} dropped locally · {reason}"),
-                    );
+                    if first_reason || self.snapshot.shares.stale % 50 == 0 {
+                        self.snapshot.push_log(
+                            at,
+                            LogLevel::Warn,
+                            format!(
+                                "share {share_id} dropped locally · {reason} · {} stale",
+                                self.snapshot.shares.stale
+                            ),
+                        );
+                    }
                     self.touch(at);
                 }
                 Vec::new()
@@ -1469,14 +1485,18 @@ impl Session {
         self.pending_records.push_back(share_id.clone());
         self.snapshot.shares.queued = self.pending_records.len() as u64;
 
-        self.snapshot.push_log(
-            at,
-            LogLevel::Info,
-            format!(
-                "share {} queued · score {} · shift {}/168",
-                share_id, share.score, share.shift
-            ),
-        );
+        // A share is an internal queue event, not a user-facing milestone. The
+        // summary carries the counters; only periodic samples reach the log.
+        if self.snapshot.shares.submitted % 100 == 0 {
+            self.snapshot.push_log(
+                at,
+                LogLevel::Info,
+                format!(
+                    "share {} queued · score {} · shift {}/168",
+                    share_id, share.score, share.shift
+                ),
+            );
+        }
         self.snapshot.shares.submitted += 1;
         self.snapshot.shares.inflight += 1;
         self.touch(at);
@@ -1508,12 +1528,14 @@ impl Session {
             let _ = store.remove(&share_id);
         }
         self.snapshot.shares.queued = self.pending_records.len() as u64;
+        if !self.snapshot.shares.queue_full {
+            self.push_error(plain_error(
+                "pool.queue_full",
+                "the pending share queue is full",
+                at,
+            ));
+        }
         self.snapshot.shares.queue_full = true;
-        self.push_error(plain_error(
-            "pool.queue_full",
-            "the pending share queue is full",
-            at,
-        ));
         self.stop_worker("queue full — submission paused", at);
     }
 

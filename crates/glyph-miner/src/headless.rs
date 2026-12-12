@@ -192,10 +192,7 @@ fn emit_changes(
 }
 
 fn shares_changed(old: &mining::SharesView, new: &mining::SharesView) -> bool {
-    old.submitted != new.submitted
-        || old.inflight != new.inflight
-        || old.queued != new.queued
-        || old.accepted != new.accepted
+    old.accepted != new.accepted
         || old.rejected != new.rejected
         || old.stale != new.stale
         || old.provider_pending != new.provider_pending
