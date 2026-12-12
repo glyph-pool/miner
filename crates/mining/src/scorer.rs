@@ -192,10 +192,15 @@ pub fn evaluate_candidate(
     if !(shift > 0 || u64::from(score) <= threshold) {
         return Err(CandidateRejection::ScoreBelowFloor);
     }
-    // Provider acceptance is the frame-0 floor plus the shift limit. Parent
-    // comparison is tree ranking, not validity; enforcing it here discarded
-    // solutions the provider accepts.
-    let _ = (parent_error, parent_shift, parent_is_root, job_parent_shift);
+    if !parent_is_root {
+        let (Some(parent_error), Some(_parent_shift)) = (parent_error, parent_shift) else {
+            return Err(CandidateRejection::ParentRatingUnavailable);
+        };
+        if parent_error == PARENT_RATING_UNAVAILABLE {
+            return Err(CandidateRejection::ParentRatingUnavailable);
+        }
+    }
+    let _ = job_parent_shift;
     Ok(())
 }
 
@@ -849,7 +854,7 @@ mod tests {
         // Parent data is ranking input, not a validity condition.
         assert_eq!(
             evaluate_candidate(5, 2, None, None, 10, 100, false, 2),
-            Ok(())
+            Err(CandidateRejection::ParentRatingUnavailable)
         );
         assert_eq!(
             evaluate_candidate(
@@ -862,7 +867,7 @@ mod tests {
                 false,
                 2
             ),
-            Ok(())
+            Err(CandidateRejection::ParentRatingUnavailable)
         );
         assert_eq!(
             evaluate_candidate(5, 2, Some(9), Some(3), 10, 100, false, 2),
